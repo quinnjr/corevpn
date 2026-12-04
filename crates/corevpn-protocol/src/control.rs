@@ -62,6 +62,8 @@ pub struct PushReply {
     pub dns_search: Vec<String>,
     /// Redirect gateway (full tunnel)
     pub redirect_gateway: bool,
+    /// Route gateway (VPN gateway IP for redirect-gateway)
+    pub route_gateway: Option<String>,
     /// Topology type
     pub topology: Topology,
     /// Ping interval
@@ -81,6 +83,7 @@ impl Default for PushReply {
             dns: vec![],
             dns_search: vec![],
             redirect_gateway: false,
+            route_gateway: None,
             topology: Topology::Subnet,
             ping: 10,
             ping_restart: 60,
@@ -110,6 +113,11 @@ impl PushReply {
         // Routes
         for route in &self.routes {
             parts.push(route.encode());
+        }
+
+        // Route gateway (must come before redirect-gateway)
+        if let Some(gw) = &self.route_gateway {
+            parts.push(format!("route-gateway {}", gw));
         }
 
         // Redirect gateway
@@ -174,24 +182,27 @@ impl PushReply {
                         reply.routes.push(route);
                     }
                 }
+                Some("route-gateway") => {
+                    if let Some(gw) = tokens.next() {
+                        reply.route_gateway = Some(gw.to_string());
+                    }
+                }
                 Some("redirect-gateway") => {
                     reply.redirect_gateway = true;
                 }
-                Some("dhcp-option") => {
-                    match tokens.next() {
-                        Some("DNS") => {
-                            if let Some(dns) = tokens.next() {
-                                reply.dns.push(dns.to_string());
-                            }
+                Some("dhcp-option") => match tokens.next() {
+                    Some("DNS") => {
+                        if let Some(dns) = tokens.next() {
+                            reply.dns.push(dns.to_string());
                         }
-                        Some("DOMAIN") => {
-                            if let Some(domain) = tokens.next() {
-                                reply.dns_search.push(domain.to_string());
-                            }
-                        }
-                        _ => {}
                     }
-                }
+                    Some("DOMAIN") => {
+                        if let Some(domain) = tokens.next() {
+                            reply.dns_search.push(domain.to_string());
+                        }
+                    }
+                    _ => {}
+                },
                 Some("ping") => {
                     if let Some(Ok(p)) = tokens.next().map(|s| s.parse()) {
                         reply.ping = p;
@@ -258,7 +269,7 @@ impl PushRoute {
         let network_str = tokens
             .next()
             .ok_or_else(|| ProtocolError::InvalidPacket("missing network in route".into()))?;
-        
+
         // Validate network address
         validate_ipv4(network_str)?;
         let network = network_str.to_string();
@@ -266,7 +277,7 @@ impl PushRoute {
         let netmask_str = tokens
             .next()
             .ok_or_else(|| ProtocolError::InvalidPacket("missing netmask in route".into()))?;
-        
+
         // Validate netmask
         validate_ipv4(netmask_str)?;
         let netmask = netmask_str.to_string();
@@ -362,14 +373,16 @@ impl AuthMessage {
 
         // Validate lengths
         if username.len() > Self::MAX_USERNAME_LEN {
-            return Err(ProtocolError::InvalidPacket(
-                format!("username too long (max {} bytes)", Self::MAX_USERNAME_LEN).into(),
-            ));
+            return Err(ProtocolError::InvalidPacket(format!(
+                "username too long (max {} bytes)",
+                Self::MAX_USERNAME_LEN
+            )));
         }
         if password.len() > Self::MAX_PASSWORD_LEN {
-            return Err(ProtocolError::InvalidPacket(
-                format!("password too long (max {} bytes)", Self::MAX_PASSWORD_LEN).into(),
-            ));
+            return Err(ProtocolError::InvalidPacket(format!(
+                "password too long (max {} bytes)",
+                Self::MAX_PASSWORD_LEN
+            )));
         }
 
         Ok(Self {
@@ -439,9 +452,10 @@ impl KeyMethodV2 {
         let key_method = data[offset];
         offset += 1;
         if key_method != 2 {
-            return Err(ProtocolError::InvalidPacket(
-                format!("unsupported key method: {}", key_method),
-            ));
+            return Err(ProtocolError::InvalidPacket(format!(
+                "unsupported key method: {}",
+                key_method
+            )));
         }
 
         // Pre-master secret (48 bytes)
@@ -494,6 +508,64 @@ impl KeyMethodV2 {
             username,
             password,
             peer_info,
+        })
+    }
+
+    /// Parse key method v2 data from server (received from TLS plaintext)
+    ///
+    /// The server format omits the pre_master secret, only sending:
+    /// - 4 bytes: literal 0
+    /// - 1 byte: key method (must be 2)
+    /// - 32 bytes: random1
+    /// - 32 bytes: random2
+    /// - 2 bytes + N bytes: options string (length-prefixed, null-terminated)
+    pub fn parse_from_server(data: &[u8]) -> Result<Self> {
+        // Minimum: 4 + 1 + 32 + 32 + 2 = 71 bytes
+        if data.len() < 71 {
+            return Err(ProtocolError::PacketTooShort {
+                expected: 71,
+                got: data.len(),
+            });
+        }
+
+        let mut offset = 0;
+
+        // Skip 4 bytes literal zero
+        offset += 4;
+
+        // Key method byte (must be 2)
+        let key_method = data[offset];
+        offset += 1;
+        if key_method != 2 {
+            return Err(ProtocolError::InvalidPacket(format!(
+                "unsupported key method: {}",
+                key_method
+            )));
+        }
+
+        // Server does NOT send pre_master - only random1 and random2
+
+        // Random1 (32 bytes)
+        let mut random1 = [0u8; 32];
+        random1.copy_from_slice(&data[offset..offset + 32]);
+        offset += 32;
+
+        // Random2 (32 bytes)
+        let mut random2 = [0u8; 32];
+        random2.copy_from_slice(&data[offset..offset + 32]);
+        offset += 32;
+
+        // Options string (length-prefixed)
+        let options = Self::read_length_prefixed_string(data, &mut offset)?;
+
+        Ok(Self {
+            pre_master: [0u8; 48], // Not sent by server
+            random1,
+            random2,
+            options,
+            username: None,
+            password: None,
+            peer_info: None,
         })
     }
 
@@ -589,11 +661,15 @@ mod tests {
 
     #[test]
     fn test_push_reply_roundtrip() {
-        let mut reply = PushReply::default();
-        reply.ifconfig = Some(("10.8.0.2".to_string(), "255.255.255.0".to_string()));
+        let mut reply = PushReply {
+            ifconfig: Some(("10.8.0.2".to_string(), "255.255.255.0".to_string())),
+            redirect_gateway: true,
+            ..Default::default()
+        };
         reply.dns.push("1.1.1.1".to_string());
-        reply.routes.push(PushRoute::new("192.168.1.0", "255.255.255.0"));
-        reply.redirect_gateway = true;
+        reply
+            .routes
+            .push(PushRoute::new("192.168.1.0", "255.255.255.0"));
 
         let encoded = reply.encode();
         let parsed = PushReply::parse(&encoded).unwrap();

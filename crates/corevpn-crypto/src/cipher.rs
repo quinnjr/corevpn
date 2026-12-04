@@ -11,8 +11,8 @@
 
 use aes_gcm::{Aes256Gcm, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, aead::AeadCore};
+use serde::{Deserialize, Serialize};
 use zeroize::ZeroizeOnDrop;
-use serde::{Serialize, Deserialize};
 
 use crate::{CryptoError, Result};
 
@@ -56,18 +56,43 @@ impl CipherSuite {
 /// Data channel encryption key with secure memory handling
 pub struct DataChannelKey {
     key: [u8; 32],
+    /// Implicit IV for AEAD nonce construction (12 bytes from hmac key; bytes 4..12 used as nonce tail)
+    implicit_iv: [u8; 12],
     cipher_suite: CipherSuite,
 }
 
 impl DataChannelKey {
-    /// Create a new data channel key
+    /// Create a new data channel key (with zero implicit IV for non-AEAD or tests)
     pub fn new(key: [u8; 32], cipher_suite: CipherSuite) -> Self {
-        Self { key, cipher_suite }
+        Self {
+            key,
+            implicit_iv: [0u8; 12],
+            cipher_suite,
+        }
+    }
+
+    /// Create a new data channel key with implicit IV (for OpenVPN AEAD)
+    pub fn new_with_iv(key: [u8; 32], implicit_iv: [u8; 12], cipher_suite: CipherSuite) -> Self {
+        Self {
+            key,
+            implicit_iv,
+            cipher_suite,
+        }
     }
 
     /// Get the cipher suite
     pub fn cipher_suite(&self) -> CipherSuite {
         self.cipher_suite
+    }
+
+    /// Get the raw key bytes (for debug logging)
+    pub fn key(&self) -> &[u8; 32] {
+        &self.key
+    }
+
+    /// Get the implicit IV
+    pub fn implicit_iv(&self) -> &[u8; 12] {
+        &self.implicit_iv
     }
 
     /// Create a cipher instance
@@ -80,6 +105,7 @@ impl Drop for DataChannelKey {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.key.zeroize();
+        self.implicit_iv.zeroize();
     }
 }
 
@@ -101,12 +127,8 @@ impl Cipher {
     #[inline]
     pub fn new(key: &[u8; 32], suite: CipherSuite) -> Self {
         let inner = match suite {
-            CipherSuite::ChaCha20Poly1305 => {
-                CipherInner::ChaCha(ChaCha20Poly1305::new(key.into()))
-            }
-            CipherSuite::Aes256Gcm => {
-                CipherInner::Aes(Box::new(Aes256Gcm::new(key.into())))
-            }
+            CipherSuite::ChaCha20Poly1305 => CipherInner::ChaCha(ChaCha20Poly1305::new(key.into())),
+            CipherSuite::Aes256Gcm => CipherInner::Aes(Box::new(Aes256Gcm::new(key.into()))),
         };
         Self { inner, suite }
     }
@@ -116,20 +138,21 @@ impl Cipher {
     /// Returns ciphertext with authentication tag appended.
     #[inline]
     pub fn encrypt(&self, nonce: &[u8; 12], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        use chacha20poly1305::aead::Aead;
         use aes_gcm::aead::Payload;
+        use chacha20poly1305::aead::Aead;
 
-        let payload = Payload { msg: plaintext, aad };
+        let payload = Payload {
+            msg: plaintext,
+            aad,
+        };
 
         match &self.inner {
-            CipherInner::ChaCha(cipher) => {
-                cipher.encrypt(nonce.into(), payload)
-                    .map_err(|_| CryptoError::EncryptionFailed("ChaCha20-Poly1305 encryption failed"))
-            }
-            CipherInner::Aes(cipher) => {
-                cipher.encrypt(nonce.into(), payload)
-                    .map_err(|_| CryptoError::EncryptionFailed("AES-256-GCM encryption failed"))
-            }
+            CipherInner::ChaCha(cipher) => cipher
+                .encrypt(nonce.into(), payload)
+                .map_err(|_| CryptoError::EncryptionFailed("ChaCha20-Poly1305 encryption failed")),
+            CipherInner::Aes(cipher) => cipher
+                .encrypt(nonce.into(), payload)
+                .map_err(|_| CryptoError::EncryptionFailed("AES-256-GCM encryption failed")),
         }
     }
 
@@ -138,22 +161,29 @@ impl Cipher {
     /// Returns the number of bytes written.
     /// Buffer must have capacity for plaintext + TAG_SIZE bytes.
     #[inline]
-    pub fn encrypt_into(&self, nonce: &[u8; 12], plaintext: &[u8], aad: &[u8], out: &mut Vec<u8>) -> Result<usize> {
-        use chacha20poly1305::aead::Aead;
+    pub fn encrypt_into(
+        &self,
+        nonce: &[u8; 12],
+        plaintext: &[u8],
+        aad: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<usize> {
         use aes_gcm::aead::Payload;
+        use chacha20poly1305::aead::Aead;
 
-        let payload = Payload { msg: plaintext, aad };
+        let payload = Payload {
+            msg: plaintext,
+            aad,
+        };
         let start_len = out.len();
 
         let ciphertext = match &self.inner {
-            CipherInner::ChaCha(cipher) => {
-                cipher.encrypt(nonce.into(), payload)
-                    .map_err(|_| CryptoError::EncryptionFailed("ChaCha20-Poly1305 encryption failed"))?
-            }
-            CipherInner::Aes(cipher) => {
-                cipher.encrypt(nonce.into(), payload)
-                    .map_err(|_| CryptoError::EncryptionFailed("AES-256-GCM encryption failed"))?
-            }
+            CipherInner::ChaCha(cipher) => cipher.encrypt(nonce.into(), payload).map_err(|_| {
+                CryptoError::EncryptionFailed("ChaCha20-Poly1305 encryption failed")
+            })?,
+            CipherInner::Aes(cipher) => cipher
+                .encrypt(nonce.into(), payload)
+                .map_err(|_| CryptoError::EncryptionFailed("AES-256-GCM encryption failed"))?,
         };
 
         out.extend_from_slice(&ciphertext);
@@ -165,20 +195,21 @@ impl Cipher {
     /// Verifies authentication tag and returns plaintext.
     #[inline]
     pub fn decrypt(&self, nonce: &[u8; 12], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        use chacha20poly1305::aead::Aead;
         use aes_gcm::aead::Payload;
+        use chacha20poly1305::aead::Aead;
 
-        let payload = Payload { msg: ciphertext, aad };
+        let payload = Payload {
+            msg: ciphertext,
+            aad,
+        };
 
         match &self.inner {
-            CipherInner::ChaCha(cipher) => {
-                cipher.decrypt(nonce.into(), payload)
-                    .map_err(|_| CryptoError::DecryptionFailed)
-            }
-            CipherInner::Aes(cipher) => {
-                cipher.decrypt(nonce.into(), payload)
-                    .map_err(|_| CryptoError::DecryptionFailed)
-            }
+            CipherInner::ChaCha(cipher) => cipher
+                .decrypt(nonce.into(), payload)
+                .map_err(|_| CryptoError::DecryptionFailed),
+            CipherInner::Aes(cipher) => cipher
+                .decrypt(nonce.into(), payload)
+                .map_err(|_| CryptoError::DecryptionFailed),
         }
     }
 
@@ -192,9 +223,7 @@ impl Cipher {
             CipherInner::ChaCha(_) => {
                 ChaCha20Poly1305::generate_nonce(&mut rand::rngs::OsRng).into()
             }
-            CipherInner::Aes(_) => {
-                Aes256Gcm::generate_nonce(&mut rand::rngs::OsRng).into()
-            }
+            CipherInner::Aes(_) => Aes256Gcm::generate_nonce(&mut rand::rngs::OsRng).into(),
         }
     }
 
@@ -205,7 +234,13 @@ impl Cipher {
     }
 }
 
-/// Packet encryptor with automatic nonce management and replay protection
+/// Packet encryptor with automatic nonce management and replay protection.
+///
+/// Implements the OpenVPN AEAD data channel format:
+/// - 4-byte packet ID (big-endian counter)
+/// - Nonce = `[packet_id_be(4)] || [implicit_iv[4..12]]`
+/// - On-wire: `[packet_id(4)] [AEAD_tag(16)] [ciphertext]`
+/// - AAD = packet_id bytes (4 bytes)
 ///
 /// # Performance
 /// - Uses counter-based nonces (no RNG syscalls)
@@ -213,104 +248,231 @@ impl Cipher {
 /// - Pre-allocates output buffers with known capacity
 pub struct PacketCipher {
     cipher: Cipher,
-    /// Outgoing packet counter (used as nonce)
-    tx_counter: u64,
+    /// Implicit IV from key derivation (first 8 bytes used as nonce tail)
+    implicit_iv: [u8; 12],
+    /// Outgoing packet counter (32-bit, matching OpenVPN packet_id_type)
+    tx_counter: u32,
     /// Replay protection window
     rx_window: ReplayWindow,
+    /// Debug: raw key bytes (first 8 only, for logging)
+    debug_key_prefix: [u8; 8],
 }
 
-/// Packet header size (8-byte counter)
-const PACKET_HEADER_SIZE: usize = 8;
+/// Packet ID header size (4-byte counter, matching OpenVPN)
+const PACKET_ID_SIZE: usize = 4;
 
 impl PacketCipher {
     /// Create a new packet cipher
     #[inline]
     pub fn new(key: DataChannelKey) -> Self {
+        let implicit_iv = *key.implicit_iv();
+        let mut debug_key_prefix = [0u8; 8];
+        debug_key_prefix.copy_from_slice(&key.key()[..8]);
         Self {
             cipher: key.cipher(),
+            implicit_iv,
             tx_counter: 0,
             rx_window: ReplayWindow::new(),
+            debug_key_prefix,
         }
     }
 
-    /// Encrypt a packet
+    /// Build a 12-byte AEAD nonce from implicit IV and packet ID.
     ///
-    /// Returns: [8-byte packet_id | ciphertext | 16-byte tag]
+    /// OpenVPN AEAD nonce construction (see openvpn_encrypt_aead in crypto.c):
+    ///
+    /// 1. Start with iv[0..12] = [packet_id_be(4), 0, 0, 0, 0, 0, 0, 0, 0]
+    /// 2. XOR the entire 12-byte iv with implicit_iv[0..12]:
+    ///    for i in 0..12: iv[i] ^= implicit_iv[i]
+    ///
+    /// Result: nonce[0..4] = packet_id XOR implicit_iv[0..4]
+    ///         nonce[4..12] = implicit_iv[4..12]
+    #[inline(always)]
+    fn build_nonce(&self, pid_bytes: &[u8; 4]) -> [u8; 12] {
+        let mut nonce = self.implicit_iv;
+        nonce[0] ^= pid_bytes[0];
+        nonce[1] ^= pid_bytes[1];
+        nonce[2] ^= pid_bytes[2];
+        nonce[3] ^= pid_bytes[3];
+        nonce
+    }
+
+    /// Encrypt a packet (OpenVPN AEAD tag-before-ciphertext format).
+    ///
+    /// `ad_prefix` is the header bytes (opcode + peer_id for V2) that precede
+    /// the packet ID in the on-wire format. OpenVPN authenticates these as part
+    /// of the AEAD AAD: `AAD = [ad_prefix] [packet_id(4)]`.
+    ///
+    /// Returns: `[packet_id(4)] [AEAD_tag(16)] [ciphertext]`
+    ///
+    /// OpenVPN non-epoch AEAD format places the tag before the ciphertext:
+    /// `[packet_id(4)] [tag(16)] [ciphertext]`
+    /// The AEAD library produces ciphertext||tag, so we reorder to tag||ciphertext.
     #[inline]
-    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
-        // Increment counter (fail if overflow - extremely unlikely)
-        self.tx_counter = self.tx_counter.checked_add(1)
+    pub fn encrypt(&mut self, plaintext: &[u8], ad_prefix: &[u8]) -> Result<Vec<u8>> {
+        self.tx_counter = self
+            .tx_counter
+            .checked_add(1)
             .ok_or(CryptoError::EncryptionFailed("packet counter overflow"))?;
 
-        // Build nonce from counter (padded to 12 bytes)
-        // Using a fixed-size array and copy is faster than iteration
-        let mut nonce = [0u8; 12];
-        let packet_id = self.tx_counter.to_be_bytes();
-        nonce[4..].copy_from_slice(&packet_id);
+        let pid_bytes = self.tx_counter.to_be_bytes();
+        let nonce = self.build_nonce(&pid_bytes);
 
-        // Pre-allocate output with exact capacity
-        // Header (8) + plaintext + tag (16)
-        let output_len = PACKET_HEADER_SIZE + plaintext.len() + CipherSuite::TAG_SIZE;
-        let mut output = Vec::with_capacity(output_len);
+        // Build full AAD: [ad_prefix] [pid(4)]
+        let mut aad = Vec::with_capacity(ad_prefix.len() + PACKET_ID_SIZE);
+        aad.extend_from_slice(ad_prefix);
+        aad.extend_from_slice(&pid_bytes);
 
-        // Write packet ID header
-        output.extend_from_slice(&packet_id);
+        // AEAD encrypt: produces ciphertext || tag (standard AEAD output)
+        let ct_tag = self.cipher.encrypt(&nonce, plaintext, &aad)?;
 
-        // Encrypt directly into output buffer
-        self.cipher.encrypt_into(&nonce, plaintext, &packet_id, &mut output)?;
+        // Reorder to tag-before-ciphertext format for OpenVPN compatibility:
+        // AEAD output: [ciphertext(N)] [tag(16)]
+        // Wire format: [pid(4)] [tag(16)] [ciphertext(N)]
+        let ct_len = ct_tag.len() - CipherSuite::TAG_SIZE;
+        let ciphertext = &ct_tag[..ct_len];
+        let tag = &ct_tag[ct_len..];
+
+        let mut output = Vec::with_capacity(PACKET_ID_SIZE + ct_tag.len());
+        output.extend_from_slice(&pid_bytes);
+        output.extend_from_slice(tag);
+        output.extend_from_slice(ciphertext);
 
         Ok(output)
     }
 
     /// Encrypt a packet into a pre-allocated buffer
     ///
-    /// Returns the total bytes written (header + ciphertext + tag).
+    /// Returns the total bytes written.
     /// Buffer should be cleared before calling.
     #[inline]
-    pub fn encrypt_into(&mut self, plaintext: &[u8], output: &mut Vec<u8>) -> Result<usize> {
-        self.tx_counter = self.tx_counter.checked_add(1)
+    pub fn encrypt_into(
+        &mut self,
+        plaintext: &[u8],
+        ad_prefix: &[u8],
+        output: &mut Vec<u8>,
+    ) -> Result<usize> {
+        self.tx_counter = self
+            .tx_counter
+            .checked_add(1)
             .ok_or(CryptoError::EncryptionFailed("packet counter overflow"))?;
 
-        let mut nonce = [0u8; 12];
-        let packet_id = self.tx_counter.to_be_bytes();
-        nonce[4..].copy_from_slice(&packet_id);
+        let pid_bytes = self.tx_counter.to_be_bytes();
+        let nonce = self.build_nonce(&pid_bytes);
 
-        output.extend_from_slice(&packet_id);
-        let cipher_bytes = self.cipher.encrypt_into(&nonce, plaintext, &packet_id, output)?;
+        // Build full AAD: [ad_prefix] [pid(4)]
+        let mut aad = Vec::with_capacity(ad_prefix.len() + PACKET_ID_SIZE);
+        aad.extend_from_slice(ad_prefix);
+        aad.extend_from_slice(&pid_bytes);
 
-        Ok(PACKET_HEADER_SIZE + cipher_bytes)
+        let ct_tag = self.cipher.encrypt(&nonce, plaintext, &aad)?;
+
+        // Reorder to tag-before-ciphertext format
+        let ct_len = ct_tag.len() - CipherSuite::TAG_SIZE;
+        let ciphertext = &ct_tag[..ct_len];
+        let tag = &ct_tag[ct_len..];
+
+        let total = PACKET_ID_SIZE + ct_tag.len();
+        output.extend_from_slice(&pid_bytes);
+        output.extend_from_slice(tag);
+        output.extend_from_slice(ciphertext);
+
+        Ok(total)
     }
 
-    /// Decrypt a packet with replay protection
+    /// Decrypt a packet with replay protection (OpenVPN AEAD format).
+    ///
+    /// `ad_prefix` is the header bytes (opcode + peer_id for V2) that precede
+    /// the packet ID in the on-wire format. OpenVPN authenticates these as part
+    /// of the AEAD AAD: `AAD = [ad_prefix] [packet_id(4)]`.
+    ///
+    /// Supports both tag-at-end and tag-before-ciphertext formats:
+    /// - Tag-at-end (OpenVPN 2.6+): `[pid(4)] [ciphertext] [tag(16)]`
+    /// - Tag-before (legacy):       `[pid(4)] [tag(16)] [ciphertext]`
+    ///
+    /// Tries tag-at-end first, falls back to tag-before if decryption fails.
     #[inline]
-    pub fn decrypt(&mut self, packet: &[u8]) -> Result<Vec<u8>> {
-        const MIN_PACKET_SIZE: usize = PACKET_HEADER_SIZE + CipherSuite::TAG_SIZE;
+    pub fn decrypt(&mut self, packet: &[u8], ad_prefix: &[u8]) -> Result<Vec<u8>> {
+        const MIN_PACKET_SIZE: usize = PACKET_ID_SIZE + CipherSuite::TAG_SIZE;
 
         if packet.len() < MIN_PACKET_SIZE {
             return Err(CryptoError::DecryptionFailed);
         }
 
-        // Extract packet ID using array pattern matching (faster than slice ops)
-        let packet_id: [u8; 8] = packet[..8].try_into().unwrap();
-        let counter = u64::from_be_bytes(packet_id);
+        // Extract 4-byte packet ID
+        let pid_bytes: [u8; 4] = packet[..4].try_into().unwrap();
+        let counter = u32::from_be_bytes(pid_bytes) as u64;
 
-        // Check replay (inline for performance)
+        // Check replay
         if !self.rx_window.check_and_update(counter) {
             return Err(CryptoError::ReplayDetected);
         }
 
-        // Build nonce from packet ID
-        let mut nonce = [0u8; 12];
-        nonce[4..].copy_from_slice(&packet_id);
+        let nonce = self.build_nonce(&pid_bytes);
 
-        // Decrypt
-        self.cipher.decrypt(&nonce, &packet[8..], &packet_id)
+        // Build full AAD: [ad_prefix] [pid(4)]
+        let mut aad = Vec::with_capacity(ad_prefix.len() + PACKET_ID_SIZE);
+        aad.extend_from_slice(ad_prefix);
+        aad.extend_from_slice(&pid_bytes);
+
+        // Diagnostic logging for first 3 packets
+        if counter <= 3 {
+            eprintln!(
+                "[DECRYPT] packet_id={} key_prefix={:02x?} iv={:02x?}",
+                counter, &self.debug_key_prefix, &self.implicit_iv
+            );
+            eprintln!("[DECRYPT]   nonce={:02x?} aad={:02x?}", &nonce, &aad);
+            eprintln!(
+                "[DECRYPT]   packet[..20]={:02x?} total_len={}",
+                &packet[..std::cmp::min(20, packet.len())],
+                packet.len()
+            );
+        }
+
+        // For tag-before (OpenVPN non-epoch): [pid(4)] [tag(16)] [ciphertext]
+        let tag = &packet[PACKET_ID_SIZE..PACKET_ID_SIZE + CipherSuite::TAG_SIZE];
+        let ct = &packet[PACKET_ID_SIZE + CipherSuite::TAG_SIZE..];
+        let mut ct_tag_reordered = Vec::with_capacity(ct.len() + CipherSuite::TAG_SIZE);
+        ct_tag_reordered.extend_from_slice(ct);
+        ct_tag_reordered.extend_from_slice(tag);
+
+        // For tag-at-end (epoch format): [pid(4)] [ciphertext] [tag(16)]
+        let ct_tag_end = &packet[PACKET_ID_SIZE..];
+
+        // Try tag-at-end first (OpenVPN 2.6+ default), then tag-before (legacy)
+        if let Ok(plaintext) = self.cipher.decrypt(&nonce, ct_tag_end, &aad) {
+            if counter <= 3 {
+                eprintln!(
+                    "[DECRYPT]   SUCCESS (tag-at-end) plaintext_len={}",
+                    plaintext.len()
+                );
+            }
+            return Ok(plaintext);
+        }
+
+        match self.cipher.decrypt(&nonce, &ct_tag_reordered, &aad) {
+            Ok(plaintext) => {
+                if counter <= 3 {
+                    eprintln!(
+                        "[DECRYPT]   SUCCESS (tag-before) plaintext_len={}",
+                        plaintext.len()
+                    );
+                }
+                Ok(plaintext)
+            }
+            Err(e) => {
+                if counter <= 3 {
+                    eprintln!("[DECRYPT]   FAILED both formats");
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Get current TX counter (for debugging/stats)
     #[inline(always)]
     pub fn tx_counter(&self) -> u64 {
-        self.tx_counter
+        self.tx_counter as u64
     }
 }
 
@@ -431,29 +593,32 @@ mod tests {
 
     #[test]
     fn test_packet_cipher_replay_protection() {
-        let key = DataChannelKey::new([0x42u8; 32], CipherSuite::ChaCha20Poly1305);
+        let iv = [0xABu8; 12];
+        let key = DataChannelKey::new_with_iv([0x42u8; 32], iv, CipherSuite::ChaCha20Poly1305);
         let mut encryptor = PacketCipher::new(key);
 
-        let key2 = DataChannelKey::new([0x42u8; 32], CipherSuite::ChaCha20Poly1305);
+        let key2 = DataChannelKey::new_with_iv([0x42u8; 32], iv, CipherSuite::ChaCha20Poly1305);
         let mut decryptor = PacketCipher::new(key2);
 
+        let ad = &[0x48u8, 0x00, 0x00, 0x01]; // V2 header: opcode + peer_id
+
         // Encrypt some packets
-        let p1 = encryptor.encrypt(b"packet 1").unwrap();
-        let p2 = encryptor.encrypt(b"packet 2").unwrap();
-        let p3 = encryptor.encrypt(b"packet 3").unwrap();
+        let p1 = encryptor.encrypt(b"packet 1", ad).unwrap();
+        let p2 = encryptor.encrypt(b"packet 2", ad).unwrap();
+        let p3 = encryptor.encrypt(b"packet 3", ad).unwrap();
 
         // Decrypt in order - should work
-        assert!(decryptor.decrypt(&p1).is_ok());
-        assert!(decryptor.decrypt(&p2).is_ok());
+        assert!(decryptor.decrypt(&p1, ad).is_ok());
+        assert!(decryptor.decrypt(&p2, ad).is_ok());
 
         // Replay p1 - should fail
-        assert!(decryptor.decrypt(&p1).is_err());
+        assert!(decryptor.decrypt(&p1, ad).is_err());
 
         // p3 out of order - should work
-        assert!(decryptor.decrypt(&p3).is_ok());
+        assert!(decryptor.decrypt(&p3, ad).is_ok());
 
         // Replay p3 - should fail
-        assert!(decryptor.decrypt(&p3).is_err());
+        assert!(decryptor.decrypt(&p3, ad).is_err());
     }
 
     #[test]

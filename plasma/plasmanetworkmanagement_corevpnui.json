@@ -1,0 +1,19 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Email": "quinn.josephr@protonmail.com",
+                "Name": "Joseph R. Quinn"
+            }
+        ],
+        "Category": "VPNService",
+        "Description": "CoreVPN client for NetworkManager",
+        "EnabledByDefault": false,
+        "Icon": "network-vpn",
+        "License": "GPL-3.0",
+        "Name": "CoreVPN",
+        "Version": "0.1.0",
+        "Website": "https://github.com/quinnjr/corevpn"
+    },
+    "X-NetworkManager-Services": "org.freedesktop.NetworkManager.corevpn"
+}
