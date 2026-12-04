@@ -69,9 +69,10 @@ enum Commands {
 
     /// Revoke a client: refuse every certificate issued to it so far
     ///
-    /// Takes effect at the client's next handshake; the running server
-    /// does not need a restart. Generating a new config for the same
-    /// user afterwards issues a valid certificate.
+    /// Running servers re-read the list every few seconds, refuse those
+    /// certificates and drop the client's connected sessions; no restart
+    /// is needed. Generating a new config for the same user afterwards
+    /// issues a valid certificate.
     Revoke {
         /// Configuration file path
         #[arg(short, long, default_value = "/etc/corevpn/config.toml")]
@@ -161,11 +162,7 @@ async fn main() -> Result<()> {
             let server_config = ServerConfig::load(&config)
                 .with_context(|| format!("Failed to load config from {:?}", config))?;
             let path = server_config.revocation_list_path();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .context("System clock is before 1970")?
-                .as_secs();
-            corevpn_config::RevocationList::update(&path, |list| list.revoke(&user, now))
+            corevpn_config::RevocationList::update(&path, |list| list.revoke(&user))
                 .with_context(|| format!("Failed to update {:?}", path))?;
             println!(
                 "Revoked all certificates issued to {:?} (list: {:?}). Running servers \

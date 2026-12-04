@@ -22,8 +22,6 @@ pub struct ReliableConfig {
     pub max_retransmits: u32,
     /// Window size (max outstanding packets)
     pub window_size: u32,
-    /// ACK delay (time to wait before sending standalone ACK)
-    pub ack_delay: Duration,
 }
 
 impl Default for ReliableConfig {
@@ -34,7 +32,6 @@ impl Default for ReliableConfig {
             rto_backoff: 2.0,
             max_retransmits: 10,
             window_size: 8,
-            ack_delay: Duration::from_millis(100),
         }
     }
 }
@@ -68,8 +65,6 @@ pub struct ReliableTransport {
     pending_acks: VecDeque<u32>,
     /// Out-of-order received packets
     out_of_order: BTreeMap<u32, Bytes>,
-    /// Time of last ACK sent
-    last_ack_sent: Option<Instant>,
     /// Smoothed RTT (for RTO calculation)
     srtt: Option<Duration>,
     /// RTT variation
@@ -86,10 +81,14 @@ impl ReliableTransport {
             pending: BTreeMap::new(),
             pending_acks: VecDeque::new(),
             out_of_order: BTreeMap::new(),
-            last_ack_sent: None,
             srtt: None,
             rttvar: Duration::from_millis(500),
         }
+    }
+
+    /// Whether another packet fits in the send window
+    pub fn has_send_room(&self) -> bool {
+        self.pending.len() < self.config.window_size as usize
     }
 
     /// Queue a packet for sending
@@ -97,7 +96,7 @@ impl ReliableTransport {
     /// Returns the packet ID and the data to send
     pub fn send(&mut self, data: Bytes) -> Result<(u32, Bytes)> {
         // Check window
-        if self.pending.len() >= self.config.window_size as usize {
+        if !self.has_send_room() {
             return Err(ProtocolError::InvalidPacket("send window full".into()));
         }
 
@@ -179,21 +178,12 @@ impl ReliableTransport {
         self.pending_acks.drain(..).collect()
     }
 
-    /// Check if we should send a standalone ACK
+    /// Check if we should send a standalone ACK: whenever any are pending.
+    /// ACKs are not delayed, because nothing sends a held ACK later, and a
+    /// peer whose send window is full waits for them (a large post-quantum
+    /// handshake flight spans more than one window).
     pub fn should_send_ack(&self) -> bool {
-        if self.pending_acks.is_empty() {
-            return false;
-        }
-
-        match self.last_ack_sent {
-            Some(last) => last.elapsed() >= self.config.ack_delay,
-            None => true,
-        }
-    }
-
-    /// Mark ACK as sent
-    pub fn ack_sent(&mut self) {
-        self.last_ack_sent = Some(Instant::now());
+        !self.pending_acks.is_empty()
     }
 
     /// Get packets that need retransmission

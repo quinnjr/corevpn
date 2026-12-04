@@ -138,6 +138,8 @@ pub struct ProtocolSession {
     last_activity: Instant,
     /// Cipher suite to use
     cipher_suite: CipherSuite,
+    /// TLS data chunks waiting for room in the reliable send window
+    send_queue: std::collections::VecDeque<Bytes>,
 }
 
 impl ProtocolSession {
@@ -159,6 +161,7 @@ impl ProtocolSession {
             created_at: Instant::now(),
             last_activity: Instant::now(),
             cipher_suite,
+            send_queue: std::collections::VecDeque::new(),
         }
     }
 
@@ -413,27 +416,53 @@ impl ProtocolSession {
     /// Total overhead ~82 bytes, so 1100 + 82 = 1182 < 1500 MTU
     const MAX_CONTROL_PAYLOAD: usize = 1100;
 
+    /// Most TLS data chunks that may wait for send-window room (about
+    /// 140 KB; a post-quantum handshake flight needs about 10)
+    const MAX_SEND_QUEUE: usize = 128;
+
     /// Create control packets with TLS data, splitting across multiple
     /// packets if the data exceeds the maximum control channel payload size.
     /// This prevents oversized UDP datagrams that would require IP fragmentation.
+    ///
+    /// Only as many packets as fit in the reliable send window are returned;
+    /// the rest wait in order and are released by
+    /// [`Self::take_queued_control_packets`] as the peer acknowledges. A
+    /// post-quantum (ML-DSA) handshake flight is larger than one window.
     pub fn create_control_packets(&mut self, tls_data: Bytes) -> Result<Vec<Bytes>> {
-        let mut packets = Vec::new();
-
-        if tls_data.len() <= Self::MAX_CONTROL_PAYLOAD {
-            // Data fits in a single packet
-            packets.push(self.create_single_control_packet(tls_data)?);
-        } else {
-            // Split data across multiple packets
-            let mut offset = 0;
-            while offset < tls_data.len() {
-                let end = std::cmp::min(offset + Self::MAX_CONTROL_PAYLOAD, tls_data.len());
-                let chunk = tls_data.slice(offset..end);
-                packets.push(self.create_single_control_packet(chunk)?);
-                offset = end;
+        let chunks = tls_data.len().div_ceil(Self::MAX_CONTROL_PAYLOAD).max(1);
+        if self.send_queue.len() + chunks > Self::MAX_SEND_QUEUE {
+            return Err(ProtocolError::InvalidPacket(
+                "control send queue full".into(),
+            ));
+        }
+        let mut offset = 0;
+        loop {
+            let end = std::cmp::min(offset + Self::MAX_CONTROL_PAYLOAD, tls_data.len());
+            self.send_queue.push_back(tls_data.slice(offset..end));
+            offset = end;
+            if offset >= tls_data.len() {
+                break;
             }
         }
+        self.take_queued_control_packets()
+    }
 
+    /// Control packets for queued TLS data that now fit in the send window
+    /// (call after processing incoming packets, which may carry ACKs)
+    pub fn take_queued_control_packets(&mut self) -> Result<Vec<Bytes>> {
+        let mut packets = Vec::new();
+        while self.reliable.has_send_room() {
+            let Some(chunk) = self.send_queue.pop_front() else {
+                break;
+            };
+            packets.push(self.create_single_control_packet(chunk)?);
+        }
         Ok(packets)
+    }
+
+    /// Whether TLS data is still waiting for send-window room
+    pub fn has_queued_control_data(&self) -> bool {
+        !self.send_queue.is_empty()
     }
 
     /// Create a single control packet with TLS data (internal helper)
@@ -459,11 +488,6 @@ impl ProtocolSession {
         Ok(self.maybe_wrap_tls_auth(serialized.freeze()))
     }
 
-    /// Create a control packet with TLS data (convenience for single packet)
-    pub fn create_control_packet(&mut self, tls_data: Bytes) -> Result<Bytes> {
-        self.create_single_control_packet(tls_data)
-    }
-
     /// Create an ACK packet
     pub fn create_ack_packet(&mut self) -> Option<Bytes> {
         let acks = self.reliable.get_acks();
@@ -486,7 +510,6 @@ impl ProtocolSession {
             payload: Bytes::new(),
         };
 
-        self.reliable.ack_sent();
         let serialized = Packet::Control(packet).serialize();
         Some(self.maybe_wrap_tls_auth(serialized.freeze()))
     }

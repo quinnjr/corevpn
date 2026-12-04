@@ -93,6 +93,30 @@ fn kx_group_name(group: Option<&'static dyn rustls::crypto::SupportedKxGroup>) -
     group.map(|g| format!("{:?}", g.name()))
 }
 
+/// Feed all buffered TLS bytes to a rustls connection, processing as it
+/// goes. rustls reads at most 4 KB per `read_tls` call, so one call per
+/// batch would leave the rest of a large record (an ML-DSA certificate is
+/// over 5 KB) stuck in `incoming`. Returns whether the handshake is done.
+fn feed_tls<D>(conn: &mut rustls::ConnectionCommon<D>, incoming: &mut BytesMut) -> Result<bool> {
+    while !incoming.is_empty() {
+        let mut reader = &incoming[..];
+        let n = match conn.read_tls(&mut reader) {
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => 0,
+            Err(e) => return Err(ProtocolError::TlsError(e.to_string())),
+        };
+        let _ = incoming.split_to(n);
+        conn.process_new_packets()
+            .map_err(|e| ProtocolError::TlsError(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+    }
+    conn.process_new_packets()
+        .map_err(|e| ProtocolError::TlsError(e.to_string()))?;
+    Ok(!conn.is_handshaking())
+}
+
 /// TLS handler for OpenVPN connections
 pub struct TlsHandler {
     /// Rustls server connection
@@ -135,37 +159,7 @@ impl TlsHandler {
 
     /// Internal TLS processing
     fn process_tls(&mut self) -> Result<()> {
-        // Create a cursor for reading
-        let mut reader = &self.incoming[..];
-
-        match self.conn.read_tls(&mut reader) {
-            Ok(0) => {
-                // No data read
-            }
-            Ok(n) => {
-                // Remove consumed data
-                let _ = self.incoming.split_to(n);
-            }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                // Need more data
-            }
-            Err(e) => {
-                return Err(ProtocolError::TlsError(e.to_string()));
-            }
-        }
-
-        // Process any TLS state changes
-        match self.conn.process_new_packets() {
-            Ok(_state) => {
-                if !self.handshake_complete && !self.conn.is_handshaking() {
-                    self.handshake_complete = true;
-                }
-            }
-            Err(e) => {
-                return Err(ProtocolError::TlsError(e.to_string()));
-            }
-        }
-
+        self.handshake_complete |= feed_tls(&mut self.conn, &mut self.incoming)?;
         Ok(())
     }
 
@@ -454,30 +448,7 @@ impl TlsClientHandler {
 
     /// Internal TLS processing
     fn process_tls(&mut self) -> Result<()> {
-        let mut reader = &self.incoming[..];
-
-        match self.conn.read_tls(&mut reader) {
-            Ok(0) => {}
-            Ok(n) => {
-                let _ = self.incoming.split_to(n);
-            }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-            Err(e) => {
-                return Err(ProtocolError::TlsError(e.to_string()));
-            }
-        }
-
-        match self.conn.process_new_packets() {
-            Ok(_state) => {
-                if !self.handshake_complete && !self.conn.is_handshaking() {
-                    self.handshake_complete = true;
-                }
-            }
-            Err(e) => {
-                return Err(ProtocolError::TlsError(e.to_string()));
-            }
-        }
-
+        self.handshake_complete |= feed_tls(&mut self.conn, &mut self.incoming)?;
         Ok(())
     }
 
@@ -739,6 +710,101 @@ mod tests {
             }
         }
         panic!("handshake did not finish");
+    }
+
+    /// Queue a TLS handler's output as control packets
+    fn drain_tls(
+        session: &mut crate::ProtocolSession,
+        mut next: impl FnMut() -> Option<Bytes>,
+        out: &mut Vec<Bytes>,
+        saw_queue: &mut bool,
+    ) {
+        while let Some(data) = next() {
+            out.extend(session.create_control_packets(data).unwrap());
+            *saw_queue |= session.has_queued_control_data();
+        }
+    }
+
+    /// Flush what a session may send after processing a batch of packets
+    fn flush_session(session: &mut crate::ProtocolSession, out: &mut Vec<Bytes>) {
+        out.extend(session.take_queued_control_packets().unwrap());
+        if session.should_send_ack() {
+            out.extend(session.create_ack_packet());
+        }
+    }
+
+    /// An ML-DSA handshake flight is larger than the control channel's
+    /// send window (8 packets of 1100 bytes); it must still complete over
+    /// the OpenVPN control-packet layer, without retransmit stalls.
+    #[test]
+    fn pq_handshake_completes_through_control_channel() {
+        use crate::{ProcessedPacket, ProtocolSession};
+
+        let pki = new_pki();
+        let suite = corevpn_crypto::CipherSuite::default();
+        let mut server = ProtocolSession::new_server(suite);
+        let mut client = ProtocolSession::new_client(suite);
+        let mut server_tls = TlsHandler::new(server_config(&pki)).unwrap();
+        let mut client_tls = TlsClientHandler::new(
+            client_config(&pki),
+            ServerName::try_from("corevpn").unwrap(),
+        )
+        .unwrap();
+
+        let mut to_server = vec![client.create_hard_reset_client().unwrap()];
+        let mut to_client = Vec::new();
+        let (mut server_queued, mut client_queued) = (false, false);
+
+        for _ in 0..200 {
+            for pkt in std::mem::take(&mut to_server) {
+                match server.process_packet(&pkt).unwrap() {
+                    ProcessedPacket::HardReset { .. } => {
+                        to_client.push(server.create_hard_reset_response().unwrap());
+                    }
+                    ProcessedPacket::TlsData(records) => {
+                        server_tls.process_tls_records(records).unwrap();
+                        drain_tls(
+                            &mut server,
+                            || server_tls.get_outgoing().unwrap(),
+                            &mut to_client,
+                            &mut server_queued,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            flush_session(&mut server, &mut to_client);
+
+            for pkt in std::mem::take(&mut to_client) {
+                match client.process_packet(&pkt).unwrap() {
+                    ProcessedPacket::HardResetAck => drain_tls(
+                        &mut client,
+                        || client_tls.get_outgoing().unwrap(),
+                        &mut to_server,
+                        &mut client_queued,
+                    ),
+                    ProcessedPacket::TlsData(records) => {
+                        client_tls.process_tls_records(records).unwrap();
+                        drain_tls(
+                            &mut client,
+                            || client_tls.get_outgoing().unwrap(),
+                            &mut to_server,
+                            &mut client_queued,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            flush_session(&mut client, &mut to_server);
+
+            if server_tls.is_handshake_complete() && client_tls.is_handshake_complete() {
+                assert!(server_queued, "server flight should exceed one send window");
+                assert!(client_queued, "client flight should exceed one send window");
+                assert!(server.get_retransmits().is_empty());
+                return;
+            }
+        }
+        panic!("handshake over the control channel did not finish");
     }
 
     #[test]

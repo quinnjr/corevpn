@@ -40,32 +40,22 @@ impl ConfigGenerator {
         username: &str,
         email: Option<&str>,
     ) -> Result<GeneratedConfig> {
-        // Issue client certificate. Certificate times have one-second
-        // resolution, so if the name was revoked within the current second,
-        // wait for the next one: the reissue is then neither covered by the
-        // revocation nor issued with a future (not yet valid) start time.
-        let revocations = crate::RevocationList::load(&self.server_config.revocation_list_path())?;
-        let unix_now = || {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-        };
-        let earliest = std::time::Duration::from_secs(
-            revocations.earliest_valid_not_before(username, unix_now().as_secs()),
-        );
-        // At most about one second, and only right after a revocation
-        while unix_now() < earliest {
-            std::thread::sleep(earliest.saturating_sub(unix_now()));
-        }
-        let cert = self
-            .ca
-            .issue_client_certificate_from(
-                username,
-                email,
-                self.server_config.security.client_cert_lifetime_days,
-                std::time::SystemTime::now(),
-            )
-            .map_err(|e| ConfigError::ValidationError(e.to_string()))?;
+        // Issue the client certificate in the name's current revocation
+        // generation, under the list's lock so a concurrent revocation
+        // cannot slip in between reading the generation and issuing.
+        let cert = crate::RevocationList::with_lock(
+            &self.server_config.revocation_list_path(),
+            |revocations| {
+                self.ca
+                    .issue_client_certificate_for_generation(
+                        username,
+                        email,
+                        self.server_config.security.client_cert_lifetime_days,
+                        revocations.current_generation(username),
+                    )
+                    .map_err(|e| ConfigError::ValidationError(e.to_string()))
+            },
+        )?;
 
         // Build client config
         let mut builder =
@@ -287,37 +277,25 @@ mod tests {
     }
 
     #[test]
-    fn test_reissue_right_after_revocation_is_not_revoked() {
+    fn test_reissue_after_revocation_is_not_revoked() {
         let dir = tempdir().unwrap();
         let (ca, ta_key) = initialize_pki(dir.path(), "vpn.example.com", "Test Org").unwrap();
         let mut config = ServerConfig::default_config("vpn.example.com");
         config.server.data_dir = dir.path().to_path_buf();
-
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
         let path = config.revocation_list_path();
-        crate::RevocationList::update(&path, |l| l.revoke("alice", now)).unwrap();
+        let generator = ConfigGenerator::new(config, ca, Some(ta_key));
+        let identity = |generated: &GeneratedConfig| {
+            let der = pem::parse(&generated.certificate.cert_pem).unwrap();
+            corevpn_crypto::CertificateIdentity::from_der(der.contents()).unwrap()
+        };
 
-        let generated = ConfigGenerator::new(config, ca, Some(ta_key))
-            .generate_client_config("alice", None)
-            .unwrap();
-        let der = pem::parse(&generated.certificate.cert_pem).unwrap();
-        let id = corevpn_crypto::CertificateIdentity::from_der(der.contents()).unwrap();
-        assert!(id.not_before_unix > now);
-        let after = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        assert!(
-            id.not_before_unix <= after,
-            "issued with a future start time"
-        );
-        assert!(
-            !crate::RevocationList::load(&path)
-                .unwrap()
-                .is_revoked("alice", id.not_before_unix)
-        );
+        let first = identity(&generator.generate_client_config("alice", None).unwrap());
+        crate::RevocationList::update(&path, |l| l.revoke("alice")).unwrap();
+        // Immediately, in the same second: no waiting, no clock dependence
+        let second = identity(&generator.generate_client_config("alice", None).unwrap());
+
+        let list = crate::RevocationList::load(&path).unwrap();
+        assert!(list.is_revoked("alice", first.revocation_generation));
+        assert!(!list.is_revoked("alice", second.revocation_generation));
     }
 }

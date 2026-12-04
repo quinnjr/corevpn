@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Outbound HTTPS (e.g. to identity providers) uses aws-lc-rs and prefers `X25519MLKEM768`, falling back to classical groups. rustls deprecated its ring provider because ring has no post-quantum support.
 
 ### Added
-- Client revocation: `corevpn-server revoke --user <name>` and the web UI's revoke endpoint (previously a no-op) record the client in the revoked-clients list (`security.revocation_list`, default `revoked-clients.json` in the data directory). Every certificate issued to that name up to that moment is refused, and a later reissue is valid. Running servers re-read the list every few seconds and disconnect revoked sessions; TLS session resumption is disabled so a saved session cannot skip the check. `COREVPN_REVOCATION_LIST` overrides the list's location.
+- Client revocation: `corevpn-server revoke --user <name>` and the web UI's revoke endpoint (previously a no-op) record the client in the revoked-clients list (`security.revocation_list`, default `revoked-clients.json` in the data directory). Every certificate issued to that name so far is refused, and a later reissue is valid (certificates carry a revocation generation in their serial number, so this does not depend on clocks agreeing between hosts). Running servers re-read the list every few seconds and disconnect revoked sessions; TLS session resumption is disabled so a saved session cannot skip the check. `COREVPN_REVOCATION_LIST` overrides the list's location.
 - Helm: `revocation.persistence` adds a shared volume for the revoked-clients list (the PKI Secret is read-only). The plain Kubernetes manifests offer the same as the optional `components/revocation` kustomize component (needs ReadWriteMany storage).
 
 ### Fixed
@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A CA loaded from disk issued certificates naming only its CN as issuer, dropping the rest of its subject.
 - NCP could negotiate AES-128-GCM while the server keyed the session for AES-256-GCM.
 - The CLI client always offered AES-128-GCM and ignored the cipher the server pushed, so it could key a different data cipher from the server.
+- The control channel failed with "send window full" when a handshake flight exceeded 8 packets (any ML-DSA handshake). Packets beyond the window now wait for ACKs, and ACKs are sent immediately instead of being held with nothing to send them later.
+- The TLS handlers fed rustls at most 4 KB per batch of records, so a large record (e.g. a 5 KB certificate) could get stuck.
 
 ## [0.1.0] - 2026-01-02
 

@@ -184,13 +184,15 @@ async fn create_client(
     let config = (*state.config).clone();
     let generator = ConfigGenerator::new(config, ca, ta_key);
 
-    let generated = match generator.generate_client_config(&name, Some(&email)) {
-        Ok(g) => g,
-        Err(e) => {
-            tracing::error!("Failed to generate config: {}", e);
-            return error_response(500, "Failed to generate configuration");
-        }
-    };
+    let (user, mail) = (name.clone(), email.clone());
+    let generated =
+        match blocking(move || generator.generate_client_config(&user, Some(&mail))).await {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::error!("Failed to generate config: {}", e);
+                return error_response(500, "Failed to generate configuration");
+            }
+        };
 
     let filename = sanitize_filename_for_download(&generated.filename());
     let ovpn_content = generated.ovpn_content;
@@ -243,13 +245,15 @@ async fn download_client_config(
     let config = (*state.config).clone();
     let generator = ConfigGenerator::new(config, ca, ta_key);
 
-    let generated = match generator.generate_client_config(&id, Some(&id)) {
-        Ok(g) => g,
-        Err(e) => {
-            tracing::error!("Failed to generate config: {}", e);
-            return error_response(500, "Failed to generate configuration");
-        }
-    };
+    let user = id.clone();
+    let generated =
+        match blocking(move || generator.generate_client_config(&user, Some(&user))).await {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::error!("Failed to generate config: {}", e);
+                return error_response(500, "Failed to generate configuration");
+            }
+        };
 
     let filename = sanitize_filename_for_download(&generated.filename());
     let content = generated.ovpn_content;
@@ -287,14 +291,14 @@ async fn revoke_client(
         return Redirect::to("/admin/clients?error=invalid_id");
     };
 
-    // Revoke every certificate issued to this client so far. The VPN server
-    // re-reads the list on its next handshake; a later reissue is valid.
+    // Revoke every certificate issued to this client so far. VPN servers
+    // re-read the list every few seconds, refuse those certificates and
+    // drop connected sessions using them; a later reissue is valid.
     let path = state.config.revocation_list_path();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let result = corevpn_config::RevocationList::update(&path, |list| list.revoke(&id, now));
+    let user = id.clone();
+    let result =
+        blocking(move || corevpn_config::RevocationList::update(&path, |list| list.revoke(&user)))
+            .await;
     match result {
         Ok(_) => {
             tracing::info!("Revoked client certificates for {}", id);
@@ -352,13 +356,15 @@ async fn download_client_config_mobile(
     let generator = ConfigGenerator::new(config, ca, ta_key);
 
     // Generate mobile-optimized config
-    let generated = match generator.generate_mobile_config(&id, Some(&id)) {
-        Ok(g) => g,
-        Err(e) => {
-            tracing::error!("Failed to generate mobile config: {}", e);
-            return error_response(500, "Failed to generate configuration");
-        }
-    };
+    let user = id.clone();
+    let generated =
+        match blocking(move || generator.generate_mobile_config(&user, Some(&user))).await {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::error!("Failed to generate mobile config: {}", e);
+                return error_response(500, "Failed to generate configuration");
+            }
+        };
 
     let safe_id = id.replace(['@', '.', ' '], "_");
     let filename = sanitize_filename_for_download(&format!("{}-mobile.ovpn", safe_id));
@@ -441,11 +447,15 @@ async fn quick_generate_download(
     let generator = ConfigGenerator::new(config, ca, ta_key);
 
     // Generate config (mobile or standard)
-    let generated = if form.mobile {
-        generator.generate_mobile_config(&name, None)
-    } else {
-        generator.generate_client_config(&name, None)
-    };
+    let (user, mobile) = (name.clone(), form.mobile);
+    let generated = blocking(move || {
+        if mobile {
+            generator.generate_mobile_config(&user, None)
+        } else {
+            generator.generate_client_config(&user, None)
+        }
+    })
+    .await;
 
     let generated = match generated {
         Ok(g) => g,
@@ -662,6 +672,17 @@ fn sanitize_filename(input: &str) -> String {
         .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
         .take(64)
         .collect()
+}
+
+/// Run blocking work (file locks, fsync, key generation) on the blocking
+/// thread pool instead of an async worker
+async fn blocking<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
+    f: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, String> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(e) => Err(format!("task failed: {e}")),
+    }
 }
 
 /// Validate a client name taken from the URL (already percent-decoded):

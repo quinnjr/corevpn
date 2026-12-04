@@ -1,8 +1,11 @@
 //! Client certificate revocation
 //!
-//! Clients are identified by certificate Common Name. Revoking a client
-//! invalidates every certificate issued to that name at or before the
-//! revocation time; certificates issued afterwards (a reissue) are valid.
+//! Clients are identified by certificate Common Name. Each client
+//! certificate also carries a revocation *generation* (see
+//! [`corevpn_crypto::CertificateIdentity::revocation_generation`]).
+//! Revoking a name revokes every generation issued to it so far; a reissue
+//! gets the next generation and is valid. Nothing depends on clocks, so
+//! hosts that issue and revoke need not agree on the time.
 
 use std::path::Path;
 
@@ -15,8 +18,8 @@ use crate::{ConfigError, Result};
 pub struct RevokedClient {
     /// Client name (certificate Common Name)
     pub name: String,
-    /// Revocation time, seconds since the Unix epoch
-    pub revoked_at_unix: u64,
+    /// Certificates for `name` with this generation or lower are revoked
+    pub revoked_through_generation: u64,
 }
 
 /// The persisted list of revoked clients
@@ -38,21 +41,34 @@ impl RevocationList {
         }
     }
 
+    /// Run `f` on the list while holding the list's exclusive lock, so no
+    /// revocation can happen in between (used to issue a certificate for
+    /// the current generation)
+    pub fn with_lock<T>(path: &Path, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let _lock = Self::lock(path)?;
+        f(&Self::load(path)?)
+    }
+
     /// Load, change and save the list under an exclusive file lock, so
     /// concurrent writers (e.g. several web UI replicas) cannot lose an
     /// update
     pub fn update(path: &Path, change: impl FnOnce(&mut Self)) -> Result<Self> {
+        let _lock = Self::lock(path)?;
+        let mut list = Self::load(path)?;
+        change(&mut list);
+        list.save(path)?;
+        Ok(list)
+    }
+
+    /// Take the exclusive lock (released when the returned file is dropped)
+    fn lock(path: &Path) -> Result<std::fs::File> {
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(path.with_extension("json.lock"))?;
         fs4::FileExt::lock(&lock)?;
-
-        let mut list = Self::load(path)?;
-        change(&mut list);
-        list.save(path)?;
-        Ok(list) // the lock is released when `lock` is dropped
+        Ok(lock)
     }
 
     /// Save the list atomically and durably (write and fsync a uniquely
@@ -76,42 +92,46 @@ impl RevocationList {
             return Err(e.into());
         }
         // Make the rename itself durable (directories can't be opened for
-        // syncing on Windows; the rename is atomic there regardless).
+        // syncing on Windows; the rename is atomic there regardless). The
+        // list is already updated at this point, and some network
+        // filesystems reject directory fsync, so a failure is only logged.
         #[cfg(unix)]
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::File::open(dir)?.sync_all()?;
+            if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+                tracing::warn!(
+                    "{} updated, but syncing its directory failed: {e}",
+                    path.display()
+                );
+            }
         }
         Ok(())
     }
 
-    /// Revoke every certificate issued to `name` up to `now_unix`
-    pub fn revoke(&mut self, name: &str, now_unix: u64) {
+    /// The generation a certificate issued to `name` now gets
+    pub fn current_generation(&self, name: &str) -> u64 {
+        self.revoked
+            .iter()
+            .find(|r| r.name == name)
+            .map_or(0, |r| r.revoked_through_generation.saturating_add(1))
+    }
+
+    /// Revoke every certificate issued to `name` so far
+    pub fn revoke(&mut self, name: &str) {
+        let generation = self.current_generation(name);
         match self.revoked.iter_mut().find(|r| r.name == name) {
-            Some(entry) => entry.revoked_at_unix = entry.revoked_at_unix.max(now_unix),
+            Some(entry) => entry.revoked_through_generation = generation,
             None => self.revoked.push(RevokedClient {
                 name: name.to_string(),
-                revoked_at_unix: now_unix,
+                revoked_through_generation: generation,
             }),
         }
     }
 
-    /// The earliest `not_before` (Unix seconds) a new certificate for
-    /// `name` may have without being revoked: `now_unix`, or the second
-    /// after the name's revocation cutoff if that is later.
-    pub fn earliest_valid_not_before(&self, name: &str, now_unix: u64) -> u64 {
+    /// Whether a certificate for `name` issued in `generation` is revoked
+    pub fn is_revoked(&self, name: &str, generation: u64) -> bool {
         self.revoked
             .iter()
-            .filter(|r| r.name == name)
-            .map(|r| r.revoked_at_unix + 1)
-            .fold(now_unix, u64::max)
-    }
-
-    /// Whether a certificate for `name` that became valid at
-    /// `not_before_unix` is revoked
-    pub fn is_revoked(&self, name: &str, not_before_unix: u64) -> bool {
-        self.revoked
-            .iter()
-            .any(|r| r.name == name && not_before_unix <= r.revoked_at_unix)
+            .any(|r| r.name == name && generation <= r.revoked_through_generation)
     }
 }
 
@@ -120,35 +140,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn revocation_covers_earlier_certs_only() {
+    fn revocation_covers_issued_generations_only() {
         let mut list = RevocationList::default();
-        list.revoke("alice", 1_000);
+        assert_eq!(list.current_generation("alice"), 0);
+        assert!(!list.is_revoked("alice", 0));
 
-        assert!(list.is_revoked("alice", 500));
-        assert!(list.is_revoked("alice", 1_000));
-        assert!(!list.is_revoked("alice", 1_001), "a reissue must be valid");
-        assert!(!list.is_revoked("bob", 500));
-    }
+        list.revoke("alice");
+        assert!(list.is_revoked("alice", 0), "existing certs are revoked");
+        assert_eq!(list.current_generation("alice"), 1);
+        assert!(!list.is_revoked("alice", 1), "a reissue must be valid");
+        assert!(!list.is_revoked("bob", 0));
 
-    #[test]
-    fn reissue_in_the_revocation_second_starts_after_the_cutoff() {
-        let mut list = RevocationList::default();
-        list.revoke("alice", 1_000);
-        let not_before = list.earliest_valid_not_before("alice", 1_000);
-        assert_eq!(not_before, 1_001);
-        assert!(!list.is_revoked("alice", not_before));
-        assert_eq!(list.earliest_valid_not_before("alice", 5_000), 5_000);
-        assert_eq!(list.earliest_valid_not_before("bob", 1_000), 1_000);
-    }
-
-    #[test]
-    fn revoking_again_moves_the_cutoff_forward_only() {
-        let mut list = RevocationList::default();
-        list.revoke("alice", 1_000);
-        list.revoke("alice", 2_000);
-        list.revoke("alice", 1_500);
+        list.revoke("alice");
         assert_eq!(list.revoked.len(), 1);
-        assert!(list.is_revoked("alice", 1_999));
+        assert!(list.is_revoked("alice", 1));
+        assert!(!list.is_revoked("alice", 2));
+    }
+
+    #[test]
+    fn generation_does_not_overflow() {
+        let mut list = RevocationList {
+            revoked: vec![RevokedClient {
+                name: "alice".into(),
+                revoked_through_generation: u64::MAX,
+            }],
+        };
+        assert_eq!(list.current_generation("alice"), u64::MAX);
+        list.revoke("alice");
+        assert!(list.is_revoked("alice", u64::MAX));
     }
 
     #[test]
@@ -159,8 +178,7 @@ mod tests {
             .map(|i| {
                 let path = path.clone();
                 std::thread::spawn(move || {
-                    RevocationList::update(&path, |list| list.revoke(&format!("user{i}"), 7))
-                        .unwrap();
+                    RevocationList::update(&path, |list| list.revoke(&format!("user{i}"))).unwrap();
                 })
             })
             .collect();
@@ -180,7 +198,7 @@ mod tests {
         );
 
         let mut list = RevocationList::default();
-        list.revoke("alice", 42);
+        list.revoke("alice");
         list.save(&path).unwrap();
         assert_eq!(RevocationList::load(&path).unwrap(), list);
     }

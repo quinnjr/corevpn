@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, SanType,
+    Issuer, KeyPair, KeyUsagePurpose, SanType, SerialNumber,
 };
 use serde::{Deserialize, Serialize};
 use x509_cert::{Certificate as X509Certificate, der::Decode};
@@ -127,36 +127,38 @@ impl CertificateAuthority {
             sans,
             ExtendedKeyUsagePurpose::ServerAuth,
             validity_days,
-            SystemTime::now(),
+            None,
         )
     }
 
-    /// Issue a client certificate
+    /// Issue a client certificate (revocation generation 0)
     pub fn issue_client_certificate(
         &self,
         common_name: &str,
         email: Option<&str>,
         validity_days: u32,
     ) -> Result<Certificate> {
-        self.issue_client_certificate_from(common_name, email, validity_days, SystemTime::now())
+        self.issue_client_certificate_for_generation(common_name, email, validity_days, 0)
     }
 
-    /// Issue a client certificate that becomes valid at `not_before`
+    /// Issue a client certificate carrying a revocation generation.
     ///
-    /// Used to start a reissued certificate after a revocation cutoff.
-    pub fn issue_client_certificate_from(
+    /// Revoking a name revokes every generation issued to it so far; a
+    /// reissue uses the next generation. Read back with
+    /// [`CertificateIdentity::revocation_generation`].
+    pub fn issue_client_certificate_for_generation(
         &self,
         common_name: &str,
         email: Option<&str>,
         validity_days: u32,
-        not_before: SystemTime,
+        generation: u64,
     ) -> Result<Certificate> {
         self.issue(
             common_name,
             email_san(email),
             ExtendedKeyUsagePurpose::ClientAuth,
             validity_days,
-            not_before,
+            Some(generation_serial(generation)),
         )
     }
 
@@ -166,7 +168,7 @@ impl CertificateAuthority {
         sans: Vec<SanType>,
         usage: ExtendedKeyUsagePurpose,
         validity_days: u32,
-        not_before: SystemTime,
+        serial: Option<SerialNumber>,
     ) -> Result<Certificate> {
         let key = KeyPair::generate_for(ISSUANCE_ALGORITHM).map_err(cert_err)?;
 
@@ -179,8 +181,10 @@ impl CertificateAuthority {
         params.extended_key_usages = vec![usage];
         params.subject_alt_names = sans;
 
-        params.not_before = not_before.into();
-        params.not_after = (not_before + days(validity_days)).into();
+        let now = SystemTime::now();
+        params.not_before = now.into();
+        params.not_after = (now + days(validity_days)).into();
+        params.serial_number = serial;
 
         let cert = params.signed_by(&key, &self.issuer).map_err(cert_err)?;
 
@@ -235,13 +239,39 @@ pub fn client_trust_anchors(
     Ok(anchors)
 }
 
+/// First byte of a serial number that carries a revocation generation
+const GENERATION_SERIAL_MARKER: u8 = 0x43;
+/// Length of such a serial: marker, 8 random bytes, 8-byte generation.
+/// Default serials are 20 bytes, so they never match.
+const GENERATION_SERIAL_LEN: usize = 17;
+
+/// A unique serial number that carries `generation`
+fn generation_serial(generation: u64) -> SerialNumber {
+    let mut serial = Vec::with_capacity(GENERATION_SERIAL_LEN);
+    serial.push(GENERATION_SERIAL_MARKER);
+    serial.extend_from_slice(&crate::random_bytes::<8>());
+    serial.extend_from_slice(&generation.to_be_bytes());
+    SerialNumber::from(serial)
+}
+
+/// The generation in a serial made by [`generation_serial`]; 0 for others
+fn serial_generation(serial: &[u8]) -> u64 {
+    if serial.len() != GENERATION_SERIAL_LEN || serial[0] != GENERATION_SERIAL_MARKER {
+        return 0;
+    }
+    let mut generation = [0; 8];
+    generation.copy_from_slice(&serial[GENERATION_SERIAL_LEN - 8..]);
+    u64::from_be_bytes(generation)
+}
+
 /// Identity fields of a certificate, for authorization decisions
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertificateIdentity {
     /// Subject Common Name, if present
     pub common_name: Option<String>,
-    /// Start of the validity period (seconds since the Unix epoch)
-    pub not_before_unix: u64,
+    /// Revocation generation the certificate was issued in (0 for
+    /// certificates issued without one, e.g. before revocation existed)
+    pub revocation_generation: u64,
 }
 
 impl CertificateIdentity {
@@ -275,12 +305,7 @@ impl CertificateIdentity {
             });
         Ok(Self {
             common_name,
-            not_before_unix: cert
-                .tbs_certificate
-                .validity
-                .not_before
-                .to_unix_duration()
-                .as_secs(),
+            revocation_generation: serial_generation(cert.tbs_certificate.serial_number.as_bytes()),
         })
     }
 }
@@ -708,11 +733,22 @@ mod tests {
         let cert = ca.issue_client_certificate("alice", None, 30).unwrap();
         let id = CertificateIdentity::from_der(&pem_der(&cert.cert_pem, "c").unwrap()).unwrap();
         assert_eq!(id.common_name.as_deref(), Some("alice"));
-        let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        assert!(id.not_before_unix <= now && now - id.not_before_unix < 60);
+        assert_eq!(id.revocation_generation, 0);
+
+        for generation in [1, 0x80, u64::MAX] {
+            let cert = ca
+                .issue_client_certificate_for_generation("alice", None, 30, generation)
+                .unwrap();
+            let id = CertificateIdentity::from_der(&pem_der(&cert.cert_pem, "c").unwrap()).unwrap();
+            assert_eq!(id.revocation_generation, generation);
+        }
+
+        // Server certificates (default 20-byte serials) carry no generation
+        let server = ca
+            .issue_server_certificate("vpn.example.com", &[], &[], 30)
+            .unwrap();
+        let id = CertificateIdentity::from_der(&pem_der(&server.cert_pem, "s").unwrap()).unwrap();
+        assert_eq!(id.revocation_generation, 0);
     }
 
     #[test]

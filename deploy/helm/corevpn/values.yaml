@@ -99,7 +99,8 @@ security:
   renegSec: 3600
 
 # Client revocation. The web UI (and `corevpn-server revoke`) writes the
-# revoked-clients list; every server pod re-reads it on each handshake. The
+# revoked-clients list; every server pod re-reads it every few seconds and
+# drops revoked sessions. The
 # PKI volume is a read-only Secret, so revocation needs its own shared,
 # writable volume. Without it, revoking a client fails with an error.
 revocation:

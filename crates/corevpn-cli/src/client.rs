@@ -203,18 +203,19 @@ impl VpnClient {
                 .process_packet(&buf[..n])
                 .map_err(|e| anyhow::anyhow!("Failed to process packet during handshake: {}", e))?;
 
+            // ACK every control packet right away: the server's handshake
+            // flight spans several send windows and waits for these ACKs.
+            if session.should_send_ack() {
+                if let Some(ack) = session.create_ack_packet() {
+                    socket.send(&ack).await?;
+                }
+            }
+
             match result {
                 ProcessedPacket::TlsData(records) => {
                     // Feed TLS records to the TLS handler
                     tls.process_tls_records(records)
                         .map_err(|e| anyhow::anyhow!("TLS processing failed: {}", e))?;
-
-                    // Send any pending ACKs
-                    if session.should_send_ack() {
-                        if let Some(ack) = session.create_ack_packet() {
-                            socket.send(&ack).await?;
-                        }
-                    }
 
                     if tls.is_handshake_complete() {
                         // Handshake just completed. Write the KM2 plaintext
@@ -259,6 +260,14 @@ impl VpnClient {
                 other => {
                     debug!("Unexpected packet during handshake: {:?}", other);
                 }
+            }
+
+            // Queued TLS data that the server's ACKs made room for
+            for pkt in session
+                .take_queued_control_packets()
+                .map_err(|e| anyhow::anyhow!("Failed to create control packets: {}", e))?
+            {
+                socket.send(&pkt).await?;
             }
 
             // Check retransmits
@@ -361,6 +370,14 @@ impl VpnClient {
                 other => {
                     debug!("Unexpected packet during key exchange: {:?}", other);
                 }
+            }
+
+            // Queued TLS data that the server's ACKs made room for
+            for pkt in session
+                .take_queued_control_packets()
+                .map_err(|e| anyhow::anyhow!("Failed to create control packets: {}", e))?
+            {
+                socket.send(&pkt).await?;
             }
 
             // Check for retransmissions

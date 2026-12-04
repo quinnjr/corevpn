@@ -46,8 +46,9 @@ struct Connection {
     connected_at: Instant,
     /// Peer address
     peer_addr: SocketAddr,
-    /// Assigned VPN IP (if authenticated)
-    vpn_ip: Option<std::net::Ipv4Addr>,
+    /// Assigned VPN address (if authenticated); returned to the pool when
+    /// the connection is removed (see [`VpnServer::release_connection`])
+    vpn_address: Option<corevpn_core::VpnAddress>,
     /// Connection ID for logging
     connection_id: ConnectionId,
     /// Username (if authenticated)
@@ -76,7 +77,7 @@ impl Connection {
             last_activity: Instant::now(),
             connected_at: Instant::now(),
             peer_addr,
-            vpn_ip: None,
+            vpn_address: None,
             connection_id,
             username: None,
             auth_method: AuthMethod::Unknown,
@@ -206,7 +207,7 @@ impl FileRevocationCheck {
                 .state
                 .read()
                 .1
-                .is_revoked(name, identity.not_before_unix),
+                .is_revoked(name, identity.revocation_generation),
             None => false,
         }
     }
@@ -243,6 +244,14 @@ pub struct VpnServer {
 }
 
 impl VpnServer {
+    /// Return a removed connection's VPN address to the pool. Call for
+    /// every connection taken out of (or replaced in) `connections`.
+    fn release_connection(&self, conn: &Connection) {
+        if let Some(addr) = &conn.vpn_address {
+            self.address_pool.release(addr);
+        }
+    }
+
     /// Create a new VPN server
     pub async fn new(config: ServerConfig) -> Result<Self> {
         let session_lifetime_sec = config
@@ -715,7 +724,9 @@ async fn disconnect_revoked_sessions(server: &VpnServer) {
     if !revoked.is_empty() {
         let mut map = server.connections.write();
         for (addr, ..) in &revoked {
-            map.remove(addr);
+            if let Some(conn) = map.remove(addr) {
+                server.release_connection(&conn);
+            }
         }
     }
 }
@@ -757,7 +768,9 @@ async fn cleanup_stale_connections(server: &VpnServer, timeout: Duration) {
     // Remove stale connections
     let mut map = server.connections.write();
     for (addr, _, _, _, _) in &stale_connections {
-        map.remove(addr);
+        if let Some(conn) = map.remove(addr) {
+            server.release_connection(&conn);
+        }
     }
 
     info!("Cleaned up {} stale connections", stale_connections.len());
@@ -889,8 +902,11 @@ async fn handle_hard_reset(
 
     debug!("Sent hard reset response to {}", peer_addr);
 
-    // Store connection
-    server.connections.write().insert(peer_addr, conn);
+    // Store connection (a new hard reset from the same address replaces a
+    // stale session)
+    if let Some(old) = server.connections.write().insert(peer_addr, conn) {
+        server.release_connection(&old);
+    }
 
     Ok(())
 }
@@ -1097,7 +1113,9 @@ async fn handle_control_packet(
                                         }) {
                                             c.clone()
                                         } else {
-                                            connections.remove(&peer_addr);
+                                            if let Some(old) = connections.remove(&peer_addr) {
+                                                server.release_connection(&old);
+                                            }
                                             anyhow::bail!(
                                                 "{} offered no 256-bit data cipher ({}); refusing",
                                                 peer_addr,
@@ -1240,8 +1258,14 @@ async fn handle_control_packet(
                                             );
                                         }
 
-                                        // Allocate VPN IP and build push reply
-                                        match server.address_pool.allocate() {
+                                        // Allocate VPN IP (once per connection,
+                                        // or a repeated key exchange would leak
+                                        // the first one) and build push reply
+                                        let allocation = match conn.vpn_address {
+                                            Some(addr) => Ok(addr),
+                                            None => server.address_pool.allocate(),
+                                        };
+                                        match allocation {
                                             Ok(vpn_addr) => {
                                                 let client_ip = vpn_addr
                                                     .ipv4
@@ -1269,7 +1293,7 @@ async fn handle_control_packet(
                                                     client_ip, peer_addr, gateway_ip, subnet_mask
                                                 );
 
-                                                conn.vpn_ip = vpn_addr.ipv4;
+                                                conn.vpn_address = Some(vpn_addr);
 
                                                 // For topology subnet, ifconfig needs (client_ip, subnet_mask) not (client_ip, gateway_ip)
                                                 let mut push_reply = corevpn_protocol::PushReply {
@@ -1605,6 +1629,11 @@ async fn handle_control_packet(
             _ => {}
         }
 
+        // TLS data that now fits in the send window (incoming ACKs free
+        // room; a post-quantum handshake flight spans several windows).
+        // These carry any pending ACKs.
+        pending_packets.extend(conn.protocol.take_queued_control_packets()?);
+
         // Collect ACKs
         if conn.protocol.should_send_ack() {
             if let Some(ack) = conn.protocol.create_ack_packet() {
@@ -1768,7 +1797,8 @@ async fn handle_tun_packet(server: &VpnServer, socket: &UdpSocket, ip_packet: &[
     let (peer_addr, encrypted) = {
         let mut connections = server.connections.write();
         let conn = connections.values_mut().find(|c| {
-            c.vpn_ip == Some(dest_ip) && c.protocol.state() == ProtocolState::Established
+            c.vpn_address.and_then(|a| a.ipv4) == Some(dest_ip)
+                && c.protocol.state() == ProtocolState::Established
         });
 
         match conn {
@@ -2128,7 +2158,11 @@ async fn handle_auth_completed(
         }
 
         conn.protocol.set_state(ProtocolState::Established);
-        let client_ip = conn.vpn_ip.map(|ip| ip.to_string()).unwrap_or_default();
+        let client_ip = conn
+            .vpn_address
+            .and_then(|a| a.ipv4)
+            .map(|ip| ip.to_string())
+            .unwrap_or_default();
         info!(
             "VPN session established with {} (user: {}, IP: {})",
             peer_addr, auth.email, client_ip
@@ -2683,6 +2717,51 @@ mod revocation_tests {
     use super::*;
     use corevpn_protocol::RevocationCheck;
 
+    /// A server with TLS disabled (no certificates) and no connection log
+    async fn test_server(dir: &Path) -> VpnServer {
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.to_path_buf();
+        config.logging.connection_mode = ConnectionLogMode::None;
+        VpnServer::new(config).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn removed_sessions_return_their_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path()).await;
+        let free = server.address_pool.available_v4();
+        let ca = corevpn_crypto::CertificateAuthority::new("CA", "Org", 30).unwrap();
+        let cert = ca.issue_client_certificate("alice", None, 30).unwrap();
+        let der = pem::parse(&cert.cert_pem).unwrap();
+
+        let add = |port: u16| {
+            let addr: SocketAddr = ([192, 0, 2, 1], port).into();
+            let mut conn = Connection::new(addr, CipherSuite::default(), ConnectionId::new());
+            conn.vpn_address = Some(server.address_pool.allocate().unwrap());
+            conn.cert_identity =
+                Some(corevpn_crypto::CertificateIdentity::from_der(der.contents()).unwrap());
+            server.connections.write().insert(addr, conn);
+        };
+
+        // Revoked session
+        add(1);
+        assert_eq!(server.address_pool.available_v4(), free - 1);
+        corevpn_config::RevocationList::update(&server.config.revocation_list_path(), |l| {
+            l.revoke("alice")
+        })
+        .unwrap();
+        server.revocation.refresh();
+        disconnect_revoked_sessions(&server).await;
+        assert!(server.connections.read().is_empty());
+        assert_eq!(server.address_pool.available_v4(), free);
+
+        // Stale session
+        add(2);
+        cleanup_stale_connections(&server, Duration::ZERO).await;
+        assert!(server.connections.read().is_empty());
+        assert_eq!(server.address_pool.available_v4(), free);
+    }
+
     #[test]
     fn file_revocation_check_sees_same_size_rewrites() {
         let dir = tempfile::tempdir().unwrap();
@@ -2694,7 +2773,7 @@ mod revocation_tests {
         let der = pem::parse(&cert.cert_pem).unwrap();
         let der = rustls::pki_types::CertificateDer::from(der.contents().to_vec());
 
-        corevpn_config::RevocationList::update(&path, |l| l.revoke("aaaa", u64::MAX / 2)).unwrap();
+        corevpn_config::RevocationList::update(&path, |l| l.revoke("aaaa")).unwrap();
         let check = FileRevocationCheck::load(path.clone()).unwrap();
         assert!(!check.is_revoked(&der));
 
