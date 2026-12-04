@@ -98,15 +98,15 @@ Create the name of the PKI secret
 {{- end }}
 
 {{/*
-Generate config.toml content
-*/}}
-{{/*
 Name of the revoked-clients PersistentVolumeClaim
 */}}
 {{- define "corevpn.revocationClaimName" -}}
 {{- default (printf "%s-revocation" (include "corevpn.fullname" .)) .Values.revocation.persistence.existingClaim }}
 {{- end }}
 
+{{/*
+Generate config.toml content
+*/}}
 {{- define "corevpn.configToml" -}}
 [server]
 listen_addr = "0.0.0.0:{{ .Values.server.port }}"

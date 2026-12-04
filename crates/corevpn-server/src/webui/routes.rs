@@ -205,10 +205,10 @@ async fn download_client_config(
     Path(id): Path<String>,
 ) -> Response {
     // Validate and sanitize path parameter
-    let id = sanitize_filename(&id); // same rule as client creation (certificate CN)
-    if id.is_empty() || id.len() > 64 {
+    // The exact certificate name (it is never used as a path)
+    let Some(id) = client_name_param(&id) else {
         return error_response(400, "Invalid client ID");
-    }
+    };
 
     use axum::http::header;
     use corevpn_config::generator::ConfigGenerator;
@@ -281,11 +281,11 @@ async fn revoke_client(
         return Redirect::to("/admin/clients?error=csrf");
     }
 
-    // Same rule as client creation, so the name matches the certificate CN
-    let id = sanitize_filename(&id);
-    if id.is_empty() {
+    // Revoke exactly the certificate name: rewriting it (e.g. stripping
+    // '@') would revoke a name no certificate carries.
+    let Some(id) = client_name_param(&id) else {
         return Redirect::to("/admin/clients?error=invalid_id");
-    }
+    };
 
     // Revoke every certificate issued to this client so far. The VPN server
     // re-reads the list on its next handshake; a later reissue is valid.
@@ -313,10 +313,10 @@ async fn download_client_config_mobile(
     Path(id): Path<String>,
 ) -> Response {
     // Validate and sanitize path parameter
-    let id = sanitize_filename(&id); // same rule as client creation (certificate CN)
-    if id.is_empty() || id.len() > 64 {
+    // The exact certificate name (it is never used as a path)
+    let Some(id) = client_name_param(&id) else {
         return error_response(400, "Invalid client ID");
-    }
+    };
 
     use axum::http::header;
     use corevpn_config::generator::ConfigGenerator;
@@ -664,6 +664,17 @@ fn sanitize_filename(input: &str) -> String {
         .collect()
 }
 
+/// Validate a client name taken from the URL (already percent-decoded):
+/// it is used verbatim as the certificate Common Name, never as a path.
+/// Rejects empty, over-long and control-character names instead of
+/// rewriting them.
+fn client_name_param(input: &str) -> Option<String> {
+    let name = input.trim();
+    let valid =
+        !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control);
+    valid.then(|| name.to_string())
+}
+
 /// Sanitize email input
 fn sanitize_email(input: &str) -> String {
     input
@@ -760,5 +771,24 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / KB as f64)
     } else {
         format!("{} B", bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn client_name_param_keeps_the_exact_name() {
+        assert_eq!(
+            super::client_name_param("alice@example.com").as_deref(),
+            Some("alice@example.com")
+        );
+        assert_eq!(
+            super::client_name_param("john.doe").as_deref(),
+            Some("john.doe")
+        );
+        assert_eq!(super::client_name_param(" bob ").as_deref(), Some("bob"));
+        assert_eq!(super::client_name_param(""), None);
+        assert_eq!(super::client_name_param("a\nb"), None);
+        assert_eq!(super::client_name_param(&"x".repeat(65)), None);
     }
 }

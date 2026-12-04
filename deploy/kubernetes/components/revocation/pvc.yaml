@@ -1,4 +1,4 @@
-# Shared, writable storage for the revoked-clients list. The web UI writes
+# Shared, writable storage for the revoked-clients list (see kustomization.yaml).
 # it and every server pod re-reads it on each handshake. ReadWriteMany is
 # needed when web and server pods can run on different nodes; change the
 # access mode or storage class to suit your cluster.

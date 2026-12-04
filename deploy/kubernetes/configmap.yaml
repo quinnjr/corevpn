@@ -31,7 +31,6 @@ data:
     client_cert_lifetime_days = 90
     reneg_sec = 3600
     pfs = true
-    revocation_list = "/var/lib/corevpn-revocation/revoked-clients.json"
 
     [logging]
     level = "info"

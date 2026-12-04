@@ -168,7 +168,8 @@ async fn main() -> Result<()> {
             corevpn_config::RevocationList::update(&path, |list| list.revoke(&user, now))
                 .with_context(|| format!("Failed to update {:?}", path))?;
             println!(
-                "Revoked all certificates issued to {:?} (list: {:?})",
+                "Revoked all certificates issued to {:?} (list: {:?}). Running servers \
+                 refuse them and disconnect connected sessions within a few seconds.",
                 user, path
             );
         }

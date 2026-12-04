@@ -365,10 +365,16 @@ pub fn create_server_config(
         .map_err(tls_err)?;
     let client_verifier = Arc::new(ClientVerifier { inner, revocation });
 
-    let config = pq_server_config_builder()?
+    let mut config = pq_server_config_builder()?
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(cert_chain, key)
         .map_err(tls_err)?;
+
+    // No session resumption: a resumed session reuses the stored client
+    // certificate without re-verifying it, so a revoked or expired client
+    // could get back in with an old ticket. Every handshake is a full one.
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
 
     Ok(Arc::new(config))
 }
@@ -1018,6 +1024,42 @@ mod tests {
                 .as_deref()
                 == Some(self.0)
         }
+    }
+
+    /// Revokes everyone once switched on
+    #[derive(Debug, Default)]
+    struct RevokeWhenOn(std::sync::atomic::AtomicBool);
+
+    impl RevocationCheck for RevokeWhenOn {
+        fn is_revoked(&self, _: &CertificateDer<'_>) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn session_resumption_cannot_bypass_revocation() {
+        let pki = new_pki();
+        let check = Arc::new(RevokeWhenOn::default());
+        let server = create_server_config(
+            pki.server.0.clone(),
+            pki.server.1.clone_key(),
+            pki.ca.clone(),
+            Some(check.clone()),
+        )
+        .unwrap();
+        // One client config: rustls clients cache tickets per config and
+        // offer them on the next connection.
+        let client = client_config(&pki);
+
+        let (_, first) = handshake(client.clone(), server.clone()).unwrap();
+        assert_eq!(first.handshake_kind(), Some(rustls::HandshakeKind::Full));
+
+        check.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = handshake(client, server).unwrap_err();
+        assert_eq!(
+            err,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Revoked)
+        );
     }
 
     #[test]

@@ -18,8 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Outbound HTTPS (e.g. to identity providers) uses aws-lc-rs and prefers `X25519MLKEM768`, falling back to classical groups. rustls deprecated its ring provider because ring has no post-quantum support.
 
 ### Added
-- Client revocation: `corevpn-server revoke --user <name>` and the web UI's revoke endpoint (previously a no-op) record the client in the revoked-clients list (`security.revocation_list`, default `revoked-clients.json` in the data directory). Every certificate issued to that name up to that moment is refused at the next handshake, and a later reissue is valid. Running servers pick up changes without a restart.
-- Helm: `revocation.persistence` adds a shared volume for the revoked-clients list (the PKI Secret is read-only). The plain Kubernetes manifests include one by default.
+- Client revocation: `corevpn-server revoke --user <name>` and the web UI's revoke endpoint (previously a no-op) record the client in the revoked-clients list (`security.revocation_list`, default `revoked-clients.json` in the data directory). Every certificate issued to that name up to that moment is refused, and a later reissue is valid. Running servers re-read the list every few seconds and disconnect revoked sessions; TLS session resumption is disabled so a saved session cannot skip the check. `COREVPN_REVOCATION_LIST` overrides the list's location.
+- Helm: `revocation.persistence` adds a shared volume for the revoked-clients list (the PKI Secret is read-only). The plain Kubernetes manifests offer the same as the optional `components/revocation` kustomize component (needs ReadWriteMany storage).
 
 ### Fixed
 - The CLI client accepted any server certificate without verifying its chain or handshake signature.

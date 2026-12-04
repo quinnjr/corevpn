@@ -99,9 +99,6 @@ spec:
             - name: pki
               mountPath: /var/lib/corevpn
               readOnly: true
-            - name: revocation
-              mountPath: /var/lib/corevpn-revocation
-              readOnly: true
             - name: dev-net
               mountPath: /dev/net
             - name: run
@@ -135,9 +132,6 @@ spec:
           secret:
             secretName: corevpn-pki
             defaultMode: 0400
-        - name: revocation
-          persistentVolumeClaim:
-            claimName: corevpn-revocation
         - name: dev-net
           emptyDir: {}
         - name: run
@@ -225,8 +219,6 @@ spec:
             - name: pki
               mountPath: /var/lib/corevpn
               readOnly: true
-            - name: revocation
-              mountPath: /var/lib/corevpn-revocation
             - name: tmp
               mountPath: /tmp
 
@@ -252,8 +244,5 @@ spec:
           secret:
             secretName: corevpn-pki
             defaultMode: 0400
-        - name: revocation
-          persistentVolumeClaim:
-            claimName: corevpn-revocation
         - name: tmp
           emptyDir: {}

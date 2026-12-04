@@ -55,9 +55,11 @@ impl RevocationList {
         Ok(list) // the lock is released when `lock` is dropped
     }
 
-    /// Save the list atomically (write a uniquely named temporary file,
-    /// then rename it over the list)
+    /// Save the list atomically and durably (write and fsync a uniquely
+    /// named temporary file, rename it over the list, fsync the directory)
     pub fn save(&self, path: &Path) -> Result<()> {
+        use std::io::Write as _;
+
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| ConfigError::SerializationError(e.to_string()))?;
         let nanos = std::time::SystemTime::now()
@@ -65,10 +67,19 @@ impl RevocationList {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let tmp = path.with_extension(format!("json.{}.{nanos}.tmp", std::process::id()));
-        std::fs::write(&tmp, text)?;
-        if let Err(e) = std::fs::rename(&tmp, path) {
+        let written = std::fs::File::create(&tmp).and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        });
+        if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
+        }
+        // Make the rename itself durable (directories can't be opened for
+        // syncing on Windows; the rename is atomic there regardless).
+        #[cfg(unix)]
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::File::open(dir)?.sync_all()?;
         }
         Ok(())
     }

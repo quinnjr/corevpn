@@ -40,23 +40,30 @@ impl ConfigGenerator {
         username: &str,
         email: Option<&str>,
     ) -> Result<GeneratedConfig> {
-        // Issue client certificate. If the name was revoked within this
-        // second, start the new certificate after the cutoff so the
-        // revocation does not also cover the reissue.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        // Issue client certificate. Certificate times have one-second
+        // resolution, so if the name was revoked within the current second,
+        // wait for the next one: the reissue is then neither covered by the
+        // revocation nor issued with a future (not yet valid) start time.
         let revocations = crate::RevocationList::load(&self.server_config.revocation_list_path())?;
-        let not_before = std::time::UNIX_EPOCH
-            + std::time::Duration::from_secs(revocations.earliest_valid_not_before(username, now));
+        let unix_now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+        };
+        let earliest = std::time::Duration::from_secs(
+            revocations.earliest_valid_not_before(username, unix_now().as_secs()),
+        );
+        // At most about one second, and only right after a revocation
+        while unix_now() < earliest {
+            std::thread::sleep(earliest.saturating_sub(unix_now()));
+        }
         let cert = self
             .ca
             .issue_client_certificate_from(
                 username,
                 email,
                 self.server_config.security.client_cert_lifetime_days,
-                not_before.max(std::time::SystemTime::now()),
+                std::time::SystemTime::now(),
             )
             .map_err(|e| ConfigError::ValidationError(e.to_string()))?;
 
@@ -299,6 +306,14 @@ mod tests {
         let der = pem::parse(&generated.certificate.cert_pem).unwrap();
         let id = corevpn_crypto::CertificateIdentity::from_der(der.contents()).unwrap();
         assert!(id.not_before_unix > now);
+        let after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            id.not_before_unix <= after,
+            "issued with a future start time"
+        );
         assert!(
             !crate::RevocationList::load(&path)
                 .unwrap()

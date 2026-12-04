@@ -64,6 +64,8 @@ struct Connection {
     oauth_state: Option<String>,
     /// Negotiated cipher name (stored for deferred PUSH_REPLY)
     negotiated_cipher: Option<String>,
+    /// Identity from the verified client certificate
+    cert_identity: Option<corevpn_crypto::CertificateIdentity>,
 }
 
 impl Connection {
@@ -83,6 +85,7 @@ impl Connection {
             pending_push_reply: None,
             oauth_state: None,
             negotiated_cipher: None,
+            cert_identity: None,
         }
     }
 
@@ -131,27 +134,33 @@ pub struct PendingOAuth {
 /// Shared OAuth state between HTTP handler and VPN server
 pub type PendingOAuthMap = Arc<RwLock<HashMap<String, PendingOAuth>>>;
 
-/// Revocation check backed by the revoked-clients file. The file (a few
-/// hundred bytes per revoked client) is re-read on every client
-/// certificate check and re-parsed when its contents change, so a
-/// revocation written by a separate web UI process or by
-/// `corevpn-server revoke` applies to the next handshake.
+/// How often the revoked-clients file is re-read, and connected sessions
+/// are checked against it
+const REVOCATION_REFRESH: Duration = Duration::from_secs(5);
+
+/// Revocation check backed by the revoked-clients file.
+///
+/// Handshakes consult an in-memory copy, so no file I/O happens on the
+/// handshake path (which runs under the global connections lock). A
+/// background task calls [`Self::refresh`] every [`REVOCATION_REFRESH`],
+/// so a revocation written by `corevpn-server revoke` or a separate web
+/// UI process applies within a few seconds, without a restart.
 #[derive(Debug)]
 struct FileRevocationCheck {
     path: PathBuf,
     /// Raw file contents last parsed, and the list parsed from them
-    state: std::sync::Mutex<(Vec<u8>, corevpn_config::RevocationList)>,
+    state: parking_lot::RwLock<(Vec<u8>, corevpn_config::RevocationList)>,
 }
 
 impl FileRevocationCheck {
     /// Load the list; fails if the file exists but cannot be parsed
     fn load(path: PathBuf) -> Result<Self> {
         let bytes = Self::read(&path)?;
-        let list = corevpn_config::RevocationList::load(&path)
+        let list = Self::parse(&path, &bytes)
             .map_err(|e| anyhow::anyhow!("Failed to load revocation list: {}", e))?;
         Ok(Self {
             path,
-            state: std::sync::Mutex::new((bytes, list)),
+            state: parking_lot::RwLock::new((bytes, list)),
         })
     }
 
@@ -162,30 +171,53 @@ impl FileRevocationCheck {
             other => other,
         }
     }
+
+    fn parse(path: &Path, bytes: &[u8]) -> Result<corevpn_config::RevocationList> {
+        if bytes.is_empty() {
+            return Ok(corevpn_config::RevocationList::default());
+        }
+        serde_json::from_slice(bytes).map_err(|e| anyhow::anyhow!("{}: {}", path.display(), e))
+    }
+
+    /// Re-read the file (blocking I/O; call off the async runtime). On a
+    /// read or parse error the previous list is kept, so a damaged file
+    /// does not lock everyone out.
+    fn refresh(&self) {
+        let bytes = match Self::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                warn!("Keeping previous revocation list: {}", e);
+                return;
+            }
+        };
+        if bytes == self.state.read().0 {
+            return;
+        }
+        match Self::parse(&self.path, &bytes) {
+            Ok(list) => *self.state.write() = (bytes, list),
+            Err(e) => warn!("Keeping previous revocation list: {}", e),
+        }
+    }
+
+    /// Whether a certificate with this identity is revoked
+    fn is_identity_revoked(&self, identity: &corevpn_crypto::CertificateIdentity) -> bool {
+        match &identity.common_name {
+            Some(name) => self
+                .state
+                .read()
+                .1
+                .is_revoked(name, identity.not_before_unix),
+            None => false,
+        }
+    }
 }
 
 impl corevpn_protocol::RevocationCheck for FileRevocationCheck {
     fn is_revoked(&self, end_entity: &rustls::pki_types::CertificateDer<'_>) -> bool {
-        let Ok(identity) = corevpn_crypto::CertificateIdentity::from_der(end_entity) else {
-            return true; // unparseable: fail closed
-        };
-        let Some(name) = identity.common_name else {
-            return false;
-        };
-
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        match Self::read(&self.path) {
-            Ok(bytes) if bytes != state.0 => {
-                match corevpn_config::RevocationList::load(&self.path) {
-                    Ok(list) => *state = (bytes, list),
-                    // Keep the last good list rather than locking everyone out
-                    Err(e) => warn!("Keeping previous revocation list: {}", e),
-                }
-            }
-            Ok(_) => {}
-            Err(e) => warn!("Keeping previous revocation list: {}", e),
+        match corevpn_crypto::CertificateIdentity::from_der(end_entity) {
+            Ok(identity) => self.is_identity_revoked(&identity),
+            Err(_) => true, // unparseable: fail closed
         }
-        state.1.is_revoked(&name, identity.not_before_unix)
     }
 }
 
@@ -198,6 +230,8 @@ pub struct VpnServer {
     address_pool: AddressPool,
     connections: ConnectionMap,
     tls_config: Option<Arc<rustls::ServerConfig>>,
+    /// Revoked-clients list, shared with the TLS client verifier
+    revocation: Arc<FileRevocationCheck>,
     /// tls-auth HMAC key (loaded from ta.key)
     tls_auth_key: Option<Arc<[u8; 256]>>,
     /// Connection logger
@@ -230,8 +264,9 @@ impl VpnServer {
         let address_pool = AddressPool::new(Some(subnet), None)
             .map_err(|e| anyhow::anyhow!("Invalid address pool configuration: {}", e))?;
 
-        // Load TLS configuration
-        let tls_config = Self::load_tls_config(&config)?;
+        // Load the revocation list and TLS configuration
+        let revocation = Arc::new(FileRevocationCheck::load(config.revocation_list_path())?);
+        let tls_config = Self::load_tls_config(&config, revocation.clone())?;
 
         // Load tls-auth key if enabled
         let tls_auth_key = Self::load_tls_auth_key(&config);
@@ -279,6 +314,7 @@ impl VpnServer {
             address_pool,
             connections: Arc::new(RwLock::new(HashMap::new())),
             tls_config,
+            revocation,
             tls_auth_key,
             connection_logger,
             anonymizer,
@@ -299,7 +335,10 @@ impl VpnServer {
         }
     }
 
-    fn load_tls_config(config: &ServerConfig) -> Result<Option<Arc<rustls::ServerConfig>>> {
+    fn load_tls_config(
+        config: &ServerConfig,
+        revocation: Arc<FileRevocationCheck>,
+    ) -> Result<Option<Arc<rustls::ServerConfig>>> {
         // Check if certificates exist
         let cert_path = config.server_cert_path();
         let key_path = config.server_key_path();
@@ -325,8 +364,7 @@ impl VpnServer {
         let ca_certs = load_certs_from_pem(&ca_pem)
             .map_err(|e| anyhow::anyhow!("Failed to parse CA cert: {}", e))?;
 
-        let revocation = FileRevocationCheck::load(config.revocation_list_path())?;
-        let tls_config = create_server_config(certs, key, ca_certs, Some(Arc::new(revocation)))
+        let tls_config = create_server_config(certs, key, ca_certs, Some(revocation))
             .map_err(|e| anyhow::anyhow!("Failed to create TLS config: {}", e))?;
 
         Ok(Some(tls_config))
@@ -519,6 +557,23 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
         }
     });
 
+    // Re-read the revocation list and drop sessions it now revokes
+    let server_revocation = server.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(REVOCATION_REFRESH);
+        loop {
+            interval.tick().await;
+            let check = server_revocation.revocation.clone();
+            if tokio::task::spawn_blocking(move || check.refresh())
+                .await
+                .is_err()
+            {
+                warn!("Revocation list refresh task failed");
+            }
+            disconnect_revoked_sessions(&server_revocation).await;
+        }
+    });
+
     // Spawn log cleanup task
     let logger = server.connection_logger.clone();
     tokio::spawn(async move {
@@ -618,6 +673,51 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Drop connected sessions whose client certificate has been revoked
+async fn disconnect_revoked_sessions(server: &VpnServer) {
+    let revoked: Vec<_> = {
+        let map = server.connections.read();
+        map.iter()
+            .filter(|(_, conn)| {
+                conn.cert_identity
+                    .as_ref()
+                    .is_some_and(|id| server.revocation.is_identity_revoked(id))
+            })
+            .map(|(addr, conn)| {
+                (
+                    *addr,
+                    conn.connection_id,
+                    conn.username.clone(),
+                    conn.duration(),
+                    conn.stats.clone(),
+                )
+            })
+            .collect()
+    };
+
+    for (addr, connection_id, username, duration, stats) in &revoked {
+        warn!(
+            "Disconnecting {} ({:?}): client certificate revoked",
+            addr, username
+        );
+        let event = ConnectionEventBuilder::with_id(*connection_id).disconnected(
+            *addr,
+            username.clone(),
+            DisconnectReason::AdminTerminated,
+            *duration,
+            Some(stats.clone()),
+        );
+        server.log_event(event).await;
+    }
+
+    if !revoked.is_empty() {
+        let mut map = server.connections.write();
+        for (addr, ..) in &revoked {
+            map.remove(addr);
+        }
+    }
 }
 
 /// Cleanup stale connections
@@ -910,13 +1010,16 @@ async fn handle_control_packet(
                             conn.auth_method = AuthMethod::Certificate;
                             // The verified client certificate is the identity;
                             // a username the client claims is not trusted.
-                            conn.username = tls
+                            conn.cert_identity = tls
                                 .peer_certificates()
                                 .and_then(|certs| certs.into_iter().next())
                                 .and_then(|cert| {
                                     corevpn_crypto::CertificateIdentity::from_der(&cert).ok()
-                                })
-                                .and_then(|id| id.common_name);
+                                });
+                            conn.username = conn
+                                .cert_identity
+                                .as_ref()
+                                .and_then(|id| id.common_name.clone());
                         }
 
                         // Read client's key_method_v2 from TLS plaintext
@@ -2602,6 +2705,14 @@ mod revocation_tests {
                 .replace("aaaa", "bbbb"),
         )
         .unwrap();
+        // Handshakes use the cached list until the background refresh runs
+        assert!(!check.is_revoked(&der));
+        check.refresh();
+        assert!(check.is_revoked(&der));
+
+        // A damaged file keeps the last good list
+        std::fs::write(&path, "{ not json").unwrap();
+        check.refresh();
         assert!(check.is_revoked(&der));
     }
 }
