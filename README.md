@@ -71,10 +71,10 @@ CoreVPN accepts only post-quantum key exchange, on the VPN control channel and o
 Requirements and migration:
 
 - **Clients** need OpenSSL 3.5+ (e.g. OpenVPN 2.6+ built against it). Generated `.ovpn` files set `tls-groups`, `tls-ciphersuites` and `data-ciphers` to match; older OpenSSL rejects those group names, so the client fails at startup instead of falling back to a classical connection.
-- **Client certificates are required** and must chain to the server's CA.
-- **Existing Ed25519 PKI** keeps working: a pre-migration CA still issues new certificates (ML-DSA keys, Ed25519 CA signature). To become fully post-quantum, run `corevpn-server setup` into a new data directory and reissue client configs. Ed25519 acceptance will be removed in a future release.
+- **Client certificates are required**, must chain to the server's CA and identify the user (Common Name). Revoking a client in the web UI refuses its existing certificates at the next handshake.
+- **Existing Ed25519 PKI** keeps working: existing client configs still connect, and a pre-migration CA still issues new certificates (ML-DSA keys, Ed25519 CA signature). To become fully post-quantum, run `corevpn-server setup` into a new data directory and reissue client configs. Ed25519 acceptance will be removed in a future release.
 - **OAuth sign-in** needs a browser with `X25519MLKEM768` support (Chrome 131+, Firefox 132+, Safari 26+).
-- ML-KEM and ML-DSA come from [AWS-LC](https://github.com/aws/aws-lc) via `aws-lc-rs`; AWS-LC's ML-KEM is FIPS 140-3 validated. Outbound HTTPS to identity providers is not restricted.
+- ML-KEM and ML-DSA come from [AWS-LC](https://github.com/aws/aws-lc) via `aws-lc-rs`; AWS-LC's ML-KEM is FIPS 140-3 validated. Outbound HTTPS to identity providers prefers ML-KEM but falls back to classical key exchange, so providers without post-quantum support still work.
 
 ## Quick Start
 

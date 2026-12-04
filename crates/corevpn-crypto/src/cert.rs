@@ -177,6 +177,99 @@ impl CertificateAuthority {
     }
 }
 
+/// Common Name every CA reloaded from disk was given before the
+/// post-quantum release: the old `from_pem` failed to read the real subject,
+/// so it signed client certificates with this issuer name instead.
+const LEGACY_RELOADED_CA_CN: &str = "CoreVPN CA";
+
+/// Trust anchors for verifying client certificates issued by `ca_der`.
+///
+/// Besides the CA itself, this includes a compatibility anchor: the CA's own
+/// public key under the subject `CN=CoreVPN CA`. Client certificates issued
+/// before the post-quantum release by a CA reloaded from disk name that
+/// subject as issuer (see [`LEGACY_RELOADED_CA_CN`]). They are still signed
+/// by the real CA key, so only the CA can have produced them.
+pub fn client_trust_anchors(
+    ca_der: &rustls_pki_types::CertificateDer<'_>,
+) -> Result<Vec<rustls_pki_types::TrustAnchor<'static>>> {
+    let anchor = webpki::anchor_from_trusted_cert(ca_der)
+        .map_err(|e| cert_err(format!("Invalid CA certificate: {e:?}")))?
+        .to_owned();
+
+    // Encode the legacy subject the way rcgen did, by building a throwaway
+    // certificate with it.
+    let mut params = CertificateParams::new(vec![]).map_err(cert_err)?;
+    params
+        .distinguished_name
+        .push(DnType::CommonName, LEGACY_RELOADED_CA_CN);
+    let throwaway_key = KeyPair::generate_for(&rcgen::PKCS_ED25519).map_err(cert_err)?;
+    let throwaway = params.self_signed(&throwaway_key).map_err(cert_err)?;
+    let legacy_subject = webpki::anchor_from_trusted_cert(throwaway.der())
+        .map_err(|e| cert_err(format!("{e:?}")))?
+        .subject
+        .to_vec();
+
+    let mut anchors = vec![anchor.clone()];
+    if anchor.subject.as_ref() != legacy_subject.as_slice() {
+        anchors.push(rustls_pki_types::TrustAnchor {
+            subject: legacy_subject.into(),
+            subject_public_key_info: anchor.subject_public_key_info.clone(),
+            name_constraints: None,
+        });
+    }
+    Ok(anchors)
+}
+
+/// Identity fields of a certificate, for authorization decisions
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateIdentity {
+    /// Subject Common Name, if present
+    pub common_name: Option<String>,
+    /// Start of the validity period (seconds since the Unix epoch)
+    pub not_before_unix: u64,
+}
+
+impl CertificateIdentity {
+    /// Parse the identity from a DER certificate
+    pub fn from_der(der: &[u8]) -> Result<Self> {
+        use x509_cert::der::asn1::{Ia5StringRef, PrintableStringRef, Utf8StringRef};
+        use x509_cert::der::oid::ObjectIdentifier;
+
+        const COMMON_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
+
+        let cert = X509Certificate::from_der(der).map_err(cert_err)?;
+        let common_name = cert
+            .tbs_certificate
+            .subject
+            .0
+            .iter()
+            .flat_map(|rdn| rdn.0.iter())
+            .find(|atv| atv.oid == COMMON_NAME)
+            .and_then(|atv| {
+                let value = &atv.value;
+                value
+                    .decode_as::<Utf8StringRef<'_>>()
+                    .map(|s| s.to_string())
+                    .or_else(|_| {
+                        value
+                            .decode_as::<PrintableStringRef<'_>>()
+                            .map(|s| s.to_string())
+                    })
+                    .or_else(|_| value.decode_as::<Ia5StringRef<'_>>().map(|s| s.to_string()))
+                    .ok()
+            });
+        Ok(Self {
+            common_name,
+            not_before_unix: cert
+                .tbs_certificate
+                .validity
+                .not_before
+                .to_unix_duration()
+                .as_secs(),
+        })
+    }
+}
+
 fn pem_der(pem_str: &str, what: &str) -> Result<rustls_pki_types::CertificateDer<'static>> {
     let block = pem::parse(pem_str)
         .map_err(|e| CryptoError::InvalidPem(format!("Failed to parse {what} PEM: {e}")))?;
@@ -269,21 +362,26 @@ impl Certificate {
 
         let now = rustls_pki_types::UnixTime::now();
         let verify = |usage| {
-            end_entity.verify_for_usage(
-                ACCEPTED_SIGNATURE_ALGORITHMS,
-                std::slice::from_ref(&anchor),
-                &[],
-                now,
-                usage,
-                None,
-                None,
-            )
-        };
-        match verify(webpki::KeyUsage::client_auth()) {
-            Ok(_) => Ok(()),
-            Err(_) => verify(webpki::KeyUsage::server_auth())
+            end_entity
+                .verify_for_usage(
+                    ACCEPTED_SIGNATURE_ALGORITHMS,
+                    std::slice::from_ref(&anchor),
+                    &[],
+                    now,
+                    usage,
+                    None,
+                    None,
+                )
                 .map(|_| ())
-                .map_err(|e| cert_err(format!("Certificate chain invalid: {e:?}"))),
+        };
+        match (
+            verify(webpki::KeyUsage::client_auth()),
+            verify(webpki::KeyUsage::server_auth()),
+        ) {
+            (Ok(()), _) | (_, Ok(())) => Ok(()),
+            (Err(client), Err(server)) => Err(cert_err(format!(
+                "Certificate chain invalid (as client: {client:?}; as server: {server:?})"
+            ))),
         }
     }
 
@@ -510,6 +608,96 @@ mod tests {
         let client = ca.issue_client_certificate("carol", None, 30).unwrap();
         assert!(is_ml_dsa_65(&client.cert_pem));
         client.validate().unwrap();
+    }
+
+    /// A client certificate exactly as the pre-post-quantum code issued it:
+    /// `setup` made the CA with its real subject, then `from_pem` reloaded it
+    /// under `CN=CoreVPN CA` (same key) and signed the client with that.
+    fn legacy_client_cert() -> (String, String) {
+        use rcgen013 as old;
+        let ca_key = old::KeyPair::generate_for(&old::PKCS_ED25519).unwrap();
+        let mut ca_params = old::CertificateParams::new(vec![]).unwrap();
+        ca_params
+            .distinguished_name
+            .push(old::DnType::CommonName, "Acme CA");
+        ca_params
+            .distinguished_name
+            .push(old::DnType::OrganizationName, "Acme");
+        ca_params.is_ca = old::IsCa::Ca(old::BasicConstraints::Unconstrained);
+        let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
+
+        let mut reloaded = old::CertificateParams::new(vec![]).unwrap();
+        reloaded
+            .distinguished_name
+            .push(old::DnType::CommonName, "CoreVPN CA");
+        reloaded.is_ca = old::IsCa::Ca(old::BasicConstraints::Unconstrained);
+        let reloaded = reloaded.self_signed(&ca_key).unwrap();
+
+        let client_key = old::KeyPair::generate_for(&old::PKCS_ED25519).unwrap();
+        let mut client = old::CertificateParams::new(vec![]).unwrap();
+        client
+            .distinguished_name
+            .push(old::DnType::CommonName, "alice");
+        client.extended_key_usages = vec![old::ExtendedKeyUsagePurpose::ClientAuth];
+        let client_pem = client
+            .signed_by(&client_key, &reloaded, &ca_key)
+            .unwrap()
+            .pem();
+        (ca_pem, client_pem)
+    }
+
+    fn verify_client(client_pem: &str, anchors: &[rustls_pki_types::TrustAnchor<'_>]) -> bool {
+        let der = pem_der(client_pem, "client").unwrap();
+        webpki::EndEntityCert::try_from(&der)
+            .unwrap()
+            .verify_for_usage(
+                ACCEPTED_SIGNATURE_ALGORITHMS,
+                anchors,
+                &[],
+                rustls_pki_types::UnixTime::now(),
+                webpki::KeyUsage::client_auth(),
+                None,
+                None,
+            )
+            .is_ok()
+    }
+
+    #[test]
+    fn test_legacy_client_certs_chain_via_compat_anchor() {
+        let (ca_pem, client_pem) = legacy_client_cert();
+        let ca_der = pem_der(&ca_pem, "ca").unwrap();
+
+        let real_only = [webpki::anchor_from_trusted_cert(&ca_der).unwrap()];
+        assert!(
+            !verify_client(&client_pem, &real_only),
+            "bug no longer reproduced"
+        );
+
+        let anchors = client_trust_anchors(&ca_der).unwrap();
+        assert_eq!(anchors.len(), 2);
+        assert!(verify_client(&client_pem, &anchors));
+    }
+
+    #[test]
+    fn test_compat_anchor_requires_the_real_ca_key() {
+        let (_, client_pem) = legacy_client_cert();
+        // A different CA: its compat anchor has the right name but wrong key.
+        let (other_ca_pem, _) = legacy_client_cert();
+        let anchors = client_trust_anchors(&pem_der(&other_ca_pem, "ca").unwrap()).unwrap();
+        assert!(!verify_client(&client_pem, &anchors));
+    }
+
+    #[test]
+    fn test_certificate_identity() {
+        let ca = CertificateAuthority::new("CoreVPN CA", "CoreVPN", 365).unwrap();
+        let cert = ca.issue_client_certificate("alice", None, 30).unwrap();
+        let id = CertificateIdentity::from_der(&pem_der(&cert.cert_pem, "c").unwrap()).unwrap();
+        assert_eq!(id.common_name.as_deref(), Some("alice"));
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(id.not_before_unix <= now && now - id.not_before_unix < 60);
     }
 
     #[test]

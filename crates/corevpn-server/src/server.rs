@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -129,6 +130,57 @@ pub struct PendingOAuth {
 
 /// Shared OAuth state between HTTP handler and VPN server
 pub type PendingOAuthMap = Arc<RwLock<HashMap<String, PendingOAuth>>>;
+
+/// Revocation check backed by the revoked-clients file. The file is
+/// re-read whenever its modification time changes, so revocations made by
+/// a separate web UI process apply to the next handshake.
+#[derive(Debug)]
+struct FileRevocationCheck {
+    path: PathBuf,
+    state: std::sync::Mutex<(
+        Option<std::time::SystemTime>,
+        corevpn_config::RevocationList,
+    )>,
+}
+
+impl FileRevocationCheck {
+    /// Load the list; fails if the file exists but cannot be parsed
+    fn load(path: PathBuf) -> Result<Self> {
+        let modified = Self::modified(&path);
+        let list = corevpn_config::RevocationList::load(&path)
+            .map_err(|e| anyhow::anyhow!("Failed to load revocation list: {}", e))?;
+        Ok(Self {
+            path,
+            state: std::sync::Mutex::new((modified, list)),
+        })
+    }
+
+    fn modified(path: &Path) -> Option<std::time::SystemTime> {
+        std::fs::metadata(path).and_then(|m| m.modified()).ok()
+    }
+}
+
+impl corevpn_protocol::RevocationCheck for FileRevocationCheck {
+    fn is_revoked(&self, end_entity: &rustls::pki_types::CertificateDer<'_>) -> bool {
+        let Ok(identity) = corevpn_crypto::CertificateIdentity::from_der(end_entity) else {
+            return true; // unparseable: fail closed
+        };
+        let Some(name) = identity.common_name else {
+            return false;
+        };
+
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let modified = Self::modified(&self.path);
+        if modified != state.0 {
+            match corevpn_config::RevocationList::load(&self.path) {
+                Ok(list) => *state = (modified, list),
+                // Keep the last good list rather than locking everyone out
+                Err(e) => warn!("Keeping previous revocation list: {}", e),
+            }
+        }
+        state.1.is_revoked(&name, identity.not_before_unix)
+    }
+}
 
 /// Server state
 pub struct VpnServer {
@@ -266,7 +318,8 @@ impl VpnServer {
         let ca_certs = load_certs_from_pem(&ca_pem)
             .map_err(|e| anyhow::anyhow!("Failed to parse CA cert: {}", e))?;
 
-        let tls_config = create_server_config(certs, key, ca_certs)
+        let revocation = FileRevocationCheck::load(config.revocation_list_path())?;
+        let tls_config = create_server_config(certs, key, ca_certs, Some(Arc::new(revocation)))
             .map_err(|e| anyhow::anyhow!("Failed to create TLS config: {}", e))?;
 
         Ok(Some(tls_config))
@@ -848,6 +901,15 @@ async fn handle_control_packet(
                             );
                             conn.protocol.set_state(ProtocolState::KeyExchange);
                             conn.auth_method = AuthMethod::Certificate;
+                            // The verified client certificate is the identity;
+                            // a username the client claims is not trusted.
+                            conn.username = tls
+                                .peer_certificates()
+                                .and_then(|certs| certs.into_iter().next())
+                                .and_then(|cert| {
+                                    corevpn_crypto::CertificateIdentity::from_der(&cert).ok()
+                                })
+                                .and_then(|id| id.common_name);
                         }
 
                         // Read client's key_method_v2 from TLS plaintext
@@ -886,46 +948,51 @@ async fn handle_control_packet(
                                             );
                                         }
                                         if let Some(ref user) = client_km.username {
-                                            conn.username = Some(user.clone());
+                                            if conn.username.as_deref() != Some(user.as_str()) {
+                                                debug!(
+                                                    "Ignoring username {:?} claimed by {}; certificate identity is {:?}",
+                                                    user, peer_addr, conn.username
+                                                );
+                                            }
                                         }
 
                                         // Negotiate cipher via NCP (Negotiable Crypto Parameters)
                                         // Parse client's IV_CIPHERS from peer_info
-                                        let negotiated_cipher = if let Some(ref pi) =
-                                            client_km.peer_info
-                                        {
-                                            // Extract IV_CIPHERS line
-                                            let client_ciphers: Vec<&str> = pi
-                                                .lines()
-                                                .find(|l| l.starts_with("IV_CIPHERS="))
-                                                .map(|l| l.trim_start_matches("IV_CIPHERS="))
-                                                .unwrap_or("")
-                                                .split(':')
-                                                .filter(|s| !s.is_empty())
-                                                .collect();
-                                            // Pick first cipher from client list that we support
-                                            let server_cipher =
-                                                server.config.security.cipher.to_uppercase();
-                                            // Only 256-bit AEADs: 128-bit keys drop to
-                                            // 64-bit security against Grover's algorithm.
-                                            let supported = ["AES-256-GCM", "CHACHA20-POLY1305"];
-                                            client_ciphers
-                                                .iter()
-                                                .map(|c| c.to_uppercase())
-                                                .find(|c| supported.contains(&c.as_str()))
-                                                .unwrap_or_else(|| {
-                                                    if !client_ciphers.is_empty() {
-                                                        warn!(
-                                                            "{} offered no 256-bit data cipher ({}); falling back to {}",
-                                                            peer_addr,
-                                                            client_ciphers.join(":"),
-                                                            server_cipher
-                                                        );
-                                                    }
-                                                    server_cipher.clone()
-                                                })
+                                        // Only 256-bit AEADs: 128-bit keys drop to 64-bit
+                                        // security against Grover's algorithm.
+                                        let server_cipher =
+                                            server.config.security.cipher.to_uppercase();
+                                        let client_ciphers: Vec<String> = client_km
+                                            .peer_info
+                                            .as_deref()
+                                            .and_then(|pi| {
+                                                pi.lines()
+                                                    .find_map(|l| l.strip_prefix("IV_CIPHERS="))
+                                            })
+                                            .map(|list| {
+                                                list.split(':')
+                                                    .filter(|c| !c.is_empty())
+                                                    .map(str::to_uppercase)
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        let negotiated_cipher = if client_ciphers.is_empty() {
+                                            // No NCP list (legacy `cipher` option): use ours.
+                                            server_cipher
+                                        } else if let Some(c) = client_ciphers.iter().find(|c| {
+                                            matches!(
+                                                c.as_str(),
+                                                "AES-256-GCM" | "CHACHA20-POLY1305"
+                                            )
+                                        }) {
+                                            c.clone()
                                         } else {
-                                            server.config.security.cipher.to_uppercase()
+                                            connections.remove(&peer_addr);
+                                            anyhow::bail!(
+                                                "{} offered no 256-bit data cipher ({}); refusing",
+                                                peer_addr,
+                                                client_ciphers.join(":")
+                                            );
                                         };
                                         debug!(
                                             "Negotiated cipher: {} for {}",

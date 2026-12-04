@@ -287,9 +287,27 @@ async fn revoke_client(
         return Redirect::to("/admin/clients?error=invalid_id");
     }
 
-    // In a real implementation, this would revoke the client certificate
-    // For now, just redirect back
-    Redirect::to("/admin/clients")
+    // Revoke every certificate issued to this client so far. The VPN server
+    // re-reads the list on its next handshake; a later reissue is valid.
+    let path = state.config.revocation_list_path();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let result = corevpn_config::RevocationList::load(&path).and_then(|mut list| {
+        list.revoke(&id, now);
+        list.save(&path)
+    });
+    match result {
+        Ok(()) => {
+            tracing::info!("Revoked client certificates for {}", id);
+            Redirect::to("/admin/clients?revoked=1")
+        }
+        Err(e) => {
+            tracing::error!("Failed to revoke client {}: {}", id, e);
+            Redirect::to("/admin/clients?error=revoke_failed")
+        }
+    }
 }
 
 /// Download mobile-optimized client config

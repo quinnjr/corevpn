@@ -47,18 +47,23 @@ pub struct MlDsaSigningKey {
 impl MlDsaSigningKey {
     /// Parse a PKCS#8 DER ML-DSA private key of any parameter set
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self> {
+        let mut last_error = None;
         for (signing, algorithm) in ML_DSA_VARIANTS {
-            if let Ok(key_pair) = PqdsaKeyPair::from_pkcs8(signing, der) {
-                return Ok(Self {
-                    key_pair,
-                    algorithm,
-                    pkcs8: Zeroizing::new(der.to_vec()),
-                });
+            match PqdsaKeyPair::from_pkcs8(signing, der) {
+                Ok(key_pair) => {
+                    return Ok(Self {
+                        key_pair,
+                        algorithm,
+                        pkcs8: Zeroizing::new(der.to_vec()),
+                    });
+                }
+                Err(e) => last_error = Some(e),
             }
         }
-        Err(CryptoError::InvalidPem(
-            "not an ML-DSA PKCS#8 private key".into(),
-        ))
+        Err(CryptoError::InvalidPem(format!(
+            "not a usable ML-DSA PKCS#8 private key: {}",
+            last_error.map(|e| e.to_string()).unwrap_or_default()
+        )))
     }
 
     /// The private key as a PKCS#8 PEM block
@@ -101,14 +106,23 @@ impl CaSigningKey {
     /// Parse a PEM private key, trying ML-DSA first
     pub fn from_pem(key_pem: &str) -> Result<Self> {
         let block = pem::parse(key_pem).map_err(|e| CryptoError::InvalidPem(e.to_string()))?;
-        if block.tag() == "PRIVATE KEY" {
-            if let Ok(key) = MlDsaSigningKey::from_pkcs8_der(block.contents()) {
-                return Ok(Self::MlDsa(key));
+        let ml_dsa_error = if block.tag() == "PRIVATE KEY" {
+            match MlDsaSigningKey::from_pkcs8_der(block.contents()) {
+                Ok(key) => return Ok(Self::MlDsa(key)),
+                Err(e) => Some(e),
             }
-        }
+        } else {
+            None
+        };
         rcgen::KeyPair::from_pem(key_pem)
             .map(Self::Rcgen)
-            .map_err(|e| CryptoError::InvalidPem(e.to_string()))
+            .map_err(|e| {
+                let classical = format!("not a supported classical key: {e}");
+                CryptoError::InvalidPem(match ml_dsa_error {
+                    Some(ml_dsa) => format!("{ml_dsa}; {classical}"),
+                    None => classical,
+                })
+            })
     }
 
     /// The private key as a PEM block
@@ -169,6 +183,41 @@ mod tests {
 
         let signature = loaded.sign(b"message").unwrap();
         assert_eq!(signature.len(), ML_DSA_65_SIGNING.signature_len());
+    }
+
+    #[test]
+    fn openssl_generated_ml_dsa_keys_load() {
+        use std::process::Command;
+        // OpenSSL 3.5+ writes seed+expanded PKCS#8 by default; skip if absent.
+        for alg in ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] {
+            let Ok(out) = Command::new("openssl")
+                .args(["genpkey", "-algorithm", alg])
+                .output()
+            else {
+                return;
+            };
+            if !out.status.success() {
+                eprintln!("skipping: openssl cannot generate {alg}");
+                return;
+            }
+            let key = CaSigningKey::from_pem(&String::from_utf8(out.stdout).unwrap())
+                .unwrap_or_else(|e| panic!("{alg}: {e}"));
+            assert!(key.is_post_quantum(), "{alg}");
+            key.sign(b"msg").unwrap();
+        }
+    }
+
+    #[test]
+    fn unparseable_key_error_mentions_both_attempts() {
+        let garbage = pem::encode(&pem::Pem::new(
+            "PRIVATE KEY",
+            vec![0x30, 0x03, 0x02, 0x01, 0x00],
+        ));
+        let Err(err) = CaSigningKey::from_pem(&garbage) else {
+            panic!("garbage key loaded");
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("ML-DSA") && msg.contains("classical"), "{msg}");
     }
 
     #[test]

@@ -1027,6 +1027,11 @@ impl ServerConfig {
         self.server.data_dir.join("ca.key")
     }
 
+    /// Get the revoked-clients list path
+    pub fn revocation_list_path(&self) -> PathBuf {
+        self.server.data_dir.join("revoked-clients.json")
+    }
+
     /// Get server certificate path
     pub fn server_cert_path(&self) -> PathBuf {
         self.server.data_dir.join("server.crt")

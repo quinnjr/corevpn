@@ -99,9 +99,11 @@ enum Commands {
 #[tokio::main]
 async fn main() -> Result<()> {
     // Process-default rustls provider, used only by outbound HTTPS (e.g. to
-    // OAuth identity providers). Every TLS endpoint CoreVPN serves uses the
-    // post-quantum-only corevpn_protocol::pq_crypto_provider() instead.
-    rustls::crypto::ring::default_provider()
+    // OAuth identity providers): aws-lc-rs defaults, which prefer
+    // X25519MLKEM768 but fall back to classical groups for providers that
+    // lack it. Every TLS endpoint CoreVPN serves uses the post-quantum-only
+    // corevpn_protocol::pq_crypto_provider() instead.
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install rustls crypto provider");
 

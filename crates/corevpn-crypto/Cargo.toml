@@ -40,6 +40,8 @@ chrono = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]
+# Reproduces certificates issued before the post-quantum release
+rcgen013 = { package = "rcgen", version = "0.13" }
 tokio = { workspace = true }
 criterion = { workspace = true }
 

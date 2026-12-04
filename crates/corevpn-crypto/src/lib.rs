@@ -21,7 +21,10 @@ pub mod kdf;
 pub mod keys;
 pub mod pq;
 
-pub use cert::{Certificate, CertificateAuthority, CertificateRequest, parse_static_key};
+pub use cert::{
+    Certificate, CertificateAuthority, CertificateIdentity, CertificateRequest,
+    client_trust_anchors, parse_static_key,
+};
 pub use cipher::{Cipher, CipherSuite, DataChannelKey, PacketCipher};
 pub use error::{CryptoError, Result};
 pub use hmac_auth::HmacAuth;

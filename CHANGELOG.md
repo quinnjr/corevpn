@@ -12,7 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New CAs, server and client certificates use ML-DSA-65. Ed25519 certificates are still accepted during migration.
 - The data channel negotiates only AES-256-GCM or CHACHA20-POLY1305. `security.cipher` and client configs reject anything else.
 - Generated `.ovpn` files set `tls-groups`, `tls-ciphersuites` and `data-ciphers`. Clients need OpenSSL 3.5+.
-- The server now requires a client certificate that chains to its CA.
+- The server now requires a client certificate that chains to its CA. Client certificates issued before this release still connect, including those whose issuer name was wrong (see Fixed).
+- The connection's username comes from the verified client certificate's Common Name, not from the name the client claims.
+- A client whose `IV_CIPHERS` list has no 256-bit cipher is refused instead of being pushed a cipher it never offered.
+- Outbound HTTPS (e.g. to identity providers) uses aws-lc-rs and prefers `X25519MLKEM768`, falling back to classical groups. rustls deprecated its ring provider because ring has no post-quantum support.
+
+### Added
+- Client revocation: the web UI's Revoke button (previously a no-op) records the client in `revoked-clients.json`. Every certificate issued to that name up to that moment is refused at the next handshake, and a later reissue is valid. The VPN server picks up changes without a restart.
 
 ### Fixed
 - The CLI client accepted any server certificate without verifying its chain or handshake signature.
@@ -20,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Certificate::validate_chain` compared issuer names without verifying the signature.
 - A CA loaded from disk issued certificates naming only its CN as issuer, dropping the rest of its subject.
 - NCP could negotiate AES-128-GCM while the server keyed the session for AES-256-GCM.
+- The CLI client always offered AES-128-GCM and ignored the cipher the server pushed, so it could key a different data cipher from the server.
 
 ## [0.1.0] - 2026-01-02
 

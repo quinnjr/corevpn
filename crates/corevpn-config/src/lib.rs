@@ -7,10 +7,12 @@
 
 pub mod client;
 pub mod generator;
+pub mod revocation;
 pub mod server;
 
 pub use client::{ClientConfig, ClientConfigBuilder};
 pub use generator::ConfigGenerator;
+pub use revocation::RevocationList;
 pub use server::{
     AuditSettings, AuditSinkConfig, ConnectionLogAnonymization, ConnectionLogEvents,
     ConnectionLogMode, ConnectionLogRetention, LoggingSettings, ServerConfig,

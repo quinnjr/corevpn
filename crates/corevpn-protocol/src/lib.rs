@@ -23,6 +23,6 @@ pub use packet::{Packet, PacketHeader};
 pub use reliable::{ReliableConfig, ReliableTransport, TlsRecordReassembler};
 pub use session::{ProcessedPacket, ProtocolSession, ProtocolState};
 pub use tls::{
-    TlsClientHandler, TlsHandler, create_client_config, create_server_config, load_certs_from_pem,
-    load_key_from_pem, pq_crypto_provider, pq_server_config_builder,
+    RevocationCheck, TlsClientHandler, TlsHandler, create_client_config, create_server_config,
+    load_certs_from_pem, load_key_from_pem, pq_crypto_provider, pq_server_config_builder,
 };

@@ -274,21 +274,96 @@ impl<'a> Write for VecWriter<'a> {
     }
 }
 
+/// Decides whether a verified client certificate has been revoked
+pub trait RevocationCheck: std::fmt::Debug + Send + Sync {
+    /// Return `true` to reject `end_entity`. Called only after its chain
+    /// has been verified.
+    fn is_revoked(&self, end_entity: &CertificateDer<'_>) -> bool;
+}
+
+/// Client certificate verifier: webpki chain verification, then a
+/// [`RevocationCheck`].
+#[derive(Debug)]
+struct ClientVerifier {
+    inner: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    revocation: Option<Arc<dyn RevocationCheck>>,
+}
+
+impl rustls::server::danger::ClientCertVerifier for ClientVerifier {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> std::result::Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        let verified = self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)?;
+        if self
+            .revocation
+            .as_ref()
+            .is_some_and(|r| r.is_revoked(end_entity))
+        {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::Revoked,
+            ));
+        }
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 /// Create the VPN control channel TLS server config
 ///
 /// Uses [`pq_crypto_provider`] and requires every client to present a
-/// certificate that chains to one of `client_ca_certs`.
+/// certificate that chains to one of `client_ca_certs` (see
+/// [`corevpn_crypto::client_trust_anchors`] for the pre-upgrade
+/// compatibility anchor) and that `revocation` does not reject.
 pub fn create_server_config(
     cert_chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
     client_ca_certs: Vec<CertificateDer<'static>>,
+    revocation: Option<Arc<dyn RevocationCheck>>,
 ) -> Result<Arc<ServerConfig>> {
-    let client_verifier = WebPkiClientVerifier::builder_with_provider(
-        root_store(client_ca_certs)?,
-        pq_crypto_provider(),
-    )
-    .build()
-    .map_err(tls_err)?;
+    let mut roots = rustls::RootCertStore::empty();
+    for ca in &client_ca_certs {
+        roots
+            .roots
+            .extend(corevpn_crypto::client_trust_anchors(ca).map_err(tls_err)?);
+    }
+    if roots.is_empty() {
+        return Err(tls_err("no CA certificates configured"));
+    }
+
+    let inner = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), pq_crypto_provider())
+        .build()
+        .map_err(tls_err)?;
+    let client_verifier = Arc::new(ClientVerifier { inner, revocation });
 
     let config = pq_server_config_builder()?
         .with_client_cert_verifier(client_verifier)
@@ -611,6 +686,7 @@ mod tests {
             pki.server.0.clone(),
             pki.server.1.clone_key(),
             pki.ca.clone(),
+            None,
         )
         .unwrap()
     }
@@ -756,6 +832,7 @@ mod tests {
             pki.client.0.clone(),
             pki.client.1.clone_key(),
             pki.ca.clone(),
+            None,
         )
         .unwrap();
         let err = handshake(client_config(&pki), server).unwrap_err();
@@ -907,6 +984,40 @@ mod tests {
             return;
         };
         assert!(!out.contains("pq-ok"), "{out}");
+    }
+
+    #[derive(Debug)]
+    struct RevokeCn(&'static str);
+
+    impl RevocationCheck for RevokeCn {
+        fn is_revoked(&self, end_entity: &CertificateDer<'_>) -> bool {
+            corevpn_crypto::CertificateIdentity::from_der(end_entity)
+                .unwrap()
+                .common_name
+                .as_deref()
+                == Some(self.0)
+        }
+    }
+
+    #[test]
+    fn revoked_client_is_refused_and_others_are_not() {
+        let pki = new_pki(); // client CN is "alice"
+        let with = |check: RevokeCn| {
+            create_server_config(
+                pki.server.0.clone(),
+                pki.server.1.clone_key(),
+                pki.ca.clone(),
+                Some(Arc::new(check)),
+            )
+            .unwrap()
+        };
+
+        let err = handshake(client_config(&pki), with(RevokeCn("alice"))).unwrap_err();
+        assert_eq!(
+            err,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::Revoked)
+        );
+        handshake(client_config(&pki), with(RevokeCn("bob"))).unwrap();
     }
 
     fn classical_ca(alg: &'static rcgen::SignatureAlgorithm) -> CertificateAuthority {

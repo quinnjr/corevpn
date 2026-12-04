@@ -75,11 +75,17 @@ impl VpnClient {
             self.config.remote, self.config.protocol
         );
 
-        // Determine cipher suite
-        let cipher_suite = match self.config.cipher.to_uppercase().as_str() {
-            "CHACHA20-POLY1305" => CipherSuite::ChaCha20Poly1305,
-            "AES-256-GCM" => CipherSuite::Aes256Gcm,
-            other => bail!("Unsupported cipher: {}", other),
+        // Data channel ciphers to offer via NCP: 256-bit AEADs only, the
+        // configured cipher first. The server's pushed choice is applied
+        // before keys are installed.
+        let offered_ciphers = offered_data_ciphers(&self.config.cipher, &self.config.data_ciphers);
+        let cipher_suite = match offered_ciphers.first() {
+            Some(first) => data_cipher_suite(first).context("offered cipher is supported")?,
+            None => bail!(
+                "No supported data cipher in config (cipher {}, data-ciphers {}); need AES-256-GCM or CHACHA20-POLY1305",
+                self.config.cipher,
+                self.config.data_ciphers.join(":")
+            ),
         };
 
         // Bind UDP socket
@@ -168,9 +174,10 @@ impl VpnClient {
             ),
             username: None,
             password: None,
-            peer_info: Some(
-                "IV_VER=corevpn-0.4.0\nIV_PLAT=linux\nIV_NCP=2\nIV_TCPNL=1\nIV_PROTO=30\nIV_CIPHERS=CHACHA20-POLY1305:AES-256-GCM:AES-128-GCM\n".to_string()
-            ),
+            peer_info: Some(format!(
+                "IV_VER=corevpn-0.4.0\nIV_PLAT=linux\nIV_NCP=2\nIV_TCPNL=1\nIV_PROTO=30\nIV_CIPHERS={}\n",
+                offered_ciphers.join(":")
+            )),
         };
 
         let km_bytes = client_km.encode(false); // false = client
@@ -412,6 +419,21 @@ impl VpnClient {
                 .map_err(|e| anyhow::anyhow!("PRF key expansion failed: {}", e))?;
 
         let km = KeyMaterial::from_openvpn_key2_block(&key_block);
+
+        // Key the data channel with the cipher the server pushed (NCP)
+        if let Some(pushed) = push_reply
+            .options
+            .iter()
+            .find_map(|o| o.strip_prefix("cipher "))
+        {
+            let pushed = pushed.trim().to_uppercase();
+            if !offered_ciphers.contains(&pushed) {
+                bail!("Server pushed cipher {} that was not offered", pushed);
+            }
+            let suite = data_cipher_suite(&pushed).context("offered cipher is supported")?;
+            session.set_cipher_suite(suite);
+            info!("Data channel cipher: {}", pushed);
+        }
 
         // Install keys (false = client side: encrypt with client key, decrypt with server key)
         session.install_keys(&km, false);
@@ -854,4 +876,47 @@ fn add_route(network: &str, netmask: &str, gateway: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The data channel cipher suite for an OpenVPN cipher name, if supported
+fn data_cipher_suite(name: &str) -> Option<CipherSuite> {
+    match name.to_uppercase().as_str() {
+        "CHACHA20-POLY1305" => Some(CipherSuite::ChaCha20Poly1305),
+        "AES-256-GCM" => Some(CipherSuite::Aes256Gcm),
+        _ => None,
+    }
+}
+
+/// Supported ciphers to offer in `IV_CIPHERS`: `cipher` first, then
+/// `data-ciphers`, uppercased, deduplicated, unsupported (e.g. 128-bit)
+/// ones dropped.
+fn offered_data_ciphers(cipher: &str, data_ciphers: &[String]) -> Vec<String> {
+    let mut offered: Vec<String> = Vec::new();
+    for name in std::iter::once(cipher).chain(data_ciphers.iter().map(String::as_str)) {
+        let name = name.trim().to_uppercase();
+        if data_cipher_suite(&name).is_some() && !offered.contains(&name) {
+            offered.push(name);
+        }
+    }
+    offered
+}
+
+#[cfg(test)]
+mod cipher_tests {
+    use super::*;
+
+    #[test]
+    fn offers_configured_cipher_first_and_drops_128_bit() {
+        let data = [
+            "AES-128-GCM".to_string(),
+            "aes-256-gcm".into(),
+            "CHACHA20-POLY1305".into(),
+        ];
+        assert_eq!(
+            offered_data_ciphers("CHACHA20-POLY1305", &data),
+            ["CHACHA20-POLY1305", "AES-256-GCM"]
+        );
+        assert_eq!(offered_data_ciphers("AES-256-GCM", &[]), ["AES-256-GCM"]);
+        assert!(offered_data_ciphers("AES-128-GCM", &["BF-CBC".into()]).is_empty());
+    }
 }
