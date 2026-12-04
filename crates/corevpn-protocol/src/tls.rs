@@ -738,7 +738,24 @@ mod tests {
     /// the OpenVPN control-packet layer, without retransmit stalls.
     #[test]
     fn pq_handshake_completes_through_control_channel() {
+        control_channel_handshake(false);
+    }
+
+    /// Packets of a multi-packet flight arriving out of order must be
+    /// reassembled, not dropped
+    #[test]
+    fn pq_handshake_survives_reordered_control_packets() {
+        control_channel_handshake(true);
+    }
+
+    fn control_channel_handshake(reverse_batches: bool) {
         use crate::{ProcessedPacket, ProtocolSession};
+        let order = |mut batch: Vec<Bytes>| {
+            if reverse_batches {
+                batch.reverse();
+            }
+            batch
+        };
 
         let pki = new_pki();
         let suite = corevpn_crypto::CipherSuite::default();
@@ -756,7 +773,7 @@ mod tests {
         let (mut server_queued, mut client_queued) = (false, false);
 
         for _ in 0..200 {
-            for pkt in std::mem::take(&mut to_server) {
+            for pkt in order(std::mem::take(&mut to_server)) {
                 match server.process_packet(&pkt).unwrap() {
                     ProcessedPacket::HardReset { .. } => {
                         to_client.push(server.create_hard_reset_response().unwrap());
@@ -775,7 +792,7 @@ mod tests {
             }
             flush_session(&mut server, &mut to_client);
 
-            for pkt in std::mem::take(&mut to_client) {
+            for pkt in order(std::mem::take(&mut to_client)) {
                 match client.process_packet(&pkt).unwrap() {
                     ProcessedPacket::HardResetAck => drain_tls(
                         &mut client,

@@ -633,6 +633,7 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
     let mut udp_buf = vec![0u8; 65535];
     let mut tun_buf = vec![0u8; 65535];
     let mut ping_interval = tokio::time::interval(Duration::from_secs(10));
+    let mut retransmit_interval = tokio::time::interval(CONTROL_TIMER_INTERVAL);
 
     loop {
         tokio::select! {
@@ -668,6 +669,11 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
                     }
                 }
             }
+            // Retransmit unacknowledged control packets even when the peer
+            // is silent (e.g. the last packet of a flight was lost)
+            _ = retransmit_interval.tick() => {
+                send_control_timers(&server, &socket).await;
+            }
             // Send keepalive pings to established connections
             _ = ping_interval.tick() => {
                 send_keepalive_pings(&server, &socket).await;
@@ -682,6 +688,36 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// How often control-channel retransmit timers are checked
+const CONTROL_TIMER_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Send due control-channel retransmits, and queued control packets that
+/// now fit in the send window, for every connection
+async fn send_control_timers(server: &VpnServer, socket: &UdpSocket) {
+    let to_send: Vec<(SocketAddr, Bytes)> = {
+        let mut map = server.connections.write();
+        let mut out = Vec::new();
+        for (addr, conn) in map.iter_mut() {
+            match conn.protocol.take_queued_control_packets() {
+                Ok(packets) => out.extend(packets.into_iter().map(|p| (*addr, p))),
+                Err(e) => warn!("Control packets for {}: {}", addr, e),
+            }
+            out.extend(
+                conn.protocol
+                    .get_retransmits()
+                    .into_iter()
+                    .map(|p| (*addr, p)),
+            );
+        }
+        out
+    };
+    for (addr, packet) in to_send {
+        if let Err(e) = socket.send_to(&packet, addr).await {
+            debug!("Control retransmit to {} failed: {}", addr, e);
+        }
+    }
 }
 
 /// Drop connected sessions whose client certificate has been revoked
@@ -723,10 +759,27 @@ async fn disconnect_revoked_sessions(server: &VpnServer) {
 
     if !revoked.is_empty() {
         let mut map = server.connections.write();
-        for (addr, ..) in &revoked {
-            if let Some(conn) = map.remove(addr) {
-                server.release_connection(&conn);
-            }
+        for (addr, connection_id, ..) in &revoked {
+            remove_connection_if(server, &mut map, addr, *connection_id);
+        }
+    }
+}
+
+/// Remove the connection at `addr` if it is still the one identified by
+/// `connection_id` (a new hard reset from the same address may have
+/// replaced it since it was selected), returning its VPN address
+fn remove_connection_if(
+    server: &VpnServer,
+    map: &mut HashMap<SocketAddr, Connection>,
+    addr: &SocketAddr,
+    connection_id: ConnectionId,
+) {
+    if map
+        .get(addr)
+        .is_some_and(|conn| conn.connection_id == connection_id)
+    {
+        if let Some(conn) = map.remove(addr) {
+            server.release_connection(&conn);
         }
     }
 }
@@ -767,10 +820,8 @@ async fn cleanup_stale_connections(server: &VpnServer, timeout: Duration) {
 
     // Remove stale connections
     let mut map = server.connections.write();
-    for (addr, _, _, _, _) in &stale_connections {
-        if let Some(conn) = map.remove(addr) {
-            server.release_connection(&conn);
-        }
+    for (addr, connection_id, ..) in &stale_connections {
+        remove_connection_if(server, &mut map, addr, *connection_id);
     }
 
     info!("Cleaned up {} stale connections", stale_connections.len());
@@ -2760,6 +2811,17 @@ mod revocation_tests {
         cleanup_stale_connections(&server, Duration::ZERO).await;
         assert!(server.connections.read().is_empty());
         assert_eq!(server.address_pool.available_v4(), free);
+        // A connection that replaced the selected one is left alone
+        add(3);
+        let addr: SocketAddr = ([192, 0, 2, 1], 3).into();
+        remove_connection_if(
+            &server,
+            &mut server.connections.write(),
+            &addr,
+            ConnectionId::new(),
+        );
+        assert!(server.connections.read().contains_key(&addr));
+        assert_eq!(server.address_pool.available_v4(), free - 1);
     }
 
     #[test]

@@ -194,10 +194,14 @@ impl VpnClient {
             }
 
             // Receive data from server
-            let n = tokio::time::timeout(std::time::Duration::from_secs(10), socket.recv(&mut buf))
-                .await
-                .context("Timeout during TLS handshake")?
-                .context("Failed to receive during TLS handshake")?;
+            let n = recv_control(
+                &socket,
+                &mut session,
+                &mut buf,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .context("TLS handshake")?;
 
             let result = session
                 .process_packet(&buf[..n])
@@ -323,13 +327,14 @@ impl VpnClient {
             }
 
             // Need more data from network (longer timeout to allow OAuth auth)
-            let recv_result = tokio::time::timeout(
+            let recv_result = recv_control(
+                &socket,
+                &mut session,
+                &mut buf,
                 std::time::Duration::from_secs(120),
-                socket.recv(&mut buf),
             )
             .await
-            .context("Timeout waiting for server key exchange (if OAuth, did you complete auth?)")?
-            .context("Failed to receive during key exchange")?;
+            .context("Waiting for server key exchange (if OAuth, did you complete auth?)")?;
 
             debug!(
                 "Received {} bytes from server during KM exchange",
@@ -832,6 +837,41 @@ impl VpnClient {
 }
 
 /// Calculate the byte size of a server KeyMethodV2 message
+/// Receive one datagram during the handshake. While waiting, retransmit
+/// unacknowledged control packets and send queued ones that now fit the
+/// send window, so a lost packet does not stall the exchange until the
+/// server happens to send something. Fails after `limit` of silence.
+async fn recv_control(
+    socket: &UdpSocket,
+    session: &mut ProtocolSession,
+    buf: &mut [u8],
+    limit: std::time::Duration,
+) -> Result<usize> {
+    const TICK: std::time::Duration = std::time::Duration::from_millis(500);
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        match tokio::time::timeout(TICK, socket.recv(buf)).await {
+            Ok(received) => return received.context("Failed to receive from server"),
+            Err(_) if tokio::time::Instant::now() >= deadline => {
+                bail!(
+                    "Timed out after {:?} without a reply from the server",
+                    limit
+                )
+            }
+            Err(_) => {
+                for packet in session
+                    .take_queued_control_packets()
+                    .map_err(|e| anyhow::anyhow!("Failed to create control packets: {}", e))?
+                    .into_iter()
+                    .chain(session.get_retransmits())
+                {
+                    socket.send(&packet).await?;
+                }
+            }
+        }
+    }
+}
+
 fn calculate_km_size(data: &[u8]) -> Result<usize> {
     // Server KM2 format (no pre_master):
     // 4 (literal zero) + 1 (key method) + 32 (random1) + 32 (random2) = 69

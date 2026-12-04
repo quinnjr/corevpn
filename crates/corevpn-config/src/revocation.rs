@@ -43,9 +43,20 @@ impl RevocationList {
 
     /// Run `f` on the list while holding the list's exclusive lock, so no
     /// revocation can happen in between (used to issue a certificate for
-    /// the current generation)
+    /// the current generation).
+    ///
+    /// If the lock cannot be taken (e.g. the list is on a read-only mount,
+    /// as in a Kubernetes server pod), the list is read without it. That is
+    /// safe: a revocation racing with issuance can only leave the new
+    /// certificate revoked, never let a revoked one through.
     pub fn with_lock<T>(path: &Path, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
-        let _lock = Self::lock(path)?;
+        let _lock = match Self::lock(path) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                tracing::debug!("Reading {} without its lock: {e}", path.display());
+                None
+            }
+        };
         f(&Self::load(path)?)
     }
 
@@ -60,13 +71,40 @@ impl RevocationList {
         Ok(list)
     }
 
-    /// Take the exclusive lock (released when the returned file is dropped)
+    /// Take the exclusive lock (released when the returned file is dropped).
+    ///
+    /// The lock file is shared by every user that manages the list (e.g.
+    /// root running `corevpn-server revoke` and the `corevpn` service), so
+    /// it is created world-writable, and opened read-only if write access is
+    /// denied anyway (flock does not need it on local filesystems).
     fn lock(path: &Path) -> Result<std::fs::File> {
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
+        let lock_path = path.with_extension("json.lock");
+        let lock = match std::fs::OpenOptions::new()
             .write(true)
-            .open(path.with_extension("json.lock"))?;
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(created) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let everyone = std::fs::Permissions::from_mode(0o666);
+                    if let Err(e) = created.set_permissions(everyone) {
+                        tracing::warn!("Cannot share {}: {e}", lock_path.display());
+                    }
+                }
+                created
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                match std::fs::OpenOptions::new().write(true).open(&lock_path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        std::fs::File::open(&lock_path)?
+                    }
+                    other => other?,
+                }
+            }
+            Err(e) => return Err(e.into()),
+        };
         fs4::FileExt::lock(&lock)?;
         Ok(lock)
     }
@@ -186,6 +224,54 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(RevocationList::load(&path).unwrap().revoked.len(), 16);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_file_is_shared_between_users() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        RevocationList::update(&path, |list| list.revoke("alice")).unwrap();
+        let lock = path.with_extension("json.lock");
+        let mode = std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o666);
+
+        // A lock file this user may only read (as if root created it
+        // before the sharing fix) still works
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o444)).unwrap();
+        RevocationList::update(&path, |list| list.revoke("bob")).unwrap();
+        assert_eq!(RevocationList::load(&path).unwrap().revoked.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issuance_reads_a_read_only_list_without_the_lock() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        let mut list = RevocationList::default();
+        list.revoke("alice");
+        list.save(&path).unwrap();
+
+        // Directory not writable: the lock file cannot be created
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let generation =
+            RevocationList::with_lock(&path, |list| Ok(list.current_generation("alice")));
+        let update = RevocationList::update(&path, |list| list.revoke("bob"));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(generation.unwrap(), 1);
+        // root bypasses directory permissions, so only check as non-root
+        if !std::fs::metadata("/proc/self")
+            .map(|m| {
+                use std::os::unix::fs::MetadataExt as _;
+                m.uid() == 0
+            })
+            .unwrap_or(false)
+        {
+            assert!(update.is_err(), "writing still needs the lock");
+        }
     }
 
     #[test]

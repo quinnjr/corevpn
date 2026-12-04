@@ -125,23 +125,22 @@ impl ReliableTransport {
 
     /// Process received packet
     ///
-    /// Returns the payload if this is the next expected packet,
-    /// otherwise buffers it for later delivery.
-    pub fn receive(&mut self, packet_id: u32, data: Bytes) -> Result<Option<Bytes>> {
+    /// Returns the payloads that are now deliverable in order: this packet
+    /// followed by any buffered packets it makes contiguous. Empty if the
+    /// packet is out of order (it is buffered) or a duplicate.
+    pub fn receive(&mut self, packet_id: u32, data: Bytes) -> Result<Vec<Bytes>> {
         // Queue ACK
         self.pending_acks.push_back(packet_id);
 
         if packet_id == self.next_recv_id {
-            // In order - deliver immediately
+            // In order - deliver it and everything buffered right after it
+            let mut delivered = vec![data];
             self.next_recv_id = self.next_recv_id.wrapping_add(1);
-
-            // Check for buffered packets that can now be delivered
-            while let Some(_buffered) = self.out_of_order.remove(&self.next_recv_id) {
+            while let Some(buffered) = self.out_of_order.remove(&self.next_recv_id) {
+                delivered.push(buffered);
                 self.next_recv_id = self.next_recv_id.wrapping_add(1);
-                // Note: in a real implementation, we'd queue these for delivery
             }
-
-            Ok(Some(data))
+            Ok(delivered)
         } else if packet_id > self.next_recv_id {
             // Out of order - buffer
             // Security: Limit buffer size to prevent DoS
@@ -151,10 +150,10 @@ impl ReliableTransport {
                 ));
             }
             self.out_of_order.insert(packet_id, data);
-            Ok(None)
+            Ok(Vec::new())
         } else {
             // Duplicate - ignore
-            Ok(None)
+            Ok(Vec::new())
         }
     }
 
@@ -346,17 +345,40 @@ mod tests {
 
         // Receive packet 0
         let data = transport.receive(0, Bytes::from_static(b"first")).unwrap();
-        assert!(data.is_some());
+        assert_eq!(data, vec![Bytes::from_static(b"first")]);
 
-        // Receive packet 2 (out of order)
-        let data = transport.receive(2, Bytes::from_static(b"third")).unwrap();
-        assert!(data.is_none()); // Buffered
+        // Receive packets 3 and 2 (out of order)
+        assert!(
+            transport
+                .receive(3, Bytes::from_static(b"fourth"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            transport
+                .receive(2, Bytes::from_static(b"third"))
+                .unwrap()
+                .is_empty()
+        );
 
-        // Receive packet 1
+        // Packet 1 fills the gap: 1, 2 and 3 are delivered in order
         let data = transport.receive(1, Bytes::from_static(b"second")).unwrap();
-        assert!(data.is_some());
+        assert_eq!(
+            data,
+            vec![
+                Bytes::from_static(b"second"),
+                Bytes::from_static(b"third"),
+                Bytes::from_static(b"fourth"),
+            ]
+        );
 
-        // Packet 2 should now be deliverable (in a real impl)
+        // Duplicates deliver nothing
+        assert!(
+            transport
+                .receive(2, Bytes::from_static(b"third"))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

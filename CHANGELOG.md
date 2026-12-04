@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The CLI client always offered AES-128-GCM and ignored the cipher the server pushed, so it could key a different data cipher from the server.
 - The control channel failed with "send window full" when a handshake flight exceeded 8 packets (any ML-DSA handshake). Packets beyond the window now wait for ACKs, and ACKs are sent immediately instead of being held with nothing to send them later.
 - The TLS handlers fed rustls at most 4 KB per batch of records, so a large record (e.g. a 5 KB certificate) could get stuck.
+- Control packets that arrived ahead of a lost or reordered one were dropped when the gap filled, corrupting the TLS stream.
+- Control packets were only retransmitted when a packet from the peer arrived, so losing the last packet of a flight stalled the handshake. The server and CLI now retransmit on a timer.
+- Disconnected sessions never returned their VPN address to the pool.
 
 ## [0.1.0] - 2026-01-02
 
