@@ -98,7 +98,9 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Install the ring crypto provider for rustls before any TLS operations
+    // Process-default rustls provider, used only by outbound HTTPS (e.g. to
+    // OAuth identity providers). Every TLS endpoint CoreVPN serves uses the
+    // post-quantum-only corevpn_protocol::pq_crypto_provider() instead.
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("Failed to install rustls crypto provider");

@@ -260,7 +260,13 @@ impl VpnServer {
         let key = load_key_from_pem(&key_pem)
             .map_err(|e| anyhow::anyhow!("Failed to parse server key: {}", e))?;
 
-        let tls_config = create_server_config(certs, key, None)
+        // Every client must present a certificate issued by our CA.
+        let ca_pem = std::fs::read_to_string(config.ca_cert_path())
+            .map_err(|e| anyhow::anyhow!("Failed to read CA cert: {}", e))?;
+        let ca_certs = load_certs_from_pem(&ca_pem)
+            .map_err(|e| anyhow::anyhow!("Failed to parse CA cert: {}", e))?;
+
+        let tls_config = create_server_config(certs, key, ca_certs)
             .map_err(|e| anyhow::anyhow!("Failed to create TLS config: {}", e))?;
 
         Ok(Some(tls_config))
@@ -833,9 +839,12 @@ async fn handle_control_packet(
                         if conn.protocol.state() == ProtocolState::TlsHandshake {
                             let tls_ver = tls.protocol_version().unwrap_or("unknown");
                             let tls_cs = tls.cipher_suite().unwrap_or("unknown");
+                            let tls_kx = tls
+                                .key_exchange_group()
+                                .unwrap_or_else(|| "unknown".to_string());
                             info!(
-                                "TLS handshake complete with {} (version={}, cipher={})",
-                                peer_addr, tls_ver, tls_cs
+                                "TLS handshake complete with {} (version={}, cipher={}, kx={})",
+                                peer_addr, tls_ver, tls_cs, tls_kx
                             );
                             conn.protocol.set_state(ProtocolState::KeyExchange);
                             conn.auth_method = AuthMethod::Certificate;
@@ -897,16 +906,24 @@ async fn handle_control_packet(
                                             // Pick first cipher from client list that we support
                                             let server_cipher =
                                                 server.config.security.cipher.to_uppercase();
-                                            // Server supports AES-256-GCM, AES-128-GCM, CHACHA20-POLY1305
-                                            let supported =
-                                                ["AES-256-GCM", "AES-128-GCM", "CHACHA20-POLY1305"];
+                                            // Only 256-bit AEADs: 128-bit keys drop to
+                                            // 64-bit security against Grover's algorithm.
+                                            let supported = ["AES-256-GCM", "CHACHA20-POLY1305"];
                                             client_ciphers
                                                 .iter()
-                                                .find(|c| {
-                                                    supported.contains(&c.to_uppercase().as_str())
+                                                .map(|c| c.to_uppercase())
+                                                .find(|c| supported.contains(&c.as_str()))
+                                                .unwrap_or_else(|| {
+                                                    if !client_ciphers.is_empty() {
+                                                        warn!(
+                                                            "{} offered no 256-bit data cipher ({}); falling back to {}",
+                                                            peer_addr,
+                                                            client_ciphers.join(":"),
+                                                            server_cipher
+                                                        );
+                                                    }
+                                                    server_cipher.clone()
                                                 })
-                                                .map(|c| c.to_string())
-                                                .unwrap_or_else(|| server_cipher.clone())
                                         } else {
                                             server.config.security.cipher.to_uppercase()
                                         };
@@ -1990,7 +2007,9 @@ async fn run_oauth_server(
     let certs = load_certs_from_pem(&cert_pem)?;
     let key = load_key_from_pem(&key_pem)?;
 
-    let tls_config = rustls::ServerConfig::builder()
+    // Same PQ-only provider as the VPN; browsers need X25519MLKEM768
+    // support (Chrome 131+, Firefox 132+, Safari 26+).
+    let tls_config = corevpn_protocol::pq_server_config_builder()?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| anyhow::anyhow!("Failed to build TLS config for OAuth: {}", e))?;

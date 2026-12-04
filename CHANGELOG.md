@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Post-quantum only.** TLS (VPN control channel and OAuth callback) is TLS 1.3 with ML-KEM key exchange only (`X25519MLKEM768`, `SecP256r1MLKEM768`, `MLKEM1024`, `MLKEM768`) and 256-bit cipher suites only.
+- New CAs, server and client certificates use ML-DSA-65. Ed25519 certificates are still accepted during migration.
+- The data channel negotiates only AES-256-GCM or CHACHA20-POLY1305. `security.cipher` and client configs reject anything else.
+- Generated `.ovpn` files set `tls-groups`, `tls-ciphersuites` and `data-ciphers`. Clients need OpenSSL 3.5+.
+- The server now requires a client certificate that chains to its CA.
+
+### Fixed
+- The CLI client accepted any server certificate without verifying its chain or handshake signature.
+- The server never requested client certificates, but recorded certificate authentication for every handshake.
+- `Certificate::validate_chain` compared issuer names without verifying the signature.
+- A CA loaded from disk issued certificates naming only its CN as issuer, dropping the rest of its subject.
+- NCP could negotiate AES-128-GCM while the server keyed the session for AES-256-GCM.
+
 ## [0.1.0] - 2026-01-02
 
 ### Added

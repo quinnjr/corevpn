@@ -454,9 +454,6 @@ impl VpnClient {
 
     /// Set up TLS client handler
     fn setup_tls_client(&self) -> Result<TlsClientHandler> {
-        // Install ring as the crypto provider for rustls
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         // Parse CA certificate
         let ca_certs = load_certs_from_pem(&self.config.ca_pem)
             .map_err(|e| anyhow::anyhow!("Failed to load CA cert: {}", e))?;

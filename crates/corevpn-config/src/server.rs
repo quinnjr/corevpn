@@ -869,6 +869,17 @@ impl ServerConfig {
         // Validate hostname or IP address
         Self::validate_hostname_or_ip(&self.server.public_host)?;
 
+        // Data channel: 256-bit AEADs only (post-quantum strength)
+        if !matches!(
+            self.security.cipher.to_lowercase().as_str(),
+            "chacha20-poly1305" | "aes-256-gcm"
+        ) {
+            return Err(ConfigError::ValidationError(format!(
+                "security.cipher must be chacha20-poly1305 or aes-256-gcm, got '{}'",
+                self.security.cipher
+            )));
+        }
+
         // Validate subnet
         self.network
             .subnet
@@ -1077,5 +1088,14 @@ mod tests {
 
         config.server.public_host = String::new();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_rejects_128_bit_data_cipher() {
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.security.cipher = "aes-128-gcm".into();
+        assert!(config.validate().is_err());
+        config.security.cipher = "aes-256-gcm".into();
+        assert!(config.validate().is_ok());
     }
 }

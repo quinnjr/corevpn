@@ -8,10 +8,10 @@ Cryptographic primitives for CoreVPN - secure key exchange, encryption, and cert
 
 ## Features
 
-- **Key Exchange**: X25519 Diffie-Hellman for perfect forward secrecy
+- **Post-Quantum PKI**: ML-DSA-65 (FIPS 204) certificate authority, server and client certificates
+- **Post-Quantum Policy**: the accepted signature algorithms (ML-DSA, plus Ed25519 during migration)
 - **Encryption**: ChaCha20-Poly1305 and AES-256-GCM AEAD ciphers
-- **Signatures**: Ed25519 digital signatures
-- **Certificates**: X.509 certificate generation and validation
+- **Certificates**: X.509 generation and chain validation (signatures verified with webpki)
 - **Key Derivation**: HKDF-based key derivation
 - **HMAC Authentication**: OpenVPN-compatible tls-auth
 - **Secure Memory**: Zeroization of sensitive data
@@ -19,26 +19,24 @@ Cryptographic primitives for CoreVPN - secure key exchange, encryption, and cert
 ## Usage
 
 ```rust
-use corevpn_crypto::{CipherSuite, KeyMaterial, CertificateAuthority};
+use corevpn_crypto::CertificateAuthority;
 
-// Generate a Certificate Authority
-let ca = CertificateAuthority::generate("My VPN CA", 3650)?;
+// Generate an ML-DSA-65 Certificate Authority (10 years)
+let ca = CertificateAuthority::new("My VPN CA", "My Org", 3650)?;
 
-// Generate server certificate
-let (server_cert, server_key) = ca.generate_server_cert("vpn.example.com", 365)?;
+// Issue ML-DSA-65 server and client certificates
+let server = ca.issue_server_certificate("vpn.example.com", &["vpn.example.com".into()], &[], 365)?;
+let client = ca.issue_client_certificate("alice", Some("alice@example.com"), 90)?;
 
-// Generate client certificate
-let (client_cert, client_key) = ca.generate_client_cert("user@example.com", 90)?;
-
-// Create cipher suite for data channel
-let cipher = CipherSuite::new_chacha20_poly1305(&key_material)?;
-let encrypted = cipher.encrypt(&plaintext)?;
+// Verify the chain signature and validity period
+client.validate()?;
 ```
 
 ## Security
 
-This crate uses only audited, pure-Rust cryptographic implementations:
+This crate uses well-reviewed cryptographic implementations:
 
+- `aws-lc-rs` (AWS-LC) for ML-DSA; `rcgen` and `rustls-webpki` for certificates
 - `x25519-dalek` / `ed25519-dalek` for Curve25519 operations
 - `chacha20poly1305` / `aes-gcm` for AEAD encryption
 - `ring` for additional cryptographic primitives

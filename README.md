@@ -33,6 +33,7 @@
 |---------|:-------:|:-------:|
 | OpenVPN Protocol Compatible | ✅ | ✅ |
 | TLS 1.3 | ✅ | ❌ |
+| Post-Quantum Only (ML-KEM, ML-DSA) | ✅ | ❌ |
 | ChaCha20-Poly1305 | ✅ | ✅ |
 | OAuth2/OIDC Authentication | ✅ | ❌ |
 | SAML Authentication | ✅ | ❌ |
@@ -49,11 +50,31 @@
 - 🔐 **OpenVPN Protocol Compatibility** — Works with existing OpenVPN clients
 - 🔑 **Modern Authentication** — OAuth2, OIDC, SAML with Google, Microsoft, Okta support
 - 👻 **Ghost Mode** — Zero connection logging for privacy-focused deployments
-- 🔒 **Modern Security** — TLS 1.3, ChaCha20-Poly1305, Ed25519, AES-256-GCM
+- 🔒 **Post-Quantum Security** — TLS 1.3 with ML-KEM key exchange only, ML-DSA certificates, AES-256-GCM / ChaCha20-Poly1305
 - 🌐 **Web Admin Interface** — Manage clients, monitor connections, generate configs
 - 🖥️ **Desktop Client** — Native GUI built with OpenKit
 - 🐳 **Container Ready** — Docker, Kubernetes, Helm charts included
 - 📦 **Easy Deployment** — DEB, RPM, systemd, OpenRC packages
+
+## Post-Quantum Cryptography
+
+CoreVPN accepts only post-quantum key exchange, on the VPN control channel and on the OAuth callback endpoint:
+
+| Layer | Accepted |
+|-------|----------|
+| TLS version | 1.3 only |
+| Key exchange | `X25519MLKEM768`, `SecP256r1MLKEM768`, `MLKEM1024`, `MLKEM768` (classical-only groups are refused) |
+| TLS cipher suites | `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256` |
+| Data channel | `AES-256-GCM`, `CHACHA20-POLY1305` |
+| Certificates | ML-DSA-65 for everything newly issued; ML-DSA-44/87 and Ed25519 are also accepted |
+
+Requirements and migration:
+
+- **Clients** need OpenSSL 3.5+ (e.g. OpenVPN 2.6+ built against it). Generated `.ovpn` files set `tls-groups`, `tls-ciphersuites` and `data-ciphers` to match; older OpenSSL rejects those group names, so the client fails at startup instead of falling back to a classical connection.
+- **Client certificates are required** and must chain to the server's CA.
+- **Existing Ed25519 PKI** keeps working: a pre-migration CA still issues new certificates (ML-DSA keys, Ed25519 CA signature). To become fully post-quantum, run `corevpn-server setup` into a new data directory and reissue client configs. Ed25519 acceptance will be removed in a future release.
+- **OAuth sign-in** needs a browser with `X25519MLKEM768` support (Chrome 131+, Firefox 132+, Safari 26+).
+- ML-KEM and ML-DSA come from [AWS-LC](https://github.com/aws/aws-lc) via `aws-lc-rs`; AWS-LC's ML-KEM is FIPS 140-3 validated. Outbound HTTPS to identity providers is not restricted.
 
 ## Quick Start
 

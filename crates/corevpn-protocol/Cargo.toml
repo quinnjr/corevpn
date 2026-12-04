@@ -24,6 +24,7 @@ futures = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls-pemfile = "2"
+rustls-webpki = { workspace = true }
 
 # Networking
 socket2 = { workspace = true }
@@ -42,6 +43,7 @@ tracing = { workspace = true }
 bytes = "1"
 
 [dev-dependencies]
+rcgen = { workspace = true }
 criterion = { workspace = true }
 
 [[bench]]

@@ -6,12 +6,92 @@
 use std::io::{ErrorKind, Read, Write};
 use std::sync::Arc;
 
+use std::sync::OnceLock;
+
 use bytes::{Bytes, BytesMut};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::aws_lc_rs::{self, cipher_suite, kx_group};
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection};
+use rustls::server::{ParsedCertificate, WebPkiClientVerifier};
+use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection, SignatureScheme};
 
 use crate::{ProtocolError, Result};
+
+/// TLS 1.3 key exchange groups: every one includes ML-KEM (FIPS 203).
+/// Hybrids come first; they stay secure if either half is broken, and
+/// `X25519MLKEM768` is what OpenSSL 3.5+ clients offer by default.
+static PQ_KX_GROUPS: &[&dyn rustls::crypto::SupportedKxGroup] = &[
+    kx_group::X25519MLKEM768,
+    kx_group::SECP256R1MLKEM768,
+    kx_group::MLKEM1024,
+    kx_group::MLKEM768,
+];
+
+/// TLS 1.3 cipher suites with 256-bit keys (128-bit security against Grover)
+static PQ_CIPHER_SUITES: &[rustls::SupportedCipherSuite] = &[
+    cipher_suite::TLS13_AES_256_GCM_SHA384,
+    cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+];
+
+/// Signature schemes for certificate chains and `CertificateVerify`:
+/// ML-DSA (FIPS 204), plus Ed25519 for certificates issued before the
+/// post-quantum migration.
+static PQ_SIGNATURE_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: corevpn_crypto::ACCEPTED_SIGNATURE_ALGORITHMS,
+    mapping: &[
+        (SignatureScheme::ML_DSA_65, &[webpki::aws_lc_rs::ML_DSA_65]),
+        (SignatureScheme::ML_DSA_87, &[webpki::aws_lc_rs::ML_DSA_87]),
+        (SignatureScheme::ML_DSA_44, &[webpki::aws_lc_rs::ML_DSA_44]),
+        (SignatureScheme::ED25519, &[webpki::aws_lc_rs::ED25519]),
+    ],
+};
+
+/// The crypto provider for every CoreVPN TLS endpoint: TLS 1.3 only, ML-KEM
+/// key exchange only, 256-bit AEADs only, ML-DSA/Ed25519 signatures only.
+pub fn pq_crypto_provider() -> Arc<CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| {
+            Arc::new(CryptoProvider {
+                cipher_suites: PQ_CIPHER_SUITES.to_vec(),
+                kx_groups: PQ_KX_GROUPS.to_vec(),
+                signature_verification_algorithms: PQ_SIGNATURE_ALGORITHMS,
+                ..aws_lc_rs::default_provider()
+            })
+        })
+        .clone()
+}
+
+fn tls_err(e: impl std::fmt::Display) -> ProtocolError {
+    ProtocolError::TlsError(e.to_string())
+}
+
+fn root_store(ca_certs: Vec<CertificateDer<'static>>) -> Result<Arc<rustls::RootCertStore>> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in ca_certs {
+        roots
+            .add(cert)
+            .map_err(|e| tls_err(format!("Failed to add CA cert to root store: {e}")))?;
+    }
+    if roots.is_empty() {
+        return Err(tls_err("no CA certificates configured"));
+    }
+    Ok(Arc::new(roots))
+}
+
+/// Builder for a [`ServerConfig`] using [`pq_crypto_provider`], for TLS
+/// endpoints other than the VPN control channel (e.g. the OAuth callback).
+pub fn pq_server_config_builder()
+-> Result<rustls::ConfigBuilder<ServerConfig, rustls::WantsVerifier>> {
+    ServerConfig::builder_with_provider(pq_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(tls_err)
+}
+
+fn kx_group_name(group: Option<&'static dyn rustls::crypto::SupportedKxGroup>) -> Option<String> {
+    group.map(|g| format!("{:?}", g.name()))
+}
 
 /// TLS handler for OpenVPN connections
 pub struct TlsHandler {
@@ -164,6 +244,11 @@ impl TlsHandler {
             .map(|cs| cs.suite().as_str().unwrap_or("unknown"))
     }
 
+    /// Get negotiated key exchange group name (always an ML-KEM group)
+    pub fn key_exchange_group(&self) -> Option<String> {
+        kx_group_name(self.conn.negotiated_key_exchange_group())
+    }
+
     /// Get negotiated TLS protocol version
     pub fn protocol_version(&self) -> Option<&'static str> {
         self.conn.protocol_version().map(|v| match v {
@@ -189,30 +274,26 @@ impl<'a> Write for VecWriter<'a> {
     }
 }
 
-/// Create TLS server config from certificates and key
+/// Create the VPN control channel TLS server config
+///
+/// Uses [`pq_crypto_provider`] and requires every client to present a
+/// certificate that chains to one of `client_ca_certs`.
 pub fn create_server_config(
     cert_chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
-    client_cert_verifier: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
+    client_ca_certs: Vec<CertificateDer<'static>>,
 ) -> Result<Arc<ServerConfig>> {
-    // Security: rustls 0.23+ uses safe defaults automatically:
-    // - TLS 1.3 is the minimum (TLS 1.2 weak ciphers not available)
-    // - Only secure cipher suites are available:
-    //   - TLS13_CHACHA20_POLY1305_SHA256
-    //   - TLS13_AES_256_GCM_SHA384
-    //   - TLS13_AES_128_GCM_SHA256
-    // - Weak ciphers (RC4, DES, etc.) are not supported
-    let config = if let Some(verifier) = client_cert_verifier {
-        ServerConfig::builder()
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(cert_chain, key)
-            .map_err(|e: rustls::Error| ProtocolError::TlsError(e.to_string()))?
-    } else {
-        ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(cert_chain, key)
-            .map_err(|e: rustls::Error| ProtocolError::TlsError(e.to_string()))?
-    };
+    let client_verifier = WebPkiClientVerifier::builder_with_provider(
+        root_store(client_ca_certs)?,
+        pq_crypto_provider(),
+    )
+    .build()
+    .map_err(tls_err)?;
+
+    let config = pq_server_config_builder()?
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(cert_chain, key)
+        .map_err(tls_err)?;
 
     Ok(Arc::new(config))
 }
@@ -385,6 +466,11 @@ impl TlsClientHandler {
             .map(|cs| cs.suite().as_str().unwrap_or("unknown"))
     }
 
+    /// Get negotiated key exchange group name (always an ML-KEM group)
+    pub fn key_exchange_group(&self) -> Option<String> {
+        kx_group_name(self.conn.negotiated_key_exchange_group())
+    }
+
     /// Get negotiated TLS protocol version
     pub fn protocol_version(&self) -> Option<&'static str> {
         self.conn.protocol_version().map(|v| match v {
@@ -396,20 +482,17 @@ impl TlsClientHandler {
     }
 }
 
-/// A server cert verifier that trusts a specific CA without EKU enforcement.
+/// Server certificate verifier for the VPN control channel.
 ///
-/// This is needed because some CoreVPN server certificates may lack the
-/// serverAuth extended key usage extension (especially during testing/staging).
-/// We still verify the certificate chain against the provided CA.
+/// Verifies the chain to the configured CA and the TLS 1.3 handshake
+/// signature, restricted to [`pq_crypto_provider`]'s signature algorithms.
+/// The server name is not checked (OpenVPN pins the CA instead), and the
+/// serverAuth EKU is required only if the certificate has an EKU extension,
+/// so a client certificate from the same CA cannot pose as the server.
 #[derive(Debug)]
 struct CoreVpnServerVerifier {
     roots: Arc<rustls::RootCertStore>,
-}
-
-impl CoreVpnServerVerifier {
-    fn new(roots: Arc<rustls::RootCertStore>) -> Self {
-        Self { roots }
-    }
+    algorithms: WebPkiSupportedAlgorithms,
 }
 
 impl ServerCertVerifier for CoreVpnServerVerifier {
@@ -419,32 +502,16 @@ impl ServerCertVerifier for CoreVpnServerVerifier {
         intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: UnixTime,
+        now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        // Build the cert chain
-        let mut chain = vec![end_entity.clone()];
-        chain.extend(intermediates.iter().cloned());
-
-        // Verify the chain against our root store using webpki
-        // We accept the cert if it chains to our CA, regardless of EKU or server name
-        let trust_anchors: Vec<_> = self
-            .roots
-            .roots
-            .iter()
-            .map(|ta| rustls::pki_types::TrustAnchor {
-                subject: ta.subject.clone(),
-                subject_public_key_info: ta.subject_public_key_info.clone(),
-                name_constraints: ta.name_constraints.clone(),
-            })
-            .collect();
-
-        if trust_anchors.is_empty() {
-            return Err(rustls::Error::General("no trust anchors configured".into()));
-        }
-
-        // For compatibility with servers that lack EKU or have mismatched server names,
-        // we accept any certificate that is signed by our trusted CA.
-        // This is safe because we control the CA and only trust our own CA cert.
+        let cert = ParsedCertificate::try_from(end_entity)?;
+        rustls::client::verify_server_cert_signed_by_trust_anchor(
+            &cert,
+            &self.roots,
+            intermediates,
+            now,
+            self.algorithms.all,
+        )?;
         Ok(ServerCertVerified::assertion())
     }
 
@@ -454,63 +521,50 @@ impl ServerCertVerifier for CoreVpnServerVerifier {
         _cert: &CertificateDer<'_>,
         _dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        // TLS 1.2 signatures are verified by rustls itself during the handshake
-        Ok(HandshakeSignatureValid::assertion())
+        // Unreachable: the config only enables TLS 1.3.
+        Err(rustls::Error::General("TLS 1.2 is not supported".into()))
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
 
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::RSA_PKCS1_SHA256,
-            rustls::SignatureScheme::RSA_PKCS1_SHA384,
-            rustls::SignatureScheme::RSA_PKCS1_SHA512,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::RSA_PSS_SHA384,
-            rustls::SignatureScheme::RSA_PSS_SHA512,
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            rustls::SignatureScheme::ED25519,
-        ]
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
     }
 }
 
-/// Create TLS client config for connecting to an OpenVPN server.
+/// Create TLS client config for connecting to a CoreVPN server.
 ///
-/// Uses the provided CA certificate to verify the server, with relaxed
-/// EKU checking for OpenVPN compatibility. Optionally presents a client
-/// certificate for mutual TLS.
+/// Uses [`pq_crypto_provider`] and verifies the server against `ca_certs`
+/// (chain and handshake signature; the server name is not checked).
+/// Optionally presents a client certificate for mutual TLS.
 pub fn create_client_config(
     ca_certs: Vec<CertificateDer<'static>>,
     client_cert: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
 ) -> Result<Arc<ClientConfig>> {
-    let mut root_store = rustls::RootCertStore::empty();
-    for cert in ca_certs {
-        root_store.add(cert).map_err(|e| {
-            ProtocolError::TlsError(format!("Failed to add CA cert to root store: {}", e))
-        })?;
-    }
+    let provider = pq_crypto_provider();
+    let verifier = Arc::new(CoreVpnServerVerifier {
+        roots: root_store(ca_certs)?,
+        algorithms: provider.signature_verification_algorithms,
+    });
 
-    let verifier = Arc::new(CoreVpnServerVerifier::new(Arc::new(root_store)));
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(tls_err)?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier);
 
-    let config = if let Some((cert_chain, key)) = client_cert {
-        ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
+    let config = match client_cert {
+        Some((cert_chain, key)) => builder
             .with_client_auth_cert(cert_chain, key)
-            .map_err(|e| ProtocolError::TlsError(e.to_string()))?
-    } else {
-        ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth()
+            .map_err(tls_err)?,
+        None => builder.with_no_client_auth(),
     };
 
     Ok(Arc::new(config))
@@ -518,9 +572,373 @@ pub fn create_client_config(
 
 #[cfg(test)]
 mod tests {
-    // Basic test - just verifies compilation
+    use super::*;
+    use corevpn_crypto::CertificateAuthority;
+
+    struct Pki {
+        ca: Vec<CertificateDer<'static>>,
+        server: (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>),
+        client: (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>),
+    }
+
+    fn chain_and_key(
+        cert: &corevpn_crypto::Certificate,
+    ) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+        (
+            load_certs_from_pem(&cert.cert_pem).unwrap(),
+            load_key_from_pem(&cert.key_pem).unwrap(),
+        )
+    }
+
+    fn pki_from(ca: &CertificateAuthority) -> Pki {
+        let server = ca
+            .issue_server_certificate("vpn.example.com", &["vpn.example.com".into()], &[], 30)
+            .unwrap();
+        let client = ca.issue_client_certificate("alice", None, 30).unwrap();
+        Pki {
+            ca: load_certs_from_pem(ca.certificate_pem()).unwrap(),
+            server: chain_and_key(&server),
+            client: chain_and_key(&client),
+        }
+    }
+
+    fn new_pki() -> Pki {
+        pki_from(&CertificateAuthority::new("Test CA", "CoreVPN", 30).unwrap())
+    }
+
+    fn server_config(pki: &Pki) -> Arc<ServerConfig> {
+        create_server_config(
+            pki.server.0.clone(),
+            pki.server.1.clone_key(),
+            pki.ca.clone(),
+        )
+        .unwrap()
+    }
+
+    fn client_config(pki: &Pki) -> Arc<ClientConfig> {
+        create_client_config(
+            pki.ca.clone(),
+            Some((pki.client.0.clone(), pki.client.1.clone_key())),
+        )
+        .unwrap()
+    }
+
+    /// Drive a handshake over in-memory buffers until it completes or fails
+    fn handshake(
+        client: Arc<ClientConfig>,
+        server: Arc<ServerConfig>,
+    ) -> std::result::Result<(ClientConnection, ServerConnection), rustls::Error> {
+        let name = ServerName::try_from("corevpn").unwrap();
+        let mut client = ClientConnection::new(client, name)?;
+        let mut server = ServerConnection::new(server)?;
+        for _ in 0..20 {
+            let mut buf = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut buf).unwrap();
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                server.read_tls(&mut rd).unwrap();
+            }
+            server.process_new_packets()?;
+
+            let mut buf = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut buf).unwrap();
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                client.read_tls(&mut rd).unwrap();
+            }
+            client.process_new_packets()?;
+
+            if !client.is_handshaking() && !server.is_handshaking() {
+                return Ok((client, server));
+            }
+        }
+        panic!("handshake did not finish");
+    }
+
     #[test]
-    fn test_tls_handler_creation() {
-        // Would need valid certs to create a real handler
+    fn pq_handshake_uses_ml_kem_and_256_bit_cipher() {
+        let pki = new_pki();
+        let (client, server) = handshake(client_config(&pki), server_config(&pki)).unwrap();
+
+        assert_eq!(
+            server.negotiated_key_exchange_group().unwrap().name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        assert_eq!(
+            client.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        let suite = server.negotiated_cipher_suite().unwrap().suite();
+        assert!(matches!(
+            suite,
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+                | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+        ));
+        assert!(server.peer_certificates().is_some());
+    }
+
+    #[test]
+    fn pure_ml_kem_client_is_accepted() {
+        let pki = new_pki();
+        let provider = CryptoProvider {
+            kx_groups: vec![kx_group::MLKEM1024],
+            ..(*pq_crypto_provider()).clone()
+        };
+        let verifier = Arc::new(CoreVpnServerVerifier {
+            roots: root_store(pki.ca.clone()).unwrap(),
+            algorithms: PQ_SIGNATURE_ALGORITHMS,
+        });
+        let client = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(pki.client.0.clone(), pki.client.1.clone_key())
+            .unwrap();
+
+        let (_, server) = handshake(Arc::new(client), server_config(&pki)).unwrap();
+        assert_eq!(
+            server.negotiated_key_exchange_group().unwrap().name(),
+            rustls::NamedGroup::MLKEM1024
+        );
+    }
+
+    #[test]
+    fn classical_key_exchange_is_refused() {
+        let pki = new_pki();
+        let classical = CryptoProvider {
+            kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+            ..aws_lc_rs::default_provider()
+        };
+        let client = ClientConfig::builder_with_provider(Arc::new(classical))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(CoreVpnServerVerifier {
+                roots: root_store(pki.ca.clone()).unwrap(),
+                algorithms: PQ_SIGNATURE_ALGORITHMS,
+            }))
+            .with_client_auth_cert(pki.client.0.clone(), pki.client.1.clone_key())
+            .unwrap();
+
+        let err = handshake(Arc::new(client), server_config(&pki)).unwrap_err();
+        assert_eq!(
+            err,
+            rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon)
+        );
+    }
+
+    #[test]
+    fn client_rejects_server_from_another_ca() {
+        let pki = new_pki();
+        let other = new_pki();
+        // The client trusts `other`'s CA; the server presents `pki`'s cert.
+        let client = create_client_config(
+            other.ca.clone(),
+            Some((other.client.0.clone(), other.client.1.clone_key())),
+        )
+        .unwrap();
+        let err = handshake(client, server_config(&pki)).unwrap_err();
+        assert!(
+            matches!(err, rustls::Error::InvalidCertificate(_)),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn client_certificate_cannot_pose_as_server() {
+        let pki = new_pki();
+        let server = create_server_config(
+            pki.client.0.clone(),
+            pki.client.1.clone_key(),
+            pki.ca.clone(),
+        )
+        .unwrap();
+        let err = handshake(client_config(&pki), server).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::InvalidPurposeContext { .. }
+                )
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn server_requires_client_certificate() {
+        let pki = new_pki();
+        let anonymous = create_client_config(pki.ca.clone(), None).unwrap();
+        let err = handshake(anonymous, server_config(&pki)).unwrap_err();
+        assert_eq!(err, rustls::Error::NoCertificatesPresented);
+    }
+
+    #[test]
+    fn server_rejects_client_from_another_ca() {
+        let pki = new_pki();
+        let other = new_pki();
+        let client = create_client_config(
+            pki.ca.clone(),
+            Some((other.client.0.clone(), other.client.1.clone_key())),
+        )
+        .unwrap();
+        let err = handshake(client, server_config(&pki)).unwrap_err();
+        assert!(
+            matches!(err, rustls::Error::InvalidCertificate(_)),
+            "{err:?}"
+        );
+    }
+
+    /// Run `openssl s_client` (OpenVPN's TLS stack) against the server config
+    /// with the given `-groups`, returning its combined output, or `None` if
+    /// OpenSSL 3.5+ is not installed.
+    fn openssl_s_client(
+        pki: &Pki,
+        client: &corevpn_crypto::Certificate,
+        ca_pem: &str,
+        groups: &str,
+    ) -> Option<String> {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let version = Command::new("openssl").arg("version").output().ok()?;
+        let version = String::from_utf8_lossy(&version.stdout).to_string();
+        let mut nums = version
+            .split_whitespace()
+            .nth(1)?
+            .split('.')
+            .map(|n| n.parse::<u32>().unwrap_or(0));
+        if (nums.next()?, nums.next()?) < (3, 5) {
+            eprintln!("skipping: {version} lacks ML-KEM/ML-DSA");
+            return None;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "corevpn-pq-interop-{}-{}",
+            std::process::id(),
+            groups.len()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ca.pem"), ca_pem).unwrap();
+        std::fs::write(dir.join("client.pem"), &client.cert_pem).unwrap();
+        std::fs::write(dir.join("client.key"), &client.key_pem).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = server_config(pki);
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut conn = ServerConnection::new(config).unwrap();
+            while conn.is_handshaking() {
+                if conn.complete_io(&mut tcp).is_err() {
+                    return;
+                }
+            }
+            let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+            let _ = tls.write_all(b"pq-ok\n");
+            let _ = tls.flush();
+            conn.send_close_notify();
+            let _ = conn.complete_io(&mut tcp);
+        });
+
+        let output = Command::new("openssl")
+            .args([
+                "s_client",
+                "-connect",
+                &format!("127.0.0.1:{port}"),
+                "-tls1_3",
+            ])
+            .args(["-groups", groups])
+            .args(["-ciphersuites", OVPN_TLS_CIPHERSUITES])
+            .arg("-CAfile")
+            .arg(dir.join("ca.pem"))
+            .arg("-cert")
+            .arg(dir.join("client.pem"))
+            .arg("-key")
+            .arg(dir.join("client.key"))
+            .args(["-verify_return_error", "-ign_eof"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+        Some(format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+
+    // Kept in step with corevpn_config::client::PQ_TLS_* (which the .ovpn uses);
+    // corevpn-config is not a dependency of this crate.
+    const OVPN_TLS_GROUPS: &str = "X25519MLKEM768:SecP256r1MLKEM768:MLKEM1024:MLKEM768";
+    const OVPN_TLS_CIPHERSUITES: &str = "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
+
+    #[test]
+    fn openssl_client_interoperates_with_ml_kem_and_ml_dsa() {
+        let ca = CertificateAuthority::new("Interop CA", "CoreVPN", 30).unwrap();
+        let pki = pki_from(&ca);
+        let client = ca.issue_client_certificate("openssl", None, 30).unwrap();
+        let Some(out) = openssl_s_client(&pki, &client, ca.certificate_pem(), OVPN_TLS_GROUPS)
+        else {
+            return;
+        };
+        assert!(out.contains("pq-ok"), "{out}");
+        assert!(out.contains("Verify return code: 0 (ok)"), "{out}");
+        assert!(out.contains("X25519MLKEM768"), "{out}");
+        assert!(
+            out.contains("mldsa65") || out.contains("ML-DSA-65"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn openssl_client_without_ml_kem_is_refused() {
+        let ca = CertificateAuthority::new("Interop CA", "CoreVPN", 30).unwrap();
+        let pki = pki_from(&ca);
+        let client = ca.issue_client_certificate("openssl", None, 30).unwrap();
+        let Some(out) = openssl_s_client(&pki, &client, ca.certificate_pem(), "X25519:P-256")
+        else {
+            return;
+        };
+        assert!(!out.contains("pq-ok"), "{out}");
+    }
+
+    fn classical_ca(alg: &'static rcgen::SignatureAlgorithm) -> CertificateAuthority {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
+        let key = KeyPair::generate_for(alg).unwrap();
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "Legacy CA");
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let cert = params.self_signed(&key).unwrap();
+        CertificateAuthority::from_pem(&cert.pem(), &key.serialize_pem()).unwrap()
+    }
+
+    #[test]
+    fn legacy_ed25519_ca_is_accepted_during_migration() {
+        let pki = pki_from(&classical_ca(&rcgen::PKCS_ED25519));
+        handshake(client_config(&pki), server_config(&pki)).unwrap();
+    }
+
+    #[test]
+    fn ecdsa_ca_is_refused() {
+        let pki = pki_from(&classical_ca(&rcgen::PKCS_ECDSA_P256_SHA256));
+        let err = handshake(client_config(&pki), server_config(&pki)).unwrap_err();
+        // ML-DSA leaf signed by an ECDSA CA: the chain signature is refused.
+        assert!(
+            matches!(err, rustls::Error::InvalidCertificate(_)),
+            "{err:?}"
+        );
     }
 }
