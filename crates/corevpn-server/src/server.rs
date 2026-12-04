@@ -201,6 +201,10 @@ impl FileRevocationCheck {
     }
 
     /// Whether a certificate with this identity is revoked
+    ///
+    /// A certificate without a readable Common Name is treated as revoked:
+    /// no list entry could ever match it, and the client identity is its
+    /// Common Name, so it must not connect (fail closed).
     fn is_identity_revoked(&self, identity: &corevpn_crypto::CertificateIdentity) -> bool {
         match &identity.common_name {
             Some(name) => self
@@ -208,7 +212,7 @@ impl FileRevocationCheck {
                 .read()
                 .1
                 .is_revoked(name, identity.revocation_generation),
-            None => false,
+            None => true,
         }
     }
 }
@@ -699,6 +703,15 @@ async fn send_control_timers(server: &VpnServer, socket: &UdpSocket) {
     let to_send: Vec<(SocketAddr, Bytes)> = {
         let mut map = server.connections.write();
         let mut out = Vec::new();
+        let failed: Vec<_> = map
+            .iter()
+            .filter(|(_, conn)| conn.protocol.has_failed())
+            .map(|(addr, conn)| (*addr, conn.connection_id))
+            .collect();
+        for (addr, connection_id) in failed {
+            warn!("Dropping {}: control packets went unacknowledged", addr);
+            remove_connection_if(server, &mut map, &addr, connection_id);
+        }
         for (addr, conn) in map.iter_mut() {
             match conn.protocol.take_queued_control_packets() {
                 Ok(packets) => out.extend(packets.into_iter().map(|p| (*addr, p))),
@@ -971,6 +984,9 @@ async fn handle_control_packet(
     // Collect data we need to send while holding the lock
     let packets_to_send: Vec<Bytes>;
     let mut log_events: Vec<ConnectionEvent> = Vec::new();
+    // Set when TLS refuses the peer: send what is queued (the alert), then
+    // drop the connection
+    let mut tls_failure: Option<(ConnectionId, String)> = None;
 
     {
         // Scope for the write lock - release before any awaits
@@ -1023,11 +1039,16 @@ async fn handle_control_packet(
                         records.len(),
                         peer_addr
                     );
-                    tls.process_tls_records(records)
-                        .map_err(|e| {
-                            error!("TLS processing failed for {}: {} -- this may indicate a tls-auth mismatch or certificate issue", peer_addr, e);
-                            anyhow::anyhow!("TLS processing failed: {}", e)
-                        })?;
+                    if let Err(e) = tls.process_tls_records(records) {
+                        error!(
+                            "TLS processing failed for {}: {} -- this may indicate a tls-auth mismatch or certificate issue (e.g. revoked)",
+                            peer_addr, e
+                        );
+                        // rustls queued an alert (e.g. certificate_revoked);
+                        // it is sent below with the ACKs, so the client
+                        // learns why instead of timing out
+                        tls_failure = Some((conn.connection_id, e.to_string()));
+                    }
 
                     // If TLS handler wants to write, get the data and split
                     // into MTU-safe control channel packets
@@ -1708,6 +1729,16 @@ async fn handle_control_packet(
     // Now send all collected packets without holding the lock
     for packet in packets_to_send {
         socket.send_to(&packet, peer_addr).await?;
+    }
+
+    if let Some((connection_id, error)) = tls_failure {
+        remove_connection_if(
+            server,
+            &mut server.connections.write(),
+            &peer_addr,
+            connection_id,
+        );
+        anyhow::bail!("TLS processing failed: {}", error);
     }
 
     Ok(())
@@ -2846,6 +2877,14 @@ mod revocation_tests {
                 .replace("aaaa", "bbbb"),
         )
         .unwrap();
+        // A certificate without a Common Name can never be revoked by name,
+        // so it is refused
+        let nameless = corevpn_crypto::CertificateIdentity {
+            common_name: None,
+            revocation_generation: 0,
+        };
+        assert!(check.is_identity_revoked(&nameless));
+
         // Handshakes use the cached list until the background refresh runs
         assert!(!check.is_revoked(&der));
         check.refresh();

@@ -1166,6 +1166,42 @@ mod tests {
         handshake(client_config(&pki), with(RevokeCn("bob"))).unwrap();
     }
 
+    /// After refusing a revoked client, the server handler still has the
+    /// TLS alert to send, so the client learns why instead of timing out
+    #[test]
+    fn revoked_client_receives_an_alert() {
+        let pki = new_pki(); // client CN is "alice"
+        let server_config = create_server_config(
+            pki.server.0.clone(),
+            pki.server.1.clone_key(),
+            pki.ca.clone(),
+            Some(Arc::new(RevokeCn("alice"))),
+        )
+        .unwrap();
+        let mut server = TlsHandler::new(server_config).unwrap();
+        let mut client = TlsClientHandler::new(
+            client_config(&pki),
+            ServerName::try_from("corevpn").unwrap(),
+        )
+        .unwrap();
+
+        for _ in 0..10 {
+            while let Some(data) = client.get_outgoing().unwrap() {
+                if let Err(e) = server.process_incoming(&data) {
+                    assert!(e.to_string().contains("Revoked"), "{e}");
+                    let alert = server.get_outgoing().unwrap().expect("alert queued");
+                    let err = client.process_incoming(&alert).unwrap_err();
+                    assert!(err.to_string().contains("CertificateRevoked"), "{err}");
+                    return;
+                }
+            }
+            while let Some(data) = server.get_outgoing().unwrap() {
+                client.process_incoming(&data).unwrap();
+            }
+        }
+        panic!("server never refused the revoked client");
+    }
+
     fn classical_ca(alg: &'static rcgen::SignatureAlgorithm) -> CertificateAuthority {
         use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
         let key = KeyPair::generate_for(alg).unwrap();

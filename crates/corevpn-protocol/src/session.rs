@@ -140,17 +140,25 @@ pub struct ProtocolSession {
     cipher_suite: CipherSuite,
     /// TLS data chunks waiting for room in the reliable send window
     send_queue: std::collections::VecDeque<Bytes>,
+    /// Opcode of reliable packets that are not P_CONTROL_V1 (hard resets),
+    /// so a retransmit resends the same packet type
+    reliable_opcodes: std::collections::HashMap<u32, OpCode>,
 }
 
 impl ProtocolSession {
     /// Create a new server-side session
     pub fn new_server(cipher_suite: CipherSuite) -> Self {
+        Self::with_reliable_config(cipher_suite, ReliableConfig::default())
+    }
+
+    /// A server-side session with custom reliable-transport timing
+    pub(crate) fn with_reliable_config(cipher_suite: CipherSuite, config: ReliableConfig) -> Self {
         Self {
             local_session_id: corevpn_crypto::generate_session_id(),
             remote_session_id: None,
             state: ProtocolState::Initial,
             current_key_id: KeyId::default(),
-            reliable: ReliableTransport::new(ReliableConfig::default()),
+            reliable: ReliableTransport::new(config),
             tls_reassembler: TlsRecordReassembler::new(65536),
             data_channels: Default::default(),
             peer_id: None,
@@ -162,6 +170,7 @@ impl ProtocolSession {
             last_activity: Instant::now(),
             cipher_suite,
             send_queue: std::collections::VecDeque::new(),
+            reliable_opcodes: std::collections::HashMap::new(),
         }
     }
 
@@ -357,6 +366,8 @@ impl ProtocolSession {
     /// Create a hard reset client packet (client initiating connection)
     pub fn create_hard_reset_client(&mut self) -> Result<Bytes> {
         let (packet_id, _) = self.reliable.send(Bytes::new())?;
+        self.reliable_opcodes
+            .insert(packet_id, OpCode::HardResetClientV2);
 
         let packet = crate::packet::ControlPacketData {
             header: crate::PacketHeader {
@@ -383,6 +394,8 @@ impl ProtocolSession {
         // OpenVPN requires all control packets (including hard resets) to
         // carry a message_packet_id for the reliable transport layer.
         let (packet_id, _) = self.reliable.send(Bytes::new())?;
+        self.reliable_opcodes
+            .insert(packet_id, OpCode::HardResetServerV2);
 
         let packet = crate::packet::ControlPacketData {
             header: crate::PacketHeader {
@@ -561,11 +574,21 @@ impl ProtocolSession {
             .get_retransmits()
             .into_iter()
             .map(|(id, data)| {
-                // Rebuild packet with same ID
+                // Rebuild the packet with the same ID and type
+                let opcode = self
+                    .reliable_opcodes
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(OpCode::ControlV1);
+                let key_id = if opcode == OpCode::ControlV1 {
+                    self.current_key_id
+                } else {
+                    KeyId::default()
+                };
                 let packet = crate::packet::ControlPacketData {
                     header: crate::PacketHeader {
-                        opcode: OpCode::ControlV1,
-                        key_id: self.current_key_id,
+                        opcode,
+                        key_id,
                         session_id: Some(self.local_session_id),
                         hmac: None,
                         packet_id: None,
@@ -580,6 +603,12 @@ impl ProtocolSession {
                 self.maybe_wrap_tls_auth(serialized.freeze())
             })
             .collect()
+    }
+
+    /// Whether a control packet went unacknowledged through every
+    /// retransmit: the peer is gone and the session should be dropped
+    pub fn has_failed(&self) -> bool {
+        self.reliable.has_failed()
     }
 
     /// Check if we should send an ACK
@@ -692,6 +721,32 @@ pub enum ProcessedPacket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retransmits_keep_the_packet_type_and_give_up_eventually() {
+        let config = ReliableConfig {
+            initial_rto: Duration::ZERO,
+            max_rto: Duration::ZERO,
+            max_retransmits: 3,
+            ..ReliableConfig::default()
+        };
+        let mut client = ProtocolSession::with_reliable_config(CipherSuite::default(), config);
+        client.create_hard_reset_client().unwrap();
+
+        for _ in 0..3 {
+            let retransmits = client.get_retransmits();
+            assert_eq!(retransmits.len(), 1);
+            match Packet::parse(&retransmits[0], false).unwrap() {
+                Packet::Control(ctrl) => {
+                    assert_eq!(ctrl.header.opcode, OpCode::HardResetClientV2)
+                }
+                Packet::Data(_) => panic!("hard reset resent as data"),
+            }
+        }
+        assert!(!client.has_failed());
+        assert!(client.get_retransmits().is_empty());
+        assert!(client.has_failed());
+    }
 
     #[test]
     fn test_session_creation() {

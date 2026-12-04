@@ -65,6 +65,8 @@ pub struct ReliableTransport {
     pending_acks: VecDeque<u32>,
     /// Out-of-order received packets
     out_of_order: BTreeMap<u32, Bytes>,
+    /// A packet ran out of retransmits: the peer is gone
+    failed: bool,
     /// Smoothed RTT (for RTO calculation)
     srtt: Option<Duration>,
     /// RTT variation
@@ -81,6 +83,7 @@ impl ReliableTransport {
             pending: BTreeMap::new(),
             pending_acks: VecDeque::new(),
             out_of_order: BTreeMap::new(),
+            failed: false,
             srtt: None,
             rttvar: Duration::from_millis(500),
         }
@@ -129,7 +132,17 @@ impl ReliableTransport {
     /// followed by any buffered packets it makes contiguous. Empty if the
     /// packet is out of order (it is buffered) or a duplicate.
     pub fn receive(&mut self, packet_id: u32, data: Bytes) -> Result<Vec<Bytes>> {
-        // Queue ACK
+        // ACK only packets that are delivered, buffered or already received
+        // (a duplicate means our ACK was lost). A packet dropped because the
+        // buffer is full must not be ACKed, or the peer never resends it.
+        if packet_id > self.next_recv_id
+            && !self.out_of_order.contains_key(&packet_id)
+            && self.out_of_order.len() >= Self::MAX_OUT_OF_ORDER
+        {
+            return Err(ProtocolError::InvalidPacket(
+                "too many out-of-order packets".into(),
+            ));
+        }
         self.pending_acks.push_back(packet_id);
 
         if packet_id == self.next_recv_id {
@@ -142,13 +155,7 @@ impl ReliableTransport {
             }
             Ok(delivered)
         } else if packet_id > self.next_recv_id {
-            // Out of order - buffer
-            // Security: Limit buffer size to prevent DoS
-            if self.out_of_order.len() >= Self::MAX_OUT_OF_ORDER {
-                return Err(ProtocolError::InvalidPacket(
-                    "too many out-of-order packets".into(),
-                ));
-            }
+            // Out of order - buffer (size limited above to prevent DoS)
             self.out_of_order.insert(packet_id, data);
             Ok(Vec::new())
         } else {
@@ -185,16 +192,22 @@ impl ReliableTransport {
         !self.pending_acks.is_empty()
     }
 
-    /// Get packets that need retransmission
+    /// Get packets that need retransmission.
+    ///
+    /// A packet that has used up `max_retransmits` marks the transport as
+    /// failed (see [`Self::has_failed`]); nothing is retransmitted after that.
     pub fn get_retransmits(&mut self) -> Vec<(u32, Bytes)> {
         let now = Instant::now();
         let mut retransmits = Vec::new();
+        if self.failed {
+            return retransmits;
+        }
 
         for (id, pending) in self.pending.iter_mut() {
             if now >= pending.next_retransmit {
                 if pending.retransmits >= self.config.max_retransmits {
-                    // TODO: Signal connection failure
-                    continue;
+                    self.failed = true;
+                    return Vec::new();
                 }
 
                 retransmits.push((*id, pending.data.clone()));
@@ -210,6 +223,12 @@ impl ReliableTransport {
         }
 
         retransmits
+    }
+
+    /// Whether a packet went unacknowledged through every retransmit: the
+    /// connection should be torn down
+    pub fn has_failed(&self) -> bool {
+        self.failed
     }
 
     /// Check if there are pending packets
@@ -337,6 +356,37 @@ mod tests {
         // ACK it
         transport.process_acks(&[0]);
         assert!(!transport.has_pending());
+    }
+
+    #[test]
+    fn exhausted_retransmits_mark_failure() {
+        let mut transport = ReliableTransport::new(ReliableConfig {
+            initial_rto: Duration::ZERO,
+            max_rto: Duration::ZERO,
+            max_retransmits: 2,
+            ..ReliableConfig::default()
+        });
+        transport.send(Bytes::from_static(b"lost")).unwrap();
+        assert_eq!(transport.get_retransmits().len(), 1);
+        assert_eq!(transport.get_retransmits().len(), 1);
+        assert!(!transport.has_failed());
+        assert!(transport.get_retransmits().is_empty());
+        assert!(transport.has_failed());
+    }
+
+    #[test]
+    fn packet_dropped_for_a_full_buffer_is_not_acked() {
+        let mut transport = ReliableTransport::new(ReliableConfig::default());
+        for id in 1..=ReliableTransport::MAX_OUT_OF_ORDER as u32 {
+            transport.receive(id, Bytes::new()).unwrap();
+        }
+        transport.get_acks();
+        let overflow = ReliableTransport::MAX_OUT_OF_ORDER as u32 + 1;
+        assert!(transport.receive(overflow, Bytes::new()).is_err());
+        assert!(transport.get_acks().is_empty());
+        // Duplicates are still ACKed (our earlier ACK may have been lost)
+        transport.receive(1, Bytes::new()).unwrap();
+        assert_eq!(transport.get_acks(), vec![1]);
     }
 
     #[test]

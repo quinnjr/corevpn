@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Control packets that arrived ahead of a lost or reordered one were dropped when the gap filled, corrupting the TLS stream.
 - Control packets were only retransmitted when a packet from the peer arrived, so losing the last packet of a flight stalled the handshake. The server and CLI now retransmit on a timer.
 - Disconnected sessions never returned their VPN address to the pool.
+- Control-channel reliability: hard resets were retransmitted as empty P_CONTROL_V1 packets; a packet dropped for a full reorder buffer was still acknowledged; a session whose packets ran out of retransmits hung instead of being dropped.
+- A client refused during the TLS handshake (e.g. revoked) now receives the TLS alert instead of timing out.
 
 ## [0.1.0] - 2026-01-02
 

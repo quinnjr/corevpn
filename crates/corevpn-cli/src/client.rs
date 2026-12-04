@@ -170,7 +170,8 @@ impl VpnClient {
             random2: client_random2,
             options: format!(
                 "V4,dev-type tun,link-mtu 1560,tun-mtu 1500,proto UDPv4,cipher {},auth [null-digest],keysize 256,key-method 2,tls-client",
-                self.config.cipher
+                // The cipher this client keys until the server pushes one
+                offered_ciphers[0]
             ),
             username: None,
             password: None,
@@ -836,7 +837,6 @@ impl VpnClient {
     }
 }
 
-/// Calculate the byte size of a server KeyMethodV2 message
 /// Receive one datagram during the handshake. While waiting, retransmit
 /// unacknowledged control packets and send queued ones that now fit the
 /// send window, so a lost packet does not stall the exchange until the
@@ -850,6 +850,9 @@ async fn recv_control(
     const TICK: std::time::Duration = std::time::Duration::from_millis(500);
     let deadline = tokio::time::Instant::now() + limit;
     loop {
+        if session.has_failed() {
+            bail!("The server stopped acknowledging control packets");
+        }
         match tokio::time::timeout(TICK, socket.recv(buf)).await {
             Ok(received) => return received.context("Failed to receive from server"),
             Err(_) if tokio::time::Instant::now() >= deadline => {
@@ -872,6 +875,7 @@ async fn recv_control(
     }
 }
 
+/// Calculate the byte size of a server KeyMethodV2 message
 fn calculate_km_size(data: &[u8]) -> Result<usize> {
     // Server KM2 format (no pre_master):
     // 4 (literal zero) + 1 (key method) + 32 (random1) + 32 (random2) = 69

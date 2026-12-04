@@ -687,12 +687,14 @@ async fn blocking<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
 
 /// Validate a client name taken from the URL (already percent-decoded):
 /// it is used verbatim as the certificate Common Name, never as a path.
-/// Rejects empty, over-long and control-character names instead of
-/// rewriting them.
-fn client_name_param(input: &str) -> Option<String> {
-    let name = input.trim();
-    let valid =
-        !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control);
+/// Rejects empty, over-long, control-character and whitespace-padded names
+/// instead of rewriting them, since a rewritten name would match no
+/// certificate.
+fn client_name_param(name: &str) -> Option<String> {
+    let valid = !name.is_empty()
+        && name.trim() == name
+        && name.chars().count() <= 64
+        && !name.chars().any(char::is_control);
     valid.then(|| name.to_string())
 }
 
@@ -807,7 +809,7 @@ mod tests {
             super::client_name_param("john.doe").as_deref(),
             Some("john.doe")
         );
-        assert_eq!(super::client_name_param(" bob ").as_deref(), Some("bob"));
+        assert_eq!(super::client_name_param(" bob "), None);
         assert_eq!(super::client_name_param(""), None);
         assert_eq!(super::client_name_param("a\nb"), None);
         assert_eq!(super::client_name_param(&"x".repeat(65)), None);
