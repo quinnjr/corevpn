@@ -40,13 +40,23 @@ impl ConfigGenerator {
         username: &str,
         email: Option<&str>,
     ) -> Result<GeneratedConfig> {
-        // Issue client certificate
+        // Issue client certificate. If the name was revoked within this
+        // second, start the new certificate after the cutoff so the
+        // revocation does not also cover the reissue.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let revocations = crate::RevocationList::load(&self.server_config.revocation_list_path())?;
+        let not_before = std::time::UNIX_EPOCH
+            + std::time::Duration::from_secs(revocations.earliest_valid_not_before(username, now));
         let cert = self
             .ca
-            .issue_client_certificate(
+            .issue_client_certificate_from(
                 username,
                 email,
                 self.server_config.security.client_cert_lifetime_days,
+                not_before.max(std::time::SystemTime::now()),
             )
             .map_err(|e| ConfigError::ValidationError(e.to_string()))?;
 
@@ -267,5 +277,32 @@ mod tests {
         assert!(dir.path().join("server.key").exists());
         assert!(dir.path().join("ta.key").exists());
         assert!(!ta_key.is_empty());
+    }
+
+    #[test]
+    fn test_reissue_right_after_revocation_is_not_revoked() {
+        let dir = tempdir().unwrap();
+        let (ca, ta_key) = initialize_pki(dir.path(), "vpn.example.com", "Test Org").unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.path().to_path_buf();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let path = config.revocation_list_path();
+        crate::RevocationList::update(&path, |l| l.revoke("alice", now)).unwrap();
+
+        let generated = ConfigGenerator::new(config, ca, Some(ta_key))
+            .generate_client_config("alice", None)
+            .unwrap();
+        let der = pem::parse(&generated.certificate.cert_pem).unwrap();
+        let id = corevpn_crypto::CertificateIdentity::from_der(der.contents()).unwrap();
+        assert!(id.not_before_unix > now);
+        assert!(
+            !crate::RevocationList::load(&path)
+                .unwrap()
+                .is_revoked("alice", id.not_before_unix)
+        );
     }
 }

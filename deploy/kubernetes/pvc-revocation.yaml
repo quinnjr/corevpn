@@ -1,0 +1,14 @@
+# Shared, writable storage for the revoked-clients list. The web UI writes
+# it and every server pod re-reads it on each handshake. ReadWriteMany is
+# needed when web and server pods can run on different nodes; change the
+# access mode or storage class to suit your cluster.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: corevpn-revocation
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 16Mi

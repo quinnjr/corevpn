@@ -127,6 +127,7 @@ impl CertificateAuthority {
             sans,
             ExtendedKeyUsagePurpose::ServerAuth,
             validity_days,
+            SystemTime::now(),
         )
     }
 
@@ -137,11 +138,25 @@ impl CertificateAuthority {
         email: Option<&str>,
         validity_days: u32,
     ) -> Result<Certificate> {
+        self.issue_client_certificate_from(common_name, email, validity_days, SystemTime::now())
+    }
+
+    /// Issue a client certificate that becomes valid at `not_before`
+    ///
+    /// Used to start a reissued certificate after a revocation cutoff.
+    pub fn issue_client_certificate_from(
+        &self,
+        common_name: &str,
+        email: Option<&str>,
+        validity_days: u32,
+        not_before: SystemTime,
+    ) -> Result<Certificate> {
         self.issue(
             common_name,
             email_san(email),
             ExtendedKeyUsagePurpose::ClientAuth,
             validity_days,
+            not_before,
         )
     }
 
@@ -151,6 +166,7 @@ impl CertificateAuthority {
         sans: Vec<SanType>,
         usage: ExtendedKeyUsagePurpose,
         validity_days: u32,
+        not_before: SystemTime,
     ) -> Result<Certificate> {
         let key = KeyPair::generate_for(ISSUANCE_ALGORITHM).map_err(cert_err)?;
 
@@ -163,9 +179,8 @@ impl CertificateAuthority {
         params.extended_key_usages = vec![usage];
         params.subject_alt_names = sans;
 
-        let now = SystemTime::now();
-        params.not_before = now.into();
-        params.not_after = (now + days(validity_days)).into();
+        params.not_before = not_before.into();
+        params.not_after = (not_before + days(validity_days)).into();
 
         let cert = params.signed_by(&key, &self.issuer).map_err(cert_err)?;
 
@@ -355,8 +370,8 @@ impl Certificate {
         let cert_der = pem_der(&self.cert_pem, "certificate")?;
         let ca_der = pem_der(&self.ca_pem, "CA certificate")?;
 
-        let anchor = webpki::anchor_from_trusted_cert(&ca_der)
-            .map_err(|e| cert_err(format!("Invalid CA certificate: {e:?}")))?;
+        // Includes the compatibility anchor for pre-upgrade client certs
+        let anchors = client_trust_anchors(&ca_der)?;
         let end_entity = webpki::EndEntityCert::try_from(&cert_der)
             .map_err(|e| cert_err(format!("Invalid certificate: {e:?}")))?;
 
@@ -365,7 +380,7 @@ impl Certificate {
             end_entity
                 .verify_for_usage(
                     ACCEPTED_SIGNATURE_ALGORITHMS,
-                    std::slice::from_ref(&anchor),
+                    &anchors,
                     &[],
                     now,
                     usage,

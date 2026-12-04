@@ -9,6 +9,7 @@ resources:
   - serviceaccount.yaml
   - configmap.yaml
   - secret.yaml
+  - pvc-revocation.yaml
   - deployment.yaml
   - service.yaml
   - ingress.yaml

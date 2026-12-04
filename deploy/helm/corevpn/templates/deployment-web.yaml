@@ -70,6 +70,10 @@ spec:
             - name: pki
               mountPath: /var/lib/corevpn
               readOnly: true
+            {{- if .Values.revocation.persistence.enabled }}
+            - name: revocation
+              mountPath: /var/lib/corevpn-revocation
+            {{- end }}
             - name: tmp
               mountPath: /tmp
           livenessProbe:
@@ -93,6 +97,11 @@ spec:
           secret:
             secretName: {{ include "corevpn.pkiSecretName" . }}
             defaultMode: 0400
+        {{- if .Values.revocation.persistence.enabled }}
+        - name: revocation
+          persistentVolumeClaim:
+            claimName: {{ include "corevpn.revocationClaimName" . }}
+        {{- end }}
         - name: tmp
           emptyDir: {}
 

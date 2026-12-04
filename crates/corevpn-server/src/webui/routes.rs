@@ -205,7 +205,7 @@ async fn download_client_config(
     Path(id): Path<String>,
 ) -> Response {
     // Validate and sanitize path parameter
-    let id = sanitize_path_param(&id);
+    let id = sanitize_filename(&id); // same rule as client creation (certificate CN)
     if id.is_empty() || id.len() > 64 {
         return error_response(400, "Invalid client ID");
     }
@@ -281,8 +281,8 @@ async fn revoke_client(
         return Redirect::to("/admin/clients?error=csrf");
     }
 
-    // Validate path parameter
-    let id = sanitize_path_param(&id);
+    // Same rule as client creation, so the name matches the certificate CN
+    let id = sanitize_filename(&id);
     if id.is_empty() {
         return Redirect::to("/admin/clients?error=invalid_id");
     }
@@ -294,12 +294,9 @@ async fn revoke_client(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let result = corevpn_config::RevocationList::load(&path).and_then(|mut list| {
-        list.revoke(&id, now);
-        list.save(&path)
-    });
+    let result = corevpn_config::RevocationList::update(&path, |list| list.revoke(&id, now));
     match result {
-        Ok(()) => {
+        Ok(_) => {
             tracing::info!("Revoked client certificates for {}", id);
             Redirect::to("/admin/clients?revoked=1")
         }
@@ -316,7 +313,7 @@ async fn download_client_config_mobile(
     Path(id): Path<String>,
 ) -> Response {
     // Validate and sanitize path parameter
-    let id = sanitize_path_param(&id);
+    let id = sanitize_filename(&id); // same rule as client creation (certificate CN)
     if id.is_empty() || id.len() > 64 {
         return error_response(400, "Invalid client ID");
     }

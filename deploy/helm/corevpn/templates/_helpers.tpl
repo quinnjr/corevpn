@@ -100,6 +100,13 @@ Create the name of the PKI secret
 {{/*
 Generate config.toml content
 */}}
+{{/*
+Name of the revoked-clients PersistentVolumeClaim
+*/}}
+{{- define "corevpn.revocationClaimName" -}}
+{{- default (printf "%s-revocation" (include "corevpn.fullname" .)) .Values.revocation.persistence.existingClaim }}
+{{- end }}
+
 {{- define "corevpn.configToml" -}}
 [server]
 listen_addr = "0.0.0.0:{{ .Values.server.port }}"
@@ -126,6 +133,9 @@ cert_lifetime_days = {{ .Values.security.certLifetimeDays }}
 client_cert_lifetime_days = {{ .Values.security.clientCertLifetimeDays }}
 reneg_sec = {{ .Values.security.renegSec }}
 pfs = true
+{{- if .Values.revocation.persistence.enabled }}
+revocation_list = "/var/lib/corevpn-revocation/revoked-clients.json"
+{{- end }}
 
 [logging]
 level = {{ .Values.logging.level | quote }}

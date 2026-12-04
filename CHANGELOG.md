@@ -12,13 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New CAs, server and client certificates use ML-DSA-65. Ed25519 certificates are still accepted during migration.
 - The data channel negotiates only AES-256-GCM or CHACHA20-POLY1305. `security.cipher` and client configs reject anything else.
 - Generated `.ovpn` files set `tls-groups`, `tls-ciphersuites` and `data-ciphers`. Clients need OpenSSL 3.5+.
-- The server now requires a client certificate that chains to its CA. Client certificates issued before this release still connect, including those whose issuer name was wrong (see Fixed).
+- The server now requires a client certificate that chains to its CA. Unexpired client certificates issued before this release still connect, including those whose issuer name was wrong (see Fixed). **Expired client certificates, which the server used to accept, must be reissued.**
 - The connection's username comes from the verified client certificate's Common Name, not from the name the client claims.
 - A client whose `IV_CIPHERS` list has no 256-bit cipher is refused instead of being pushed a cipher it never offered.
 - Outbound HTTPS (e.g. to identity providers) uses aws-lc-rs and prefers `X25519MLKEM768`, falling back to classical groups. rustls deprecated its ring provider because ring has no post-quantum support.
 
 ### Added
-- Client revocation: the web UI's Revoke button (previously a no-op) records the client in `revoked-clients.json`. Every certificate issued to that name up to that moment is refused at the next handshake, and a later reissue is valid. The VPN server picks up changes without a restart.
+- Client revocation: `corevpn-server revoke --user <name>` and the web UI's revoke endpoint (previously a no-op) record the client in the revoked-clients list (`security.revocation_list`, default `revoked-clients.json` in the data directory). Every certificate issued to that name up to that moment is refused at the next handshake, and a later reissue is valid. Running servers pick up changes without a restart.
+- Helm: `revocation.persistence` adds a shared volume for the revoked-clients list (the PKI Secret is read-only). The plain Kubernetes manifests include one by default.
 
 ### Fixed
 - The CLI client accepted any server certificate without verifying its chain or handshake signature.

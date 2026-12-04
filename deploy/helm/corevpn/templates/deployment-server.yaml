@@ -89,6 +89,11 @@ spec:
             - name: pki
               mountPath: /var/lib/corevpn
               readOnly: true
+            {{- if .Values.revocation.persistence.enabled }}
+            - name: revocation
+              mountPath: /var/lib/corevpn-revocation
+              readOnly: true
+            {{- end }}
             - name: dev-net
               mountPath: /dev/net
             - name: run
@@ -120,6 +125,11 @@ spec:
           secret:
             secretName: {{ include "corevpn.pkiSecretName" . }}
             defaultMode: 0400
+        {{- if .Values.revocation.persistence.enabled }}
+        - name: revocation
+          persistentVolumeClaim:
+            claimName: {{ include "corevpn.revocationClaimName" . }}
+        {{- end }}
         - name: dev-net
           emptyDir: {}
         - name: run

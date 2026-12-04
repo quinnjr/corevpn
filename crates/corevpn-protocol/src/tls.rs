@@ -885,6 +885,10 @@ mod tests {
 
         let version = Command::new("openssl").arg("version").output().ok()?;
         let version = String::from_utf8_lossy(&version.stdout).to_string();
+        if !version.starts_with("OpenSSL ") {
+            eprintln!("skipping: {version} is not OpenSSL");
+            return None;
+        }
         let mut nums = version
             .split_whitespace()
             .nth(1)?
@@ -908,8 +912,25 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let config = server_config(pki);
+        listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
-            let (mut tcp, _) = listener.accept().unwrap();
+            // Give up if s_client never connects (e.g. it rejects an option)
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut tcp = loop {
+                match listener.accept() {
+                    Ok((tcp, _)) => break tcp,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() > deadline {
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(_) => return,
+                }
+            };
+            tcp.set_nonblocking(false).unwrap();
+            tcp.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                .unwrap();
             let mut conn = ServerConnection::new(config).unwrap();
             while conn.is_handshaking() {
                 if conn.complete_io(&mut tcp).is_err() {

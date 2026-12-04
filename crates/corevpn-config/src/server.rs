@@ -146,6 +146,11 @@ pub struct SecuritySettings {
     /// Enable perfect forward secrecy
     #[serde(default = "default_true")]
     pub pfs: bool,
+    /// Revoked-clients list. Defaults to `revoked-clients.json` in the data
+    /// directory; set it to storage shared by the web UI and every VPN
+    /// server instance when they run separately (e.g. on Kubernetes).
+    #[serde(default)]
+    pub revocation_list: Option<PathBuf>,
 }
 
 fn default_cipher() -> String {
@@ -768,6 +773,7 @@ impl ServerConfig {
                 client_cert_lifetime_days: default_client_cert_lifetime(),
                 reneg_sec: default_reneg_sec(),
                 pfs: true,
+                revocation_list: None,
             },
             oauth: None,
             logging: LoggingSettings::default(),
@@ -1029,7 +1035,10 @@ impl ServerConfig {
 
     /// Get the revoked-clients list path
     pub fn revocation_list_path(&self) -> PathBuf {
-        self.server.data_dir.join("revoked-clients.json")
+        self.security
+            .revocation_list
+            .clone()
+            .unwrap_or_else(|| self.server.data_dir.join("revoked-clients.json"))
     }
 
     /// Get server certificate path

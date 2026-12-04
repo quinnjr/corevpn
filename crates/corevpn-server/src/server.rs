@@ -131,32 +131,36 @@ pub struct PendingOAuth {
 /// Shared OAuth state between HTTP handler and VPN server
 pub type PendingOAuthMap = Arc<RwLock<HashMap<String, PendingOAuth>>>;
 
-/// Revocation check backed by the revoked-clients file. The file is
-/// re-read whenever its modification time changes, so revocations made by
-/// a separate web UI process apply to the next handshake.
+/// Revocation check backed by the revoked-clients file. The file (a few
+/// hundred bytes per revoked client) is re-read on every client
+/// certificate check and re-parsed when its contents change, so a
+/// revocation written by a separate web UI process or by
+/// `corevpn-server revoke` applies to the next handshake.
 #[derive(Debug)]
 struct FileRevocationCheck {
     path: PathBuf,
-    state: std::sync::Mutex<(
-        Option<std::time::SystemTime>,
-        corevpn_config::RevocationList,
-    )>,
+    /// Raw file contents last parsed, and the list parsed from them
+    state: std::sync::Mutex<(Vec<u8>, corevpn_config::RevocationList)>,
 }
 
 impl FileRevocationCheck {
     /// Load the list; fails if the file exists but cannot be parsed
     fn load(path: PathBuf) -> Result<Self> {
-        let modified = Self::modified(&path);
+        let bytes = Self::read(&path)?;
         let list = corevpn_config::RevocationList::load(&path)
             .map_err(|e| anyhow::anyhow!("Failed to load revocation list: {}", e))?;
         Ok(Self {
             path,
-            state: std::sync::Mutex::new((modified, list)),
+            state: std::sync::Mutex::new((bytes, list)),
         })
     }
 
-    fn modified(path: &Path) -> Option<std::time::SystemTime> {
-        std::fs::metadata(path).and_then(|m| m.modified()).ok()
+    /// Current file contents; a missing file reads as empty
+    fn read(path: &Path) -> std::io::Result<Vec<u8>> {
+        match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            other => other,
+        }
     }
 }
 
@@ -170,13 +174,16 @@ impl corevpn_protocol::RevocationCheck for FileRevocationCheck {
         };
 
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let modified = Self::modified(&self.path);
-        if modified != state.0 {
-            match corevpn_config::RevocationList::load(&self.path) {
-                Ok(list) => *state = (modified, list),
-                // Keep the last good list rather than locking everyone out
-                Err(e) => warn!("Keeping previous revocation list: {}", e),
+        match Self::read(&self.path) {
+            Ok(bytes) if bytes != state.0 => {
+                match corevpn_config::RevocationList::load(&self.path) {
+                    Ok(list) => *state = (bytes, list),
+                    // Keep the last good list rather than locking everyone out
+                    Err(e) => warn!("Keeping previous revocation list: {}", e),
+                }
             }
+            Ok(_) => {}
+            Err(e) => warn!("Keeping previous revocation list: {}", e),
         }
         state.1.is_revoked(&name, identity.not_before_unix)
     }
@@ -2566,4 +2573,35 @@ async fn oauth_complete(
         "email": email,
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod revocation_tests {
+    use super::*;
+    use corevpn_protocol::RevocationCheck;
+
+    #[test]
+    fn file_revocation_check_sees_same_size_rewrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        let ca = corevpn_crypto::CertificateAuthority::new("CA", "Org", 30).unwrap();
+        // "aaaa" and "bbbb" have the same length, so the file size and (on
+        // coarse clocks) mtime can stay the same between the two writes.
+        let cert = ca.issue_client_certificate("bbbb", None, 30).unwrap();
+        let der = pem::parse(&cert.cert_pem).unwrap();
+        let der = rustls::pki_types::CertificateDer::from(der.contents().to_vec());
+
+        corevpn_config::RevocationList::update(&path, |l| l.revoke("aaaa", u64::MAX / 2)).unwrap();
+        let check = FileRevocationCheck::load(path.clone()).unwrap();
+        assert!(!check.is_revoked(&der));
+
+        std::fs::write(
+            &path,
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("aaaa", "bbbb"),
+        )
+        .unwrap();
+        assert!(check.is_revoked(&der));
+    }
 }

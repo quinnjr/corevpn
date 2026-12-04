@@ -38,13 +38,38 @@ impl RevocationList {
         }
     }
 
-    /// Save the list atomically (write a temporary file, then rename)
+    /// Load, change and save the list under an exclusive file lock, so
+    /// concurrent writers (e.g. several web UI replicas) cannot lose an
+    /// update
+    pub fn update(path: &Path, change: impl FnOnce(&mut Self)) -> Result<Self> {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("json.lock"))?;
+        fs4::FileExt::lock(&lock)?;
+
+        let mut list = Self::load(path)?;
+        change(&mut list);
+        list.save(path)?;
+        Ok(list) // the lock is released when `lock` is dropped
+    }
+
+    /// Save the list atomically (write a uniquely named temporary file,
+    /// then rename it over the list)
     pub fn save(&self, path: &Path) -> Result<()> {
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| ConfigError::SerializationError(e.to_string()))?;
-        let tmp = path.with_extension("json.tmp");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_extension(format!("json.{}.{nanos}.tmp", std::process::id()));
         std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path)?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -57,6 +82,17 @@ impl RevocationList {
                 revoked_at_unix: now_unix,
             }),
         }
+    }
+
+    /// The earliest `not_before` (Unix seconds) a new certificate for
+    /// `name` may have without being revoked: `now_unix`, or the second
+    /// after the name's revocation cutoff if that is later.
+    pub fn earliest_valid_not_before(&self, name: &str, now_unix: u64) -> u64 {
+        self.revoked
+            .iter()
+            .filter(|r| r.name == name)
+            .map(|r| r.revoked_at_unix + 1)
+            .fold(now_unix, u64::max)
     }
 
     /// Whether a certificate for `name` that became valid at
@@ -84,6 +120,17 @@ mod tests {
     }
 
     #[test]
+    fn reissue_in_the_revocation_second_starts_after_the_cutoff() {
+        let mut list = RevocationList::default();
+        list.revoke("alice", 1_000);
+        let not_before = list.earliest_valid_not_before("alice", 1_000);
+        assert_eq!(not_before, 1_001);
+        assert!(!list.is_revoked("alice", not_before));
+        assert_eq!(list.earliest_valid_not_before("alice", 5_000), 5_000);
+        assert_eq!(list.earliest_valid_not_before("bob", 1_000), 1_000);
+    }
+
+    #[test]
     fn revoking_again_moves_the_cutoff_forward_only() {
         let mut list = RevocationList::default();
         list.revoke("alice", 1_000);
@@ -91,6 +138,25 @@ mod tests {
         list.revoke("alice", 1_500);
         assert_eq!(list.revoked.len(), 1);
         assert!(list.is_revoked("alice", 1_999));
+    }
+
+    #[test]
+    fn concurrent_updates_are_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        let threads: Vec<_> = (0..16)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    RevocationList::update(&path, |list| list.revoke(&format!("user{i}"), 7))
+                        .unwrap();
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(RevocationList::load(&path).unwrap().revoked.len(), 16);
     }
 
     #[test]
