@@ -67,6 +67,22 @@ enum Commands {
         output: Option<PathBuf>,
     },
 
+    /// Revoke a client: refuse every certificate issued to it so far
+    ///
+    /// Running servers re-read the list every few seconds, refuse those
+    /// certificates and drop the client's connected sessions; no restart
+    /// is needed. Generating a new config for the same user afterwards
+    /// issues a valid certificate.
+    Revoke {
+        /// Configuration file path
+        #[arg(short, long, default_value = "/etc/corevpn/config.toml")]
+        config: PathBuf,
+
+        /// Client name (certificate Common Name)
+        #[arg(short, long)]
+        user: String,
+    },
+
     /// Show server status
     Status {
         /// Configuration file path
@@ -98,8 +114,12 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Install the ring crypto provider for rustls before any TLS operations
-    rustls::crypto::ring::default_provider()
+    // Process-default rustls provider, used only by outbound HTTPS (e.g. to
+    // OAuth identity providers): aws-lc-rs defaults, which prefer
+    // X25519MLKEM768 but fall back to classical groups for providers that
+    // lack it. Every TLS endpoint CoreVPN serves uses the post-quantum-only
+    // corevpn_protocol::pq_crypto_provider() instead.
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install rustls crypto provider");
 
@@ -136,7 +156,28 @@ async fn main() -> Result<()> {
             let server_config = ServerConfig::load(&config)
                 .with_context(|| format!("Failed to load config from {:?}", config))?;
 
+            setup_cli_logging();
             generate_client_config(&server_config, &user, output.as_deref())?;
+        }
+        Commands::Revoke { config, user } => {
+            let server_config = ServerConfig::load(&config)
+                .with_context(|| format!("Failed to load config from {:?}", config))?;
+            if !corevpn_config::revocation::is_valid_client_name(&user) {
+                anyhow::bail!(
+                    "Invalid client name {:?}: it must be the exact certificate name \
+                     (1-64 characters, no surrounding spaces or control characters)",
+                    user
+                );
+            }
+            setup_cli_logging();
+            let path = server_config.revocation_list_path();
+            corevpn_config::RevocationList::update(&path, |list| list.revoke(&user))
+                .with_context(|| format!("Failed to update {:?}", path))?;
+            println!(
+                "Revoked all certificates issued to {:?} (list: {:?}). Running servers \
+                 refuse them and disconnect connected sessions within a few seconds.",
+                user, path
+            );
         }
         Commands::Status { config } => {
             let server_config = ServerConfig::load(&config)
@@ -158,6 +199,18 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Warnings for one-off commands (e.g. a revocation whose directory could
+/// not be synced), on stderr: stdout may carry a generated config
+fn setup_cli_logging() {
+    use tracing_subscriber::{EnvFilter, fmt};
+    fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
 }
 
 fn setup_logging(config: &ServerConfig) {
@@ -183,7 +236,22 @@ fn generate_client_config(
     use corevpn_config::generator::ConfigGenerator;
     use corevpn_crypto::CertificateAuthority;
 
-    println!("Generating client configuration for: {}", username);
+    // Status goes to stderr: the config itself may go to stdout
+    // (`--output /dev/stdout`)
+    eprintln!("Generating client configuration for: {}", username);
+
+    let output_path = output.map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(corevpn_config::generator::client_config_filename(username))
+    });
+    // Different names can share a default file name (e.g. "a.b" and "a_b"):
+    // never silently replace another client's config. Checked before a
+    // certificate is issued, so none is issued only to be discarded.
+    if output.is_none() && std::fs::symlink_metadata(&output_path).is_ok() {
+        anyhow::bail!(
+            "{:?} already exists (possibly another client's config); remove it or pass --output",
+            output_path
+        );
+    }
 
     // Load CA
     let ca_cert =
@@ -202,17 +270,21 @@ fn generate_client_config(
         .context("Failed to generate client config")?;
 
     // Write output
-    let output_path = output
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(generated.filename()));
+    // Owner-only: the file holds the client's private key. A default name
+    // is never written over, even if created since the check above.
+    let content = generated.ovpn_content.as_bytes();
+    if output.is_none() {
+        corevpn_config::generator::write_new_private_file(&output_path, content)
+    } else {
+        corevpn_config::generator::write_private_file(&output_path, content)
+    }
+    .with_context(|| format!("Failed to write config file {:?}", output_path))?;
 
-    std::fs::write(&output_path, &generated.ovpn_content).context("Failed to write config file")?;
-
-    println!("Client configuration saved to: {:?}", output_path);
-    println!("\nTo connect:");
-    println!("  1. Copy this file to your device");
-    println!("  2. Import into your OpenVPN client");
-    println!("  3. Connect!");
+    eprintln!("Client configuration saved to: {:?}", output_path);
+    eprintln!("\nTo connect:");
+    eprintln!("  1. Copy this file to your device");
+    eprintln!("  2. Import into your OpenVPN client");
+    eprintln!("  3. Connect!");
 
     Ok(())
 }

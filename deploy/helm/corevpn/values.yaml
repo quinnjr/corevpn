@@ -98,6 +98,27 @@ security:
   # -- Key renegotiation interval in seconds
   renegSec: 3600
 
+# Client revocation. The web UI (and `corevpn-server revoke`) writes the
+# revoked-clients list; every server pod re-reads it every few seconds and
+# drops revoked sessions. The
+# PKI volume is a read-only Secret, so revocation needs its own shared,
+# writable volume. Without it, revoking a client fails with an error.
+revocation:
+  persistence:
+    # -- Create/mount a volume for the revoked-clients list. A claim the
+    # chart creates is kept on `helm uninstall` (delete it by hand once the
+    # CA's certificates are gone too)
+    enabled: false
+    # -- Use an existing PersistentVolumeClaim instead of creating one
+    existingClaim: ""
+    # -- Storage class ("" = cluster default)
+    storageClass: ""
+    # -- ReadWriteMany is needed when web and server pods can run on
+    # different nodes
+    accessMode: ReadWriteMany
+    # -- Volume size (the list is a few hundred bytes per revoked client)
+    size: 16Mi
+
 # Logging configuration
 logging:
   # -- Log level (trace, debug, info, warn, error)

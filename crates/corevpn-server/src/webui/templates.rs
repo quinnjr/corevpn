@@ -366,7 +366,7 @@ pub fn dashboard(
 }
 
 /// Clients list page
-pub fn clients_list(clients: &[ClientInfo], csrf_token: &str) -> String {
+pub fn clients_list(clients: &[ClientInfo], csrf_token: &str, notice: Option<&Notice>) -> String {
     let mut rows = String::new();
 
     if clients.is_empty() {
@@ -443,7 +443,8 @@ pub fn clients_list(clients: &[ClientInfo], csrf_token: &str) -> String {
                 status_text = status_text,
                 vpn_ip = html_escape(client.vpn_ip.as_deref().unwrap_or("-")),
                 last_seen = html_escape(client.last_seen.as_deref().unwrap_or("Never")),
-                id = html_escape(&client.id),
+                // (a path segment: client names may contain '/', '?', '#')
+                id = html_escape(&urlencoding::encode(&client.id)),
             ));
         }
     }
@@ -472,6 +473,16 @@ pub fn clients_list(clients: &[ClientInfo], csrf_token: &str) -> String {
                     </a>
                 </div>
             </header>
+            {notice}
+
+            <form action="/admin/clients/revoke" method="POST" class="glass rounded-xl p-6 mb-6 flex items-end gap-3" onsubmit="return confirm('Revoke every certificate issued to this client?')">
+                <input type="hidden" name="csrf_token" value="{csrf_token}">
+                <label class="flex-1">
+                    <span class="block text-sm font-medium text-void-300 mb-2">Revoke a client (exact certificate name)</span>
+                    <input type="text" name="name" required class="w-full px-4 py-2 rounded-lg bg-void-900/50 border border-void-700/50 text-void-100" placeholder="alice@example.com">
+                </label>
+                <button type="submit" class="px-4 py-2 rounded-lg bg-neon-pink/10 text-neon-pink font-medium hover:bg-neon-pink/20 transition-colors">Revoke</button>
+            </form>
 
             <div class="glass rounded-xl overflow-hidden">
                 <table class="w-full">
@@ -493,11 +504,32 @@ pub fn clients_list(clients: &[ClientInfo], csrf_token: &str) -> String {
     "##,
         nav = nav("clients"),
         rows = rows,
+        notice = notice.map(Notice::html).unwrap_or_default(),
+        csrf_token = html_escape(csrf_token),
     );
 
-    // Note: csrf_token available for future use in forms
-    let _ = csrf_token;
     base("Clients", &content)
+}
+
+/// The outcome of an action, shown as a banner on the page it redirects to
+pub enum Notice {
+    /// The action succeeded
+    Success(&'static str),
+    /// The action failed
+    Error(&'static str),
+}
+
+impl Notice {
+    fn html(&self) -> String {
+        let (class, text) = match self {
+            Notice::Success(text) => ("bg-neon-green/10 text-neon-green", text),
+            Notice::Error(text) => ("bg-neon-pink/10 text-neon-pink", text),
+        };
+        format!(
+            r#"<div role="status" class="mb-6 px-4 py-3 rounded-lg font-medium {class}">{}</div>"#,
+            html_escape(text)
+        )
+    }
 }
 
 /// New client form

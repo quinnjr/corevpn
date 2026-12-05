@@ -19,17 +19,14 @@ rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/quinnjr/corevpn"
 homepage = "https://quinnjr.github.io/corevpn/"
-documentation = "https://docs.rs/corevpn"
 authors = ["Joseph R. Quinn <quinn.josephr@protonmail.com>"]
-keywords = ["vpn", "openvpn", "security", "networking", "privacy"]
-categories = ["network-programming", "cryptography", "authentication"]
 
 [workspace.dependencies]
+libc = "0.2"
 # Internal crates - version required for publishing, path for local development
 corevpn-crypto = { version = "0.6.0", path = "crates/corevpn-crypto" }
 corevpn-core = { version = "0.6.0", path = "crates/corevpn-core" }
 corevpn-protocol = { version = "0.6.0", path = "crates/corevpn-protocol" }
-corevpn-auth = { version = "0.6.0", path = "crates/corevpn-auth" }
 corevpn-config = { version = "0.6.0", path = "crates/corevpn-config" }
 corevpn-cli = { version = "0.6.0", path = "crates/corevpn-cli" }
 
@@ -38,12 +35,13 @@ tokio = { version = "1", features = ["full"] }
 
 # Cryptography - using audited, pure-Rust implementations
 ring = "0.17"
-rustls = { version = "0.23", features = ["ring"] }
+# rustls 0.23.44+ is the first release with ML-DSA in the aws-lc-rs provider.
+rustls = { version = "0.23.44", features = ["aws_lc_rs", "prefer-post-quantum"] }
+aws-lc-rs = "1.19"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 ed25519-dalek = { version = "2", features = ["rand_core", "pem"] }
 chacha20poly1305 = "0.10"
 aes-gcm = "0.10"
-argon2 = "0.5"
 sha2 = "0.10"
 sha1 = "0.10"
 md-5 = "0.10"
@@ -58,13 +56,13 @@ secrecy = "0.8"
 
 # Certificates
 x509-cert = "0.2"
-rcgen = "0.13"
+# 0.14.10 requires Rust 1.88 (above rust-version)
+rcgen = { version = ">=0.14.7, <0.14.10", features = ["aws_lc_rs_unstable", "x509-parser"] }
+rustls-webpki = { version = "0.103", features = ["aws-lc-rs"] }
 pem = "3"
 
 # Networking
-socket2 = "0.5"
 tokio-rustls = "0.26"
-webpki-roots = "0.26"
 
 # TUN device
 tun = { version = "0.6", features = ["async"] }
@@ -84,9 +82,6 @@ base64 = "0.22"
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
 dialoguer = "0.11"
-indicatif = "0.17"
-console = "0.15"
-ratatui = "0.28"
 
 # GUI
 rfd = "0.15"
@@ -108,7 +103,6 @@ sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio"] }
 chrono = { version = "0.4", features = ["serde"] }
 
 # Async utilities
-futures = "0.3"
 async-trait = "0.1"
 parking_lot = "0.12"
 

@@ -78,6 +78,12 @@ pub struct VpnBackend {
     _shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
 }
 
+impl Default for VpnBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl VpnBackend {
     /// Create a new VPN backend with its own tokio runtime.
     pub fn new() -> Self {

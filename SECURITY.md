@@ -77,7 +77,7 @@ CoreVPN includes several security features:
 - **Anonymization**: Hash IPs, usernames, and timestamps in logs
 - **Secure Deletion**: 3-pass overwrite before log deletion
 - **Memory Safety**: Written in Rust with no unsafe code in core paths
-- **Modern Cryptography**: TLS 1.3, ChaCha20-Poly1305, Ed25519
+- **Post-Quantum Cryptography**: TLS 1.3 with ML-KEM key exchange only, ML-DSA certificates, 256-bit AEADs only (see [README](README.md#post-quantum-cryptography))
 
 ## Vulnerability Disclosure
 

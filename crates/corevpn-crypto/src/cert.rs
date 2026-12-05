@@ -5,57 +5,52 @@
 use std::time::{Duration, SystemTime};
 
 use rcgen::{
-    BasicConstraints, Certificate as RcgenCertificate, CertificateParams, DistinguishedName,
-    DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, SanType, SerialNumber,
 };
 use serde::{Deserialize, Serialize};
 use x509_cert::{Certificate as X509Certificate, der::Decode};
 
+use crate::pq::{ACCEPTED_SIGNATURE_ALGORITHMS, CaSigningKey, ISSUANCE_ALGORITHM};
 use crate::{CryptoError, Result};
 
-/// Extract Common Name from a PEM certificate (simple parser)
-fn extract_cn_from_pem(pem: &str) -> Option<String> {
-    // Simple extraction - look for CN= in the subject line
-    // This is a basic parser for display purposes
-    for line in pem.lines() {
-        if line.contains("Subject:") && line.contains("CN=") {
-            if let Some(start) = line.find("CN=") {
-                let rest = &line[start + 3..];
-                let end = rest.find(',').unwrap_or(rest.len());
-                return Some(rest[..end].trim().to_string());
-            }
-        }
-    }
-    None
+/// How far `not_before` is set in the past, so hosts whose clocks lag the
+/// issuer's accept a fresh certificate
+const CLOCK_SKEW_MARGIN: Duration = Duration::from_secs(3600);
+
+fn days(validity_days: u32) -> Duration {
+    Duration::from_secs(u64::from(validity_days) * 24 * 60 * 60)
+}
+
+fn cert_err(e: impl std::fmt::Display) -> CryptoError {
+    CryptoError::CertificateError(e.to_string())
 }
 
 /// Certificate Authority for issuing client/server certificates
+///
+/// New CAs and every certificate they issue use ML-DSA-65. A CA loaded from
+/// disk keeps its own key type, so a pre-migration Ed25519 CA still works
+/// (its leaf certificates get ML-DSA keys but an Ed25519 signature) until
+/// it is regenerated.
 pub struct CertificateAuthority {
-    /// CA certificate
-    ca_cert: RcgenCertificate,
-    /// CA key pair
-    key_pair: KeyPair,
-    /// CA certificate in PEM format (cached)
+    /// Subject, key identifier and signing key used to sign certificates
+    issuer: Issuer<'static, CaSigningKey>,
+    /// CA certificate in PEM format, exactly as distributed to clients
     cert_pem: String,
 }
 
 impl CertificateAuthority {
-    /// Create a new CA with the given parameters
+    /// Create a new ML-DSA CA with the given parameters
     pub fn new(common_name: &str, organization: &str, validity_days: u32) -> Result<Self> {
-        // Generate key pair
-        let key_pair = KeyPair::generate_for(&rcgen::PKCS_ED25519)
-            .map_err(|e| CryptoError::CertificateError(e.to_string()))?;
+        let key_pair = KeyPair::generate_for(ISSUANCE_ALGORITHM).map_err(cert_err)?;
 
-        let mut params = CertificateParams::new(vec![])
-            .map_err(|e| CryptoError::CertificateError(e.to_string()))?;
+        let mut params = CertificateParams::new(vec![]).map_err(cert_err)?;
 
-        // Set distinguished name
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, common_name);
         dn.push(DnType::OrganizationName, organization);
         params.distinguished_name = dn;
 
-        // CA settings
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![
             KeyUsagePurpose::KeyCertSign,
@@ -63,78 +58,69 @@ impl CertificateAuthority {
             KeyUsagePurpose::DigitalSignature,
         ];
 
-        // Validity
         let now = SystemTime::now();
-        params.not_before = now.into();
-        params.not_after = (now + Duration::from_secs(validity_days as u64 * 24 * 60 * 60)).into();
+        // Backdated: a host whose clock runs behind the issuer's must not
+        // reject a certificate issued moments ago as not yet valid
+        params.not_before = (now - CLOCK_SKEW_MARGIN).into();
+        params.not_after = (now + days(validity_days)).into();
 
-        // Generate self-signed certificate
-        let ca_cert = params
-            .self_signed(&key_pair)
-            .map_err(|e| CryptoError::CertificateError(e.to_string()))?;
-
+        let ca_cert = params.self_signed(&key_pair).map_err(cert_err)?;
         let cert_pem = ca_cert.pem();
 
         Ok(Self {
-            ca_cert,
-            key_pair,
+            issuer: Issuer::new(params, CaSigningKey::Rcgen(key_pair)),
             cert_pem,
         })
     }
 
     /// Load CA from PEM-encoded certificate and private key
     ///
-    /// Note: This creates a new CA certificate with the same key pair.
-    /// The original certificate PEM is preserved for distribution.
-    ///
-    /// Validates that the CA certificate is not expired.
+    /// Accepts ML-DSA keys and, for pre-migration CAs, Ed25519 keys. Issued
+    /// certificates name the loaded certificate's exact subject as issuer.
+    /// Fails if the CA certificate is expired.
     pub fn from_pem(cert_pem: &str, key_pem: &str) -> Result<Self> {
-        let key_pair =
-            KeyPair::from_pem(key_pem).map_err(|e| CryptoError::InvalidPem(e.to_string()))?;
+        let key = CaSigningKey::from_pem(key_pem)?;
 
-        // Extract CN from existing cert if possible, otherwise use a default
-        let common_name = extract_cn_from_pem(cert_pem).unwrap_or_else(|| "CoreVPN CA".to_string());
+        // Only keys whose signatures the TLS layer accepts: certificates
+        // from e.g. an ECDSA or RSA CA could never connect
+        if !key.is_post_quantum() && rcgen::PublicKeyData::algorithm(&key) != &rcgen::PKCS_ED25519 {
+            return Err(CryptoError::CertificateError(
+                "unsupported CA key: CoreVPN accepts ML-DSA (or, during migration, Ed25519) \
+                 CAs only; create a new CA with `corevpn-server setup`"
+                    .into(),
+            ));
+        }
 
-        // Create new CA params with the existing key pair
-        let mut params = CertificateParams::new(vec![])
-            .map_err(|e| CryptoError::CertificateError(e.to_string()))?;
+        // The key must be the certificate's: a mismatched pair (e.g. restored
+        // from different backups) would issue certificates nothing verifies
+        let der = pem::parse(cert_pem).map_err(|e| {
+            CryptoError::InvalidPem(format!("Failed to parse CA certificate PEM: {}", e))
+        })?;
+        let parsed = X509Certificate::from_der(der.contents()).map_err(cert_err)?;
+        let cert_key = parsed
+            .tbs_certificate
+            .subject_public_key_info
+            .subject_public_key
+            .raw_bytes();
+        if cert_key != rcgen::PublicKeyData::der_bytes(&key) {
+            return Err(CryptoError::CertificateError(
+                "the CA private key does not belong to the CA certificate".into(),
+            ));
+        }
 
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, &common_name);
-        params.distinguished_name = dn;
+        let issuer = Issuer::from_ca_cert_pem(cert_pem, key).map_err(cert_err)?;
 
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        params.key_usages = vec![
-            KeyUsagePurpose::KeyCertSign,
-            KeyUsagePurpose::CrlSign,
-            KeyUsagePurpose::DigitalSignature,
-        ];
-
-        // Long validity for CA
-        let now = SystemTime::now();
-        params.not_before = now.into();
-        params.not_after = (now + Duration::from_secs(365 * 10 * 24 * 60 * 60)).into();
-
-        let ca_cert = params
-            .self_signed(&key_pair)
-            .map_err(|e| CryptoError::CertificateError(e.to_string()))?;
-
-        let ca = Self {
-            ca_cert,
-            key_pair,
-            // Keep original cert PEM for distribution
+        Certificate {
             cert_pem: cert_pem.to_string(),
-        };
+            key_pem: String::new(),
+            ca_pem: cert_pem.to_string(),
+        }
+        .validate_expiration()?;
 
-        // Validate the loaded CA certificate expiration
-        let temp_cert = Certificate {
+        Ok(Self {
+            issuer,
             cert_pem: cert_pem.to_string(),
-            key_pem: String::new(),       // Not needed for validation
-            ca_pem: cert_pem.to_string(), // Self-signed
-        };
-        temp_cert.validate_expiration()?;
-
-        Ok(ca)
+        })
     }
 
     /// Get CA certificate in PEM format
@@ -144,7 +130,12 @@ impl CertificateAuthority {
 
     /// Get CA private key in PEM format
     pub fn private_key_pem(&self) -> String {
-        self.key_pair.serialize_pem()
+        self.issuer.key().serialize_pem()
+    }
+
+    /// Whether this CA signs with a post-quantum (ML-DSA) key
+    pub fn is_post_quantum(&self) -> bool {
+        self.issuer.key().is_post_quantum()
     }
 
     /// Issue a server certificate
@@ -155,11 +146,6 @@ impl CertificateAuthority {
         san_ips: &[std::net::IpAddr],
         validity_days: u32,
     ) -> Result<Certificate> {
-        // Generate key pair for server
-        let server_key = KeyPair::generate_for(&rcgen::PKCS_ED25519)
-            .map_err(|e| CryptoError::CertificateError(e.to_string()))?;
-
-        // Build SANs
         let mut sans: Vec<SanType> = san_dns
             .iter()
             .filter_map(|s| s.clone().try_into().ok().map(SanType::DnsName))
@@ -168,90 +154,236 @@ impl CertificateAuthority {
             sans.push(SanType::IpAddress(*ip));
         }
 
-        let mut params = CertificateParams::new(vec![])
-            .map_err(|e| CryptoError::CertificateError(e.to_string()))?;
-
-        // Distinguished name
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, common_name);
-        params.distinguished_name = dn;
-
-        // Server settings
-        params.is_ca = IsCa::NoCa;
-        params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyEncipherment,
-        ];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        params.subject_alt_names = sans;
-
-        // Validity
-        let now = SystemTime::now();
-        params.not_before = now.into();
-        params.not_after = (now + Duration::from_secs(validity_days as u64 * 24 * 60 * 60)).into();
-
-        let cert = params
-            .signed_by(&server_key, &self.ca_cert, &self.key_pair)
-            .map_err(|e| CryptoError::CertificateError(e.to_string()))?;
-
-        Ok(Certificate {
-            cert_pem: cert.pem(),
-            key_pem: server_key.serialize_pem(),
-            ca_pem: self.cert_pem.clone(),
-        })
+        // ML-DSA keys can only sign, so DigitalSignature is the sole key usage
+        // (TLS 1.3 never needs KeyEncipherment).
+        self.issue(
+            common_name,
+            sans,
+            ExtendedKeyUsagePurpose::ServerAuth,
+            validity_days,
+            None,
+        )
     }
 
-    /// Issue a client certificate
+    /// Issue a client certificate in revocation generation 0.
+    ///
+    /// Only for a name that was never revoked: a revoked name's generation-0
+    /// certificates are all revoked. To issue for any name, use
+    /// [`Self::issue_client_certificate_for_generation`] with the revocation
+    /// list's current generation for the name (as corevpn-config's
+    /// `ConfigGenerator` does).
     pub fn issue_client_certificate(
         &self,
         common_name: &str,
         email: Option<&str>,
         validity_days: u32,
     ) -> Result<Certificate> {
-        // Generate key pair for client
-        let client_key = KeyPair::generate_for(&rcgen::PKCS_ED25519)
-            .map_err(|e| CryptoError::CertificateError(e.to_string()))?;
+        self.issue_client_certificate_for_generation(common_name, email, validity_days, 0)
+    }
 
-        // Build SANs
-        let sans: Vec<SanType> = if let Some(email) = email {
-            if let Ok(ia5) = email.to_string().try_into() {
-                vec![SanType::Rfc822Name(ia5)]
-            } else {
-                vec![]
-            }
-        } else {
-            vec![]
-        };
+    /// Issue a client certificate carrying a revocation generation.
+    ///
+    /// Revoking a name revokes every generation issued to it so far; a
+    /// reissue uses the next generation. Read back with
+    /// [`CertificateIdentity::revocation_generation`].
+    pub fn issue_client_certificate_for_generation(
+        &self,
+        common_name: &str,
+        email: Option<&str>,
+        validity_days: u32,
+        generation: u64,
+    ) -> Result<Certificate> {
+        if generation > MAX_GENERATION {
+            return Err(CryptoError::CertificateError(format!(
+                "revocation generation {generation} is out of range"
+            )));
+        }
+        self.issue(
+            common_name,
+            email_san(email),
+            ExtendedKeyUsagePurpose::ClientAuth,
+            validity_days,
+            Some(generation_serial(generation)),
+        )
+    }
 
-        let mut params = CertificateParams::new(vec![])
-            .map_err(|e| CryptoError::CertificateError(e.to_string()))?;
+    fn issue(
+        &self,
+        common_name: &str,
+        sans: Vec<SanType>,
+        usage: ExtendedKeyUsagePurpose,
+        validity_days: u32,
+        serial: Option<SerialNumber>,
+    ) -> Result<Certificate> {
+        let key = KeyPair::generate_for(ISSUANCE_ALGORITHM).map_err(cert_err)?;
 
-        // Distinguished name
+        let mut params = CertificateParams::new(vec![]).map_err(cert_err)?;
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, common_name);
         params.distinguished_name = dn;
-
-        // Client settings
         params.is_ca = IsCa::NoCa;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        params.extended_key_usages = vec![usage];
         params.subject_alt_names = sans;
 
-        // Validity - short lifetime for clients (security best practice)
         let now = SystemTime::now();
-        params.not_before = now.into();
-        params.not_after = (now + Duration::from_secs(validity_days as u64 * 24 * 60 * 60)).into();
+        // Backdated: a host whose clock runs behind the issuer's must not
+        // reject a certificate issued moments ago as not yet valid
+        params.not_before = (now - CLOCK_SKEW_MARGIN).into();
+        params.not_after = (now + days(validity_days)).into();
+        params.serial_number = serial;
 
-        let cert = params
-            .signed_by(&client_key, &self.ca_cert, &self.key_pair)
-            .map_err(|e| CryptoError::CertificateError(e.to_string()))?;
+        let cert = params.signed_by(&key, &self.issuer).map_err(cert_err)?;
 
         Ok(Certificate {
             cert_pem: cert.pem(),
-            key_pem: client_key.serialize_pem(),
+            key_pem: key.serialize_pem(),
             ca_pem: self.cert_pem.clone(),
         })
     }
+}
+
+/// Common Name every CA reloaded from disk was given before the
+/// post-quantum release: the old `from_pem` failed to read the real subject,
+/// so it signed client certificates with this issuer name instead.
+const LEGACY_RELOADED_CA_CN: &str = "CoreVPN CA";
+
+/// Trust anchors for verifying client certificates issued by `ca_der`.
+///
+/// Besides the CA itself, this includes a compatibility anchor: the CA's own
+/// public key under the subject `CN=CoreVPN CA`. Client certificates issued
+/// before the post-quantum release by a CA reloaded from disk name that
+/// subject as issuer (see [`LEGACY_RELOADED_CA_CN`]). They are still signed
+/// by the real CA key, so only the CA can have produced them.
+pub fn client_trust_anchors(
+    ca_der: &rustls_pki_types::CertificateDer<'_>,
+) -> Result<Vec<rustls_pki_types::TrustAnchor<'static>>> {
+    let anchor = webpki::anchor_from_trusted_cert(ca_der)
+        .map_err(|e| cert_err(format!("Invalid CA certificate: {e:?}")))?
+        .to_owned();
+
+    // Encode the legacy subject the way rcgen did, by building a throwaway
+    // certificate with it.
+    let mut params = CertificateParams::new(vec![]).map_err(cert_err)?;
+    params
+        .distinguished_name
+        .push(DnType::CommonName, LEGACY_RELOADED_CA_CN);
+    let throwaway_key = KeyPair::generate_for(&rcgen::PKCS_ED25519).map_err(cert_err)?;
+    let throwaway = params.self_signed(&throwaway_key).map_err(cert_err)?;
+    let legacy_subject = webpki::anchor_from_trusted_cert(throwaway.der())
+        .map_err(|e| cert_err(format!("{e:?}")))?
+        .subject
+        .to_vec();
+
+    let mut anchors = vec![anchor.clone()];
+    if anchor.subject.as_ref() != legacy_subject.as_slice() {
+        anchors.push(rustls_pki_types::TrustAnchor {
+            subject: legacy_subject.into(),
+            subject_public_key_info: anchor.subject_public_key_info.clone(),
+            name_constraints: None,
+        });
+    }
+    Ok(anchors)
+}
+
+/// First byte of a serial number that carries a revocation generation
+const GENERATION_SERIAL_MARKER: u8 = 0x43;
+/// Length of such a serial: marker, 8 random bytes, 8-byte generation.
+///
+/// Older certificates have rcgen's default serial (20 hash bytes, top bit
+/// cleared, leading zero bytes dropped), which can have this length and
+/// marker too (about 2^-31 per certificate). Read as a generation, such a
+/// hash is almost surely above [`MAX_GENERATION`], so it is taken for a
+/// legacy serial (generation 0, revocable) instead.
+const GENERATION_SERIAL_LEN: usize = 17;
+
+/// Largest generation a serial is trusted to carry. Generations count the
+/// revocations of one name, so they never get anywhere near it.
+const MAX_GENERATION: u64 = u32::MAX as u64;
+
+/// A unique serial number that carries `generation`
+fn generation_serial(generation: u64) -> SerialNumber {
+    let mut serial = Vec::with_capacity(GENERATION_SERIAL_LEN);
+    serial.push(GENERATION_SERIAL_MARKER);
+    serial.extend_from_slice(&crate::random_bytes::<8>());
+    serial.extend_from_slice(&generation.to_be_bytes());
+    SerialNumber::from(serial)
+}
+
+/// The generation in a serial made by [`generation_serial`]; 0 for others
+fn serial_generation(serial: &[u8]) -> u64 {
+    if serial.len() != GENERATION_SERIAL_LEN || serial[0] != GENERATION_SERIAL_MARKER {
+        return 0;
+    }
+    let mut generation = [0; 8];
+    generation.copy_from_slice(&serial[GENERATION_SERIAL_LEN - 8..]);
+    let generation = u64::from_be_bytes(generation);
+    if generation > MAX_GENERATION {
+        // A legacy hash serial that happens to look like ours
+        return 0;
+    }
+    generation
+}
+
+/// Identity fields of a certificate, for authorization decisions
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateIdentity {
+    /// Subject Common Name, if present
+    pub common_name: Option<String>,
+    /// Revocation generation the certificate was issued in (0 for
+    /// certificates issued without one, e.g. before revocation existed)
+    pub revocation_generation: u64,
+}
+
+impl CertificateIdentity {
+    /// Parse the identity from a DER certificate
+    pub fn from_der(der: &[u8]) -> Result<Self> {
+        use x509_cert::der::asn1::{Ia5StringRef, PrintableStringRef, Utf8StringRef};
+        use x509_cert::der::oid::ObjectIdentifier;
+
+        const COMMON_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
+
+        let cert = X509Certificate::from_der(der).map_err(cert_err)?;
+        let common_name = cert
+            .tbs_certificate
+            .subject
+            .0
+            .iter()
+            .flat_map(|rdn| rdn.0.iter())
+            .find(|atv| atv.oid == COMMON_NAME)
+            .and_then(|atv| {
+                let value = &atv.value;
+                value
+                    .decode_as::<Utf8StringRef<'_>>()
+                    .map(|s| s.to_string())
+                    .or_else(|_| {
+                        value
+                            .decode_as::<PrintableStringRef<'_>>()
+                            .map(|s| s.to_string())
+                    })
+                    .or_else(|_| value.decode_as::<Ia5StringRef<'_>>().map(|s| s.to_string()))
+                    .ok()
+            });
+        Ok(Self {
+            common_name,
+            revocation_generation: serial_generation(cert.tbs_certificate.serial_number.as_bytes()),
+        })
+    }
+}
+
+fn pem_der(pem_str: &str, what: &str) -> Result<rustls_pki_types::CertificateDer<'static>> {
+    let block = pem::parse(pem_str)
+        .map_err(|e| CryptoError::InvalidPem(format!("Failed to parse {what} PEM: {e}")))?;
+    Ok(rustls_pki_types::CertificateDer::from(
+        block.into_contents(),
+    ))
+}
+
+fn email_san(email: Option<&str>) -> Vec<SanType> {
+    email
+        .and_then(|e| e.to_string().try_into().ok())
+        .map(|ia5| vec![SanType::Rfc822Name(ia5)])
+        .unwrap_or_default()
 }
 
 /// Issued certificate with private key
@@ -316,47 +448,42 @@ impl Certificate {
 
     /// Validate that the certificate is signed by the expected CA
     ///
-    /// This verifies the certificate chain by checking that the certificate
-    /// is signed by the CA certificate provided in the Certificate struct.
+    /// Verifies the signature chain to `ca_pem` with webpki, accepting only
+    /// [`ACCEPTED_SIGNATURE_ALGORITHMS`] (ML-DSA, plus Ed25519 during
+    /// migration). The certificate must be valid for TLS client or server
+    /// authentication.
     pub fn validate_chain(&self) -> Result<()> {
-        // Parse the certificate
-        let cert_pem_data = pem::parse(self.cert_pem.as_str()).map_err(|e| {
-            CryptoError::InvalidPem(format!("Failed to parse certificate PEM: {}", e))
-        })?;
+        let cert_der = pem_der(&self.cert_pem, "certificate")?;
+        let ca_der = pem_der(&self.ca_pem, "CA certificate")?;
 
-        let cert = X509Certificate::from_der(cert_pem_data.contents()).map_err(|e| {
-            CryptoError::CertificateError(format!("Failed to parse certificate: {}", e))
-        })?;
+        // Includes the compatibility anchor for pre-upgrade client certs
+        let anchors = client_trust_anchors(&ca_der)?;
+        let end_entity = webpki::EndEntityCert::try_from(&cert_der)
+            .map_err(|e| cert_err(format!("Invalid certificate: {e:?}")))?;
 
-        // Parse the CA certificate
-        let ca_pem_data = pem::parse(self.ca_pem.as_str()).map_err(|e| {
-            CryptoError::InvalidPem(format!("Failed to parse CA certificate PEM: {}", e))
-        })?;
-
-        let ca_cert = X509Certificate::from_der(ca_pem_data.contents()).map_err(|e| {
-            CryptoError::CertificateError(format!("Failed to parse CA certificate: {}", e))
-        })?;
-
-        // Extract the issuer from the certificate
-        let cert_issuer = &cert.tbs_certificate.issuer;
-        let ca_subject = &ca_cert.tbs_certificate.subject;
-
-        // Verify that the certificate's issuer matches the CA's subject
-        if cert_issuer != ca_subject {
-            return Err(CryptoError::CertificateError(
-                "Certificate issuer does not match CA subject".to_string(),
-            ));
+        let now = rustls_pki_types::UnixTime::now();
+        let verify = |usage| {
+            end_entity
+                .verify_for_usage(
+                    ACCEPTED_SIGNATURE_ALGORITHMS,
+                    &anchors,
+                    &[],
+                    now,
+                    usage,
+                    None,
+                    None,
+                )
+                .map(|_| ())
+        };
+        match (
+            verify(webpki::KeyUsage::client_auth()),
+            verify(webpki::KeyUsage::server_auth()),
+        ) {
+            (Ok(()), _) | (_, Ok(())) => Ok(()),
+            (Err(client), Err(server)) => Err(cert_err(format!(
+                "Certificate chain invalid (as client: {client:?}; as server: {server:?})"
+            ))),
         }
-
-        // Verify the signature
-        // Note: Full signature verification requires cryptographic operations
-        // For now, we verify the issuer matches. Full signature verification
-        // would require extracting the public key from the CA and verifying
-        // the signature algorithm and signature bytes, which is complex.
-        // This is a basic chain validation - full verification would use
-        // a library like webpki or rustls.
-
-        Ok(())
     }
 
     /// Validate both expiration and chain
@@ -390,19 +517,8 @@ pub struct CertificateRequest {
 impl CertificateRequest {
     /// Create a new CSR for a client
     pub fn new_client(common_name: &str, email: Option<&str>) -> Result<Self> {
-        let key_pair = KeyPair::generate_for(&rcgen::PKCS_ED25519)
-            .map_err(|e| CryptoError::CertificateError(e.to_string()))?;
-
-        // Build SANs
-        let sans: Vec<SanType> = if let Some(email) = email {
-            if let Ok(ia5) = email.to_string().try_into() {
-                vec![SanType::Rfc822Name(ia5)]
-            } else {
-                vec![]
-            }
-        } else {
-            vec![]
-        };
+        let key_pair = KeyPair::generate_for(ISSUANCE_ALGORITHM).map_err(cert_err)?;
+        let sans = email_san(email);
 
         let mut params = CertificateParams::new(vec![])
             .map_err(|e| CryptoError::CertificateError(e.to_string()))?;
@@ -490,6 +606,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn certificates_are_valid_for_hosts_with_lagging_clocks() {
+        let ca = CertificateAuthority::new("CA", "Org", 30).unwrap();
+        let cert = ca.issue_client_certificate("alice", None, 30).unwrap();
+        let pem_data = pem::parse(cert.cert_pem.as_str()).unwrap();
+        let parsed = X509Certificate::from_der(pem_data.contents()).unwrap();
+        let not_before = SystemTime::UNIX_EPOCH
+            + Duration::from_secs(
+                parsed
+                    .tbs_certificate
+                    .validity
+                    .not_before
+                    .to_unix_duration()
+                    .as_secs(),
+            );
+        let lagging_clock = SystemTime::now() - Duration::from_secs(30 * 60);
+        assert!(not_before <= lagging_clock);
+    }
+
+    #[test]
     fn test_ca_creation() {
         let ca = CertificateAuthority::new("CoreVPN CA", "CoreVPN", 365).unwrap();
 
@@ -529,6 +664,212 @@ mod tests {
         assert!(ovpn.contains("<ca>"));
         assert!(ovpn.contains("<cert>"));
         assert!(ovpn.contains("<key>"));
+    }
+
+    fn is_ml_dsa_65(cert_pem: &str) -> bool {
+        let der = pem::parse(cert_pem).unwrap();
+        let cert = X509Certificate::from_der(der.contents()).unwrap();
+        // id-ml-dsa-65 (FIPS 204)
+        cert.tbs_certificate
+            .subject_public_key_info
+            .algorithm
+            .oid
+            .to_string()
+            == "2.16.840.1.101.3.4.3.18"
+    }
+
+    #[test]
+    fn legacy_serials_resembling_generation_serials_read_as_generation_0() {
+        let mut serial = vec![GENERATION_SERIAL_MARKER];
+        serial.extend_from_slice(&[0x5a; 8]);
+        serial.extend_from_slice(&[0x9a, 0x3f, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        assert_eq!(serial_generation(&serial), 0);
+        // Real generation serials keep their generation
+        let real = generation_serial(7);
+        assert_eq!(serial_generation(real.as_ref()), 7);
+    }
+
+    #[test]
+    fn test_ca_rejects_a_key_from_another_ca() {
+        let ca = CertificateAuthority::new("CoreVPN CA", "CoreVPN", 365).unwrap();
+        let other = CertificateAuthority::new("CoreVPN CA", "CoreVPN", 365).unwrap();
+        assert!(
+            CertificateAuthority::from_pem(ca.certificate_pem(), &ca.private_key_pem()).is_ok()
+        );
+        assert!(
+            CertificateAuthority::from_pem(ca.certificate_pem(), &other.private_key_pem()).is_err()
+        );
+    }
+
+    #[test]
+    fn test_issued_certificates_are_ml_dsa_and_verify() {
+        let ca = CertificateAuthority::new("CoreVPN CA", "CoreVPN", 365).unwrap();
+        assert!(ca.is_post_quantum());
+        assert!(is_ml_dsa_65(ca.certificate_pem()));
+
+        let server = ca
+            .issue_server_certificate("vpn.example.com", &["vpn.example.com".into()], &[], 90)
+            .unwrap();
+        let client = ca.issue_client_certificate("alice", None, 30).unwrap();
+        for cert in [&server, &client] {
+            assert!(is_ml_dsa_65(&cert.cert_pem));
+            cert.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_ca_reloaded_from_pem_keeps_issuing() {
+        let original = CertificateAuthority::new("CoreVPN CA", "Example Org", 365).unwrap();
+        let reloaded =
+            CertificateAuthority::from_pem(original.certificate_pem(), &original.private_key_pem())
+                .unwrap();
+        assert!(reloaded.is_post_quantum());
+
+        // The issuer name must be the original CA's full subject (CN and O),
+        // or chain building fails.
+        let client = reloaded.issue_client_certificate("bob", None, 30).unwrap();
+        client.validate().unwrap();
+    }
+
+    #[test]
+    fn test_legacy_ed25519_ca_still_issues_verifiable_certs() {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "Legacy CA");
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_pem = params.self_signed(&key).unwrap().pem();
+
+        let ca = CertificateAuthority::from_pem(&ca_pem, &key.serialize_pem()).unwrap();
+        assert!(!ca.is_post_quantum());
+
+        let client = ca.issue_client_certificate("carol", None, 30).unwrap();
+        assert!(is_ml_dsa_65(&client.cert_pem));
+        client.validate().unwrap();
+    }
+
+    /// A client certificate exactly as the pre-post-quantum code issued it:
+    /// `setup` made the CA with its real subject, then `from_pem` reloaded it
+    /// under `CN=CoreVPN CA` (same key) and signed the client with that.
+    fn legacy_client_cert() -> (String, String) {
+        use rcgen013 as old;
+        let ca_key = old::KeyPair::generate_for(&old::PKCS_ED25519).unwrap();
+        let mut ca_params = old::CertificateParams::new(vec![]).unwrap();
+        ca_params
+            .distinguished_name
+            .push(old::DnType::CommonName, "Acme CA");
+        ca_params
+            .distinguished_name
+            .push(old::DnType::OrganizationName, "Acme");
+        ca_params.is_ca = old::IsCa::Ca(old::BasicConstraints::Unconstrained);
+        let ca_pem = ca_params.self_signed(&ca_key).unwrap().pem();
+
+        let mut reloaded = old::CertificateParams::new(vec![]).unwrap();
+        reloaded
+            .distinguished_name
+            .push(old::DnType::CommonName, "CoreVPN CA");
+        reloaded.is_ca = old::IsCa::Ca(old::BasicConstraints::Unconstrained);
+        let reloaded = reloaded.self_signed(&ca_key).unwrap();
+
+        let client_key = old::KeyPair::generate_for(&old::PKCS_ED25519).unwrap();
+        let mut client = old::CertificateParams::new(vec![]).unwrap();
+        client
+            .distinguished_name
+            .push(old::DnType::CommonName, "alice");
+        client.extended_key_usages = vec![old::ExtendedKeyUsagePurpose::ClientAuth];
+        let client_pem = client
+            .signed_by(&client_key, &reloaded, &ca_key)
+            .unwrap()
+            .pem();
+        (ca_pem, client_pem)
+    }
+
+    fn verify_client(client_pem: &str, anchors: &[rustls_pki_types::TrustAnchor<'_>]) -> bool {
+        let der = pem_der(client_pem, "client").unwrap();
+        webpki::EndEntityCert::try_from(&der)
+            .unwrap()
+            .verify_for_usage(
+                ACCEPTED_SIGNATURE_ALGORITHMS,
+                anchors,
+                &[],
+                rustls_pki_types::UnixTime::now(),
+                webpki::KeyUsage::client_auth(),
+                None,
+                None,
+            )
+            .is_ok()
+    }
+
+    #[test]
+    fn test_legacy_client_certs_chain_via_compat_anchor() {
+        let (ca_pem, client_pem) = legacy_client_cert();
+        let ca_der = pem_der(&ca_pem, "ca").unwrap();
+
+        let real_only = [webpki::anchor_from_trusted_cert(&ca_der).unwrap()];
+        assert!(
+            !verify_client(&client_pem, &real_only),
+            "bug no longer reproduced"
+        );
+
+        let anchors = client_trust_anchors(&ca_der).unwrap();
+        assert_eq!(anchors.len(), 2);
+        assert!(verify_client(&client_pem, &anchors));
+    }
+
+    #[test]
+    fn test_compat_anchor_requires_the_real_ca_key() {
+        let (_, client_pem) = legacy_client_cert();
+        // A different CA: its compat anchor has the right name but wrong key.
+        let (other_ca_pem, _) = legacy_client_cert();
+        let anchors = client_trust_anchors(&pem_der(&other_ca_pem, "ca").unwrap()).unwrap();
+        assert!(!verify_client(&client_pem, &anchors));
+    }
+
+    #[test]
+    fn test_certificate_identity() {
+        let ca = CertificateAuthority::new("CoreVPN CA", "CoreVPN", 365).unwrap();
+        let cert = ca.issue_client_certificate("alice", None, 30).unwrap();
+        let id = CertificateIdentity::from_der(&pem_der(&cert.cert_pem, "c").unwrap()).unwrap();
+        assert_eq!(id.common_name.as_deref(), Some("alice"));
+        assert_eq!(id.revocation_generation, 0);
+
+        for generation in [1, 0x80, MAX_GENERATION] {
+            let cert = ca
+                .issue_client_certificate_for_generation("alice", None, 30, generation)
+                .unwrap();
+            let id = CertificateIdentity::from_der(&pem_der(&cert.cert_pem, "c").unwrap()).unwrap();
+            assert_eq!(id.revocation_generation, generation);
+        }
+
+        assert!(
+            ca.issue_client_certificate_for_generation("alice", None, 30, MAX_GENERATION + 1)
+                .is_err()
+        );
+
+        // Server certificates (default 20-byte serials) carry no generation
+        let server = ca
+            .issue_server_certificate("vpn.example.com", &[], &[], 30)
+            .unwrap();
+        let id = CertificateIdentity::from_der(&pem_der(&server.cert_pem, "s").unwrap()).unwrap();
+        assert_eq!(id.revocation_generation, 0);
+    }
+
+    #[test]
+    fn test_validate_chain_rejects_foreign_ca() {
+        let ca = CertificateAuthority::new("CoreVPN CA", "CoreVPN", 365).unwrap();
+        // Same subject, different key: an issuer-name comparison would pass.
+        let impostor = CertificateAuthority::new("CoreVPN CA", "CoreVPN", 365).unwrap();
+
+        let mut cert = impostor
+            .issue_client_certificate("mallory", None, 30)
+            .unwrap();
+        cert.ca_pem = ca.certificate_pem().to_string();
+        assert!(cert.validate_chain().is_err());
     }
 
     #[test]

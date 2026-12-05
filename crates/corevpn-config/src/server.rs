@@ -146,6 +146,11 @@ pub struct SecuritySettings {
     /// Enable perfect forward secrecy
     #[serde(default = "default_true")]
     pub pfs: bool,
+    /// Revoked-clients list. Defaults to `revoked-clients.json` in the data
+    /// directory; set it to storage shared by the web UI and every VPN
+    /// server instance when they run separately (e.g. on Kubernetes).
+    #[serde(default)]
+    pub revocation_list: Option<PathBuf>,
 }
 
 fn default_cipher() -> String {
@@ -768,6 +773,7 @@ impl ServerConfig {
                 client_cert_lifetime_days: default_client_cert_lifetime(),
                 reneg_sec: default_reneg_sec(),
                 pfs: true,
+                revocation_list: None,
             },
             oauth: None,
             logging: LoggingSettings::default(),
@@ -777,11 +783,23 @@ impl ServerConfig {
     }
 
     /// Load from TOML file
+    ///
+    /// `COREVPN_REVOCATION_LIST`, if set, overrides `security.revocation_list`
+    /// (lets a deployment point every instance at shared storage without
+    /// editing the config file).
     pub fn load(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        let config: Self = toml::from_str(&content)?;
+        let mut config: Self = toml::from_str(&content)?;
+        config.apply_revocation_list_override(std::env::var_os("COREVPN_REVOCATION_LIST"));
         config.validate()?;
         Ok(config)
+    }
+
+    /// Apply a `COREVPN_REVOCATION_LIST` value (ignored if unset or empty)
+    fn apply_revocation_list_override(&mut self, value: Option<std::ffi::OsString>) {
+        if let Some(list) = value.filter(|v| !v.is_empty()) {
+            self.security.revocation_list = Some(PathBuf::from(list));
+        }
     }
 
     /// Save to TOML file
@@ -868,6 +886,17 @@ impl ServerConfig {
 
         // Validate hostname or IP address
         Self::validate_hostname_or_ip(&self.server.public_host)?;
+
+        // Data channel: 256-bit AEADs only (post-quantum strength)
+        if !matches!(
+            self.security.cipher.to_lowercase().as_str(),
+            "chacha20-poly1305" | "aes-256-gcm"
+        ) {
+            return Err(ConfigError::ValidationError(format!(
+                "security.cipher must be chacha20-poly1305 or aes-256-gcm, got '{}'",
+                self.security.cipher
+            )));
+        }
 
         // Validate subnet
         self.network
@@ -1016,6 +1045,17 @@ impl ServerConfig {
         self.server.data_dir.join("ca.key")
     }
 
+    /// Get the revoked-clients list path. A relative `revocation_list` is
+    /// resolved against the data directory, so the server, the CLI and the
+    /// web UI agree on the file whatever their working directories.
+    pub fn revocation_list_path(&self) -> PathBuf {
+        match &self.security.revocation_list {
+            // (an empty value, e.g. from a template, means the default)
+            Some(path) if !path.as_os_str().is_empty() => self.server.data_dir.join(path), // join keeps absolute paths
+            _ => self.server.data_dir.join("revoked-clients.json"),
+        }
+    }
+
     /// Get server certificate path
     pub fn server_cert_path(&self) -> PathBuf {
         self.server.data_dir.join("server.crt")
@@ -1059,6 +1099,33 @@ where
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn revocation_list_env_override() {
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        let default = config.revocation_list_path();
+        config.apply_revocation_list_override(None);
+        config.apply_revocation_list_override(Some("".into()));
+        assert_eq!(config.revocation_list_path(), default);
+        config.apply_revocation_list_override(Some("/shared/revoked.json".into()));
+        assert_eq!(
+            config.revocation_list_path(),
+            PathBuf::from("/shared/revoked.json")
+        );
+        // An empty value is the default, not the data directory itself
+        config.security.revocation_list = Some(PathBuf::new());
+        assert_eq!(
+            config.revocation_list_path(),
+            config.server.data_dir.join("revoked-clients.json")
+        );
+        // Relative paths are under the data directory, not the CWD
+        config.apply_revocation_list_override(Some("lists/revoked.json".into()));
+        assert_eq!(
+            config.revocation_list_path(),
+            config.server.data_dir.join("lists/revoked.json")
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -1077,5 +1144,14 @@ mod tests {
 
         config.server.public_host = String::new();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_rejects_128_bit_data_cipher() {
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.security.cipher = "aes-128-gcm".into();
+        assert!(config.validate().is_err());
+        config.security.cipher = "aes-256-gcm".into();
+        assert!(config.validate().is_ok());
     }
 }

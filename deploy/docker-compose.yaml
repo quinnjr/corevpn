@@ -31,11 +31,15 @@ services:
     environment:
       - RUST_LOG=info
       - COREVPN_ADMIN_PASSWORD=${COREVPN_ADMIN_PASSWORD:-changeme}
+      - COREVPN_REVOCATION_LIST=/var/lib/corevpn-revocation/revoked-clients.json
 
     volumes:
       - ./config:/etc/corevpn:ro
       - corevpn-data:/var/lib/corevpn
       - corevpn-logs:/var/log/corevpn
+      # Revoked clients: written by the web UI (or `docker compose exec
+      # corevpn-web corevpn-server revoke --user <name>`), re-read here
+      - corevpn-revocation:/var/lib/corevpn-revocation:ro
 
     command: ["run", "--config", "/etc/corevpn/config.toml"]
 
@@ -59,10 +63,12 @@ services:
     environment:
       - RUST_LOG=info
       - COREVPN_ADMIN_PASSWORD=${COREVPN_ADMIN_PASSWORD:-changeme}
+      - COREVPN_REVOCATION_LIST=/var/lib/corevpn-revocation/revoked-clients.json
 
     volumes:
       - ./config:/etc/corevpn:ro
       - corevpn-data:/var/lib/corevpn:ro
+      - corevpn-revocation:/var/lib/corevpn-revocation
 
     command: ["web", "--config", "/etc/corevpn/config.toml", "--listen", "0.0.0.0:8080"]
 
@@ -78,6 +84,7 @@ services:
 volumes:
   corevpn-data:
   corevpn-logs:
+  corevpn-revocation:
 
 networks:
   default:

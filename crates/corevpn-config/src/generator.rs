@@ -40,15 +40,31 @@ impl ConfigGenerator {
         username: &str,
         email: Option<&str>,
     ) -> Result<GeneratedConfig> {
-        // Issue client certificate
-        let cert = self
-            .ca
-            .issue_client_certificate(
-                username,
-                email,
-                self.server_config.security.client_cert_lifetime_days,
-            )
-            .map_err(|e| ConfigError::ValidationError(e.to_string()))?;
+        // Only names that can later be revoked exactly
+        if !crate::revocation::is_valid_client_name(username) {
+            return Err(ConfigError::ValidationError(format!(
+                "Invalid client name {:?}: 1-64 characters, no surrounding spaces or \
+                 control characters",
+                username
+            )));
+        }
+
+        // Issue the client certificate in the name's current revocation
+        // generation, under the list's lock so a concurrent revocation
+        // cannot slip in between reading the generation and issuing.
+        let cert = crate::RevocationList::with_lock(
+            &self.server_config.revocation_list_path(),
+            |revocations| {
+                self.ca
+                    .issue_client_certificate_for_generation(
+                        username,
+                        email,
+                        self.server_config.security.client_cert_lifetime_days,
+                        revocations.current_generation(username),
+                    )
+                    .map_err(|e| ConfigError::ValidationError(e.to_string()))
+            },
+        )?;
 
         // Build client config
         let mut builder =
@@ -129,6 +145,12 @@ impl ConfigGenerator {
     }
 }
 
+/// The default file name of a client's config (path separators and other
+/// awkward characters replaced; different names can share one)
+pub fn client_config_filename(username: &str) -> String {
+    format!("{}.ovpn", username.replace(['@', '.', ' ', '/', '\\'], "_"))
+}
+
 /// Generated client configuration
 #[derive(Debug, Clone)]
 pub struct GeneratedConfig {
@@ -142,8 +164,11 @@ pub struct GeneratedConfig {
 
 impl GeneratedConfig {
     /// Get filename for the .ovpn file
+    ///
+    /// Client names are kept exactly (they are the certificate name), so
+    /// path separators are replaced here: the name never becomes a path.
     pub fn filename(&self) -> String {
-        format!("{}.ovpn", self.username.replace(['@', '.', ' '], "_"))
+        client_config_filename(&self.username)
     }
 
     /// Save to file
@@ -201,9 +226,233 @@ impl GeneratedConfig {
             ));
         }
 
-        std::fs::write(&path, &self.ovpn_content)?;
+        write_private_file(&path, self.ovpn_content.as_bytes())?;
         Ok(path)
     }
+}
+
+/// Write a file only its owner can read (it holds a private key), e.g. a
+/// client config; a new file stays the writer's. See
+/// [`write_file_atomically`].
+pub fn write_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    write_file_atomically(path, content.as_ref(), 0o600, false, true)
+}
+
+/// Like [`write_private_file`], but never replaces an existing file
+/// ([`std::io::ErrorKind::AlreadyExists`]), even one created meanwhile
+pub fn write_new_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    write_file_atomically(path, content.as_ref(), 0o600, false, false)
+}
+
+/// Like [`write_private_file`], for the service's own files in its data
+/// directory: a new file is given the directory's owner (the service user,
+/// also when `setup` runs as root), so the service can read its keys.
+pub fn write_service_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    write_file_atomically(path, content.as_ref(), 0o600, true, true)
+}
+
+/// A world-readable service file (e.g. a certificate), owned like
+/// [`write_service_private_file`]'s.
+pub fn write_service_public_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    write_file_atomically(path, content.as_ref(), 0o644, true, true)
+}
+
+/// Create `path` (never an existing file, nor through a symlink) with
+/// `content` and `mode`; a partly written file is removed
+fn create_new_file(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    // create_new: O_CREAT|O_EXCL, which also refuses a symlink at the name
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = options.open(path)?;
+    let written = file.write_all(content).and_then(|()| file.sync_all());
+    if written.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    written
+}
+
+/// Standard output or error, or an inherited descriptor, named as a path
+/// (`/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/proc/self/fd/N`)
+fn is_stream_path(path: &Path) -> bool {
+    if path == Path::new("/dev/stdout") || path == Path::new("/dev/stderr") {
+        return true;
+    }
+    let numbered = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    numbered
+        && matches!(
+            path.parent().and_then(Path::to_str),
+            Some("/dev/fd" | "/proc/self/fd")
+        )
+}
+
+/// Write `content` to `path` atomically with the given mode.
+///
+/// The content goes to a new temporary file in the same directory, which is
+/// fsynced and renamed over `path`: a symlink planted at `path` is replaced,
+/// never followed. With `dir_owner` (the service's own files), the new file
+/// takes the owner of the regular file it replaces, or else the directory's;
+/// otherwise it is the writer's. Only root can give a file away; for anyone
+/// else it simply stays theirs.
+///
+/// Where the directory is not writable but an existing regular file at
+/// `path` is, that file is rewritten in place (never through a symlink).
+///
+/// Only a path that is itself a device, FIFO or socket (not a symlink to
+/// one), or names standard output/error or an inherited descriptor (e.g.
+/// `--output /dev/stdout`), is written through instead.
+fn write_file_atomically(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    dir_owner: bool,
+    replace: bool,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    let device = {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::symlink_metadata(path).is_ok_and(|m| {
+            let kind = m.file_type();
+            kind.is_char_device() || kind.is_fifo() || kind.is_socket()
+        })
+    };
+    #[cfg(not(unix))]
+    let device = false;
+    if device || is_stream_path(path) {
+        // Appending: a reopened /dev/stdout has its own offset, so writing
+        // from 0 would overwrite what the redirected file already holds
+        // (`>>`); on a device or pipe it makes no difference
+        let mut out = std::fs::OpenOptions::new().append(true).open(path)?;
+        return out.write_all(content);
+    }
+
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    // A shortened name keeps the temporary one within the file name limit
+    let name = name.to_string_lossy();
+    let mut short = name.len().min(100);
+    while !name.is_char_boundary(short) {
+        short -= 1;
+    }
+    let temp = dir.join(format!(
+        ".{}.{}.{}.tmp",
+        &name[..short],
+        std::process::id(),
+        nonce
+    ));
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    let mut file = match options.open(&temp) {
+        Ok(file) => file,
+        Err(e) if replace && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return rewrite_in_place(path, content, mode).map_err(|_| e);
+        }
+        Err(e) => return Err(e),
+    };
+    let written = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            // Only the service's own files take another owner (the file they
+            // replace, else the directory's); anything else stays the
+            // writer's, so a file planted at the name (or the directory's
+            // owner) never gets a client's key
+            let replaced = || {
+                std::fs::symlink_metadata(path)
+                    .ok()
+                    .filter(|m| m.file_type().is_file())
+            };
+            let owner = dir_owner
+                .then(|| replaced().or_else(|| std::fs::metadata(dir).ok()))
+                .flatten();
+            if let Some(owner) = owner {
+                // Not permitted (or a no-op) unless root, which is fine
+                let _ = std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()));
+            }
+        }
+        file.write_all(content)?;
+        file.sync_all()?;
+        if replace {
+            std::fs::rename(&temp, path)
+        } else {
+            // A hard link fails if the name exists (unlike a rename)
+            match std::fs::hard_link(&temp, path) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                    // No hard links here (e.g. vfat, exFAT, some CIFS)
+                    create_new_file(path, content, mode)
+                }
+                linked => linked,
+            }
+        }
+    })();
+    if written.is_err() || !replace {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written?;
+    #[cfg(unix)]
+    {
+        // Make the rename durable
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Rewrite an existing regular file in place (its directory is not
+/// writable), never through a symlink, restricting its mode first
+fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    file.set_len(0)?;
+    file.write_all(content)?;
+    file.sync_all()
 }
 
 /// Initialize server PKI (CA, server cert, ta.key)
@@ -226,8 +475,9 @@ pub fn initialize_pki(
     .map_err(|e| ConfigError::ValidationError(e.to_string()))?;
 
     // Save CA cert and key
-    fs::write(data_dir.join("ca.crt"), ca.certificate_pem())?;
-    fs::write(data_dir.join("ca.key"), ca.private_key_pem())?;
+    write_service_public_file(&data_dir.join("ca.crt"), ca.certificate_pem())?;
+    // Private keys (and the tls-auth key) are readable by their owner only
+    write_service_private_file(&data_dir.join("ca.key"), ca.private_key_pem())?;
 
     // Generate server certificate
     let server_cert = ca
@@ -240,13 +490,13 @@ pub fn initialize_pki(
         .map_err(|e| ConfigError::ValidationError(e.to_string()))?;
 
     // Save server cert and key
-    fs::write(data_dir.join("server.crt"), &server_cert.cert_pem)?;
-    fs::write(data_dir.join("server.key"), &server_cert.key_pem)?;
+    write_service_public_file(&data_dir.join("server.crt"), &server_cert.cert_pem)?;
+    write_service_private_file(&data_dir.join("server.key"), &server_cert.key_pem)?;
 
     // Generate tls-auth key
     let ta_key_bytes = corevpn_crypto::cert::generate_static_key();
     let ta_key = corevpn_crypto::cert::format_static_key(&ta_key_bytes);
-    fs::write(data_dir.join("ta.key"), &ta_key)?;
+    write_service_private_file(&data_dir.join("ta.key"), &ta_key)?;
 
     Ok((ca, ta_key))
 }
@@ -267,5 +517,225 @@ mod tests {
         assert!(dir.path().join("server.key").exists());
         assert!(dir.path().join("ta.key").exists());
         assert!(!ta_key.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_private_files_replace_symlinks_instead_of_following_them() {
+        let dir = tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        let link = dir.path().join("ca.key");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        write_private_file(&link, "key").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "key");
+        // No temporary files left behind
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_private_files_can_be_written_to_devices() {
+        // Written through, not replaced (as root, replacing would work)
+        write_private_file(Path::new("/dev/null"), "key").unwrap();
+        assert!(
+            !std::fs::metadata("/dev/null")
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+
+        // /dev/fd/N resolves to a regular file when the descriptor is one
+        // (e.g. stdout redirected to a file): still written through it
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("out.ovpn");
+        let file = std::fs::File::create(&target).unwrap();
+        use std::os::fd::AsRawFd;
+        let fd_path = format!("/dev/fd/{}", file.as_raw_fd());
+        write_private_file(Path::new(&fd_path), "key").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "key");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_existing_files_in_read_only_directories_are_rewritten_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("alice.ovpn");
+        std::fs::write(&target, "a much longer old config").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = write_private_file(&target, "key");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if nix_is_root() {
+            // root can write the directory anyway: nothing to check
+            return;
+        }
+        result.unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "key");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    fn nix_is_root() -> bool {
+        use std::os::unix::fs::MetadataExt;
+        // a file we create is owned by our effective uid
+        let probe = tempdir().unwrap();
+        std::fs::metadata(probe.path()).unwrap().uid() == 0
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_new_file_fallback_creates_private_files_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("a_b.ovpn");
+        create_new_file(&target, b"key", 0o600).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "key");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            create_new_file(&target, b"other", 0o600)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        // Not through a symlink either
+        let link = dir.path().join("link.ovpn");
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), &link).unwrap();
+        assert!(create_new_file(&link, b"key", 0o600).is_err());
+        assert!(!dir.path().join("elsewhere").exists());
+    }
+
+    #[test]
+    fn test_new_files_never_replace_existing_ones() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("a_b.ovpn");
+        write_new_private_file(&target, "first").unwrap();
+        let err = write_new_private_file(&target, "second").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "first");
+        // No temporary file is left behind
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn test_long_file_names_can_be_written() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join(format!("{}.ovpn", "a".repeat(240)));
+        write_private_file(&target, "key").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "key");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlinks_to_devices_are_replaced_not_followed() {
+        let dir = tempdir().unwrap();
+        // e.g. a link planted in a shared directory, pointing at a device
+        // or a FIFO its owner reads from
+        let link = dir.path().join("alice.ovpn");
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+        write_private_file(&link, "key").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "key");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pki_secrets_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        initialize_pki(dir.path(), "vpn.example.com", "Test Org").unwrap();
+        for name in ["ca.key", "server.key", "ta.key"] {
+            let mode = std::fs::metadata(dir.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_client_configs_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("alice.ovpn");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_file(&path, b"key material").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"key material");
+    }
+
+    #[test]
+    fn test_client_names_never_become_paths() {
+        let dir = tempdir().unwrap();
+        let (ca, ta_key) = initialize_pki(dir.path(), "vpn.example.com", "Test Org").unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.path().to_path_buf();
+        let generator = ConfigGenerator::new(config, ca, Some(ta_key));
+        let generated = generator
+            .generate_client_config("team/../alice", None)
+            .unwrap();
+        let filename = generated.filename();
+        assert!(
+            !filename.contains('/') && !filename.contains(".."),
+            "{filename}"
+        );
+    }
+
+    #[test]
+    fn test_unrevocable_names_are_not_issued() {
+        let dir = tempdir().unwrap();
+        let (ca, ta_key) = initialize_pki(dir.path(), "vpn.example.com", "Test Org").unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.path().to_path_buf();
+        let generator = ConfigGenerator::new(config, ca, Some(ta_key));
+        for name in [" alice", "", "a\nb", &"x".repeat(65)] {
+            assert!(
+                generator.generate_client_config(name, None).is_err(),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_reissue_after_revocation_is_not_revoked() {
+        let dir = tempdir().unwrap();
+        let (ca, ta_key) = initialize_pki(dir.path(), "vpn.example.com", "Test Org").unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.path().to_path_buf();
+        let path = config.revocation_list_path();
+        let generator = ConfigGenerator::new(config, ca, Some(ta_key));
+        let identity = |generated: &GeneratedConfig| {
+            let der = pem::parse(&generated.certificate.cert_pem).unwrap();
+            corevpn_crypto::CertificateIdentity::from_der(der.contents()).unwrap()
+        };
+
+        let first = identity(&generator.generate_client_config("alice", None).unwrap());
+        crate::RevocationList::update(&path, |l| l.revoke("alice")).unwrap();
+        // Immediately, in the same second: no waiting, no clock dependence
+        let second = identity(&generator.generate_client_config("alice", None).unwrap());
+
+        let list = crate::RevocationList::load(&path).unwrap();
+        assert!(list.is_revoked("alice", first.revocation_generation));
+        assert!(!list.is_revoked("alice", second.revocation_generation));
     }
 }
