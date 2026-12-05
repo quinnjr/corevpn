@@ -1222,12 +1222,17 @@ impl ControlFraming {
 /// limit
 const MAX_UNCONFIRMED_SESSIONS: usize = 1024;
 
+/// Largest difference between a tls-auth hard reset's time and ours: older
+/// (or later) ones are refused as possible replays. As tolerant as the 1 h
+/// certificate backdating, for clients with unsynchronized clocks.
+const HARD_RESET_CLOCK_SKEW: Duration = Duration::from_secs(3600);
+
 /// How long a tls-auth hard reset's session ID is remembered (replays from
-/// other addresses are ignored)
-const HARD_RESET_MEMORY: Duration = Duration::from_secs(600);
+/// other addresses are ignored): as long as its time stays acceptable
+const HARD_RESET_MEMORY: Duration = Duration::from_secs(2 * 3600);
 
 /// Most hard reset session IDs remembered
-const MAX_REMEMBERED_HARD_RESETS: usize = 65536;
+const MAX_REMEMBERED_HARD_RESETS: usize = 131_072;
 
 /// Longest incomplete control message kept while waiting for its end
 const CONTROL_MESSAGE_LIMIT: usize = 64 * 1024;
@@ -1423,6 +1428,22 @@ async fn handle_hard_reset(
     // A tls-auth hard reset seen recently from another address is a replay
     // (a real client keeps its address while it retries)
     if server.tls_auth_key.is_some() {
+        // Only recent hard resets: older ones could no longer be told apart
+        // from replays (the memory below is bounded in time)
+        let sent = corevpn_protocol::PacketHeader::parse(data, true)
+            .ok()
+            .and_then(|(header, _)| header.timestamp);
+        let unix_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if !sent.is_some_and(|t| u64::from(t).abs_diff(unix_now) <= HARD_RESET_CLOCK_SKEW.as_secs())
+        {
+            debug!(
+                "Ignoring hard reset from {}: tls-auth time {:?} is more than {:?} from ours",
+                peer_addr, sent, HARD_RESET_CLOCK_SKEW
+            );
+            return Ok(());
+        }
         if let Some(id) = session_id {
             let now = Instant::now();
             let mut recent = server.recent_hard_resets.lock();
@@ -1435,8 +1456,13 @@ async fn handle_hard_reset(
             if recent.len() >= MAX_REMEMBERED_HARD_RESETS {
                 recent.retain(|_, (_, at)| now.duration_since(*at) < HARD_RESET_MEMORY);
                 if recent.len() >= MAX_REMEMBERED_HARD_RESETS {
-                    // Only key holders or captured packets get here
-                    recent.clear();
+                    // Only key holders or captured packets get here: keep
+                    // the newer half (older ones are closer to being
+                    // refused by their time anyway)
+                    let mut times: Vec<Instant> = recent.values().map(|(_, at)| *at).collect();
+                    let middle = times.len() / 2;
+                    let (_, &mut cutoff, _) = times.select_nth_unstable(middle);
+                    recent.retain(|_, (_, at)| *at >= cutoff);
                 }
             }
             recent.insert(id, (peer_addr, now));
@@ -1467,11 +1493,13 @@ async fn handle_hard_reset(
     // stale session (or none)
     let (replaced, evicted) = {
         let mut connections = server.connections.write();
-        let evicted = make_room_for_unconfirmed(server, &mut connections, peer_addr, as_successor);
-        server
-            .recent_sessions
-            .lock()
-            .push_back((Instant::now(), peer_addr, connection_id));
+        let evicted = make_room_for_unconfirmed(
+            server,
+            &mut connections,
+            peer_addr,
+            as_successor,
+            connection_id,
+        );
         let replaced = match connections.get_mut(&peer_addr) {
             Some(existing) if as_successor => {
                 existing.successor.replace(Box::new(conn)).map(|old| *old)
@@ -1499,12 +1527,14 @@ async fn handle_hard_reset(
 /// oldest unconfirmed one makes room (a real client confirms within a round
 /// trip, so a spoofed flood cannot lock real clients out). Nothing is
 /// evicted when the new session replaces an unconfirmed one at `peer_addr`.
-/// Returns the evicted session, to be logged once the lock is released.
+/// Records the new session (`connection_id`) as a recent one, and returns
+/// the evicted session, to be logged once the lock is released.
 fn make_room_for_unconfirmed(
     server: &VpnServer,
     connections: &mut HashMap<SocketAddr, Connection>,
     peer_addr: SocketAddr,
     as_successor: bool,
+    connection_id: ConnectionId,
 ) -> Option<Connection> {
     let replaces_unconfirmed = connections.get(&peer_addr).is_some_and(|existing| {
         let replaced = if as_successor {
@@ -1514,9 +1544,6 @@ fn make_room_for_unconfirmed(
         };
         replaced.is_some_and(|c| !c.protocol.peer_confirmed())
     });
-    if replaces_unconfirmed {
-        return None;
-    }
     // Which session (main or successor at an address) has this ID, if it
     // still awaits confirmation
     let unconfirmed =
@@ -1533,6 +1560,7 @@ fn make_room_for_unconfirmed(
             })
         };
     let mut recent = server.recent_sessions.lock();
+    recent.push_back((Instant::now(), peer_addr, connection_id));
     // Older entries are confirmed or expired
     while recent
         .front()
@@ -1540,9 +1568,22 @@ fn make_room_for_unconfirmed(
     {
         recent.pop_front();
     }
-    // The queue over-counts (sessions confirmed since stay in it), so a
-    // session may be evicted somewhat early under a burst of real clients
-    while recent.len() >= MAX_UNCONFIRMED_SESSIONS {
+    // Replacing an unconfirmed session frees its place, leaving a stale
+    // entry: once those add up to an eighth of the limit, entries of
+    // sessions since confirmed, replaced or removed are dropped (amortized:
+    // each run frees at least that many)
+    if recent.len() > MAX_UNCONFIRMED_SESSIONS + MAX_UNCONFIRMED_SESSIONS / 8 {
+        recent.retain(|(_, addr, id)| {
+            *id == connection_id || unconfirmed(connections, addr, *id).is_some()
+        });
+    }
+    if replaces_unconfirmed {
+        return None;
+    }
+    // Stale entries at the front are skipped; the queue may still over-count
+    // (stale entries further back), so a session may be evicted somewhat
+    // early under a burst of real clients
+    while recent.len() > MAX_UNCONFIRMED_SESSIONS {
         let Some((_, addr, id)) = recent.pop_front() else {
             break;
         };
@@ -1750,17 +1791,23 @@ async fn handle_control_packet_locked(
                         records.len(),
                         peer_addr
                     );
+                    let handshaking = tls.is_handshaking();
                     if let Err(e) = tls.process_tls_records(records) {
                         // Logged once, as the refusal below (client-driven:
                         // e.g. a revoked certificate, so not at error level)
                         // rustls queued an alert (e.g. certificate_revoked);
                         // it is sent below with the ACKs, so the client
                         // learns why instead of timing out
-                        conn.closing = Some((Instant::now(), DisconnectReason::AuthFailure));
-                        refusal = Some(format!(
-                            "TLS handshake refused (e.g. revoked certificate or tls-auth mismatch): {}",
-                            e
-                        ));
+                        if handshaking {
+                            conn.closing = Some((Instant::now(), DisconnectReason::AuthFailure));
+                            refusal = Some(format!(
+                                "TLS handshake refused (e.g. revoked or untrusted certificate): {}",
+                                e
+                            ));
+                        } else {
+                            conn.closing = Some((Instant::now(), DisconnectReason::ProtocolError));
+                            refusal = Some(format!("TLS error on an established session: {}", e));
+                        }
                     }
 
                     // If TLS handler wants to write, get the data and split
@@ -3815,6 +3862,73 @@ mod revocation_tests {
         assert!(complete(&overlong).is_empty());
         assert!(complete(b"PUSH_REQUEST").is_empty());
         assert_eq!(complete(b"\0PUSH_REQUEST\0"), b"PUSH_REQUEST\0");
+    }
+
+    #[tokio::test]
+    async fn stale_tls_auth_hard_resets_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = test_server(dir.path()).await;
+        let ta_key = [7u8; 256];
+        server.tls_auth_key = Some(Arc::new(ta_key));
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut client = ProtocolSession::new_client(CipherSuite::default());
+        client.set_tls_auth(HmacAuth::from_ta_key(&ta_key, false, None).unwrap());
+        let wire = client.create_hard_reset_client().unwrap();
+        // The same packet, validly signed, but sent two hours ago:
+        // [opcode, session id] [HMAC] [packet id] [time] [rest]
+        let resigned = |time: u32| {
+            let mut hmac_input = wire[41..45].to_vec();
+            hmac_input.extend_from_slice(&time.to_be_bytes());
+            hmac_input.extend_from_slice(&wire[..9]);
+            hmac_input.extend_from_slice(&wire[49..]);
+            let hmac = HmacAuth::from_ta_key(&ta_key, false, None)
+                .unwrap()
+                .authenticate(&hmac_input);
+            let mut packet = wire[..9].to_vec();
+            packet.extend_from_slice(&hmac);
+            packet.extend_from_slice(&wire[41..45]);
+            packet.extend_from_slice(&time.to_be_bytes());
+            packet.extend_from_slice(&wire[49..]);
+            packet
+        };
+        let now = u32::from_be_bytes(wire[45..49].try_into().unwrap());
+        let old: SocketAddr = ([198, 51, 100, 3], 1194).into();
+        handle_hard_reset(&server, &socket, old, &resigned(now - 7200))
+            .await
+            .unwrap();
+        assert!(!server.connections.read().contains_key(&old));
+        // Re-signed with the current time it is accepted (the check above
+        // refused it for its time, not its signature)
+        let fresh: SocketAddr = ([198, 51, 100, 4], 1194).into();
+        handle_hard_reset(&server, &socket, fresh, &resigned(now))
+            .await
+            .unwrap();
+        assert!(server.connections.read().contains_key(&fresh));
+    }
+
+    #[tokio::test]
+    async fn sessions_replaced_at_one_address_stay_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = test_server(dir.path()).await;
+        server.tls_auth_key = None;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer: SocketAddr = ([198, 51, 100, 5], 1194).into();
+        for _ in 0..3 * MAX_UNCONFIRMED_SESSIONS {
+            let mut client = ProtocolSession::new_client(CipherSuite::default());
+            handle_hard_reset(
+                &server,
+                &socket,
+                peer,
+                &client.create_hard_reset_client().unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        let queued = server.recent_sessions.lock().len();
+        assert!(
+            queued <= MAX_UNCONFIRMED_SESSIONS + MAX_UNCONFIRMED_SESSIONS / 8 + 1,
+            "{queued} queued"
+        );
     }
 
     #[tokio::test]
