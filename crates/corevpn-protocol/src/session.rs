@@ -1126,7 +1126,7 @@ mod tests {
             client.reliable = ReliableTransport::new(ReliableConfig::default());
             client.create_soft_reset_response().unwrap()
         };
-        let mut rekey = |server: &mut ProtocolSession, packet: Bytes, seed: u8| {
+        let rekey = |server: &mut ProtocolSession, packet: Bytes, seed: u8| {
             assert!(matches!(
                 server.process_packet(&packet).unwrap(),
                 ProcessedPacket::SoftReset
