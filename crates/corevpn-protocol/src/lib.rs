@@ -16,7 +16,7 @@ pub mod session;
 pub mod tls;
 
 pub use control::{ControlMessage, ControlPacket, KeyMethodV2, PushReply, PushRoute, Topology};
-pub use data::{DataChannel, DataPacket};
+pub use data::{DataChannel, DataPacket, OPENVPN_PING_PAYLOAD, is_keepalive_ping};
 pub use error::{ProtocolError, Result};
 pub use opcode::{KeyId, OpCode};
 pub use packet::{Packet, PacketHeader};

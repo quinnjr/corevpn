@@ -7,7 +7,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use tokio::net::UdpSocket;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use corevpn_crypto::{CipherSuite, HmacAuth, KeyMaterial};
 use corevpn_protocol::{
@@ -747,7 +747,11 @@ impl VpnClient {
 
                             match session.process_packet(&udp_buf[..n]) {
                                 Ok(ProcessedPacket::Data(decrypted)) => {
-                                    if let Err(e) = tun_writer.write_all(&decrypted).await {
+                                    // A keepalive ping is not an IP packet:
+                                    // receiving it was enough
+                                    if corevpn_protocol::is_keepalive_ping(&decrypted) {
+                                        trace!("Keepalive ping from the server");
+                                    } else if let Err(e) = tun_writer.write_all(&decrypted).await {
                                         warn!("Failed to write to TUN: {}", e);
                                     }
                                 }

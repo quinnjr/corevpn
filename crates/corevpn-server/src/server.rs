@@ -17,10 +17,7 @@ use tokio::net::UdpSocket;
 use tracing::{debug, error, info, trace, warn};
 use tun::Device as TunDevice;
 
-/// OpenVPN keepalive ping magic payload
-const OPENVPN_PING_PAYLOAD: [u8; 16] = [
-    0x2a, 0x18, 0x7b, 0xf3, 0x64, 0x1e, 0xb4, 0xcb, 0x07, 0xed, 0x2d, 0x0a, 0x98, 0x1f, 0xc7, 0x48,
-];
+use corevpn_protocol::OPENVPN_PING_PAYLOAD;
 
 use corevpn_config::{ConnectionLogMode, ServerConfig};
 use corevpn_core::{AddressPool, SessionManager};
@@ -1136,10 +1133,15 @@ fn remove_connection_if(
 /// sends something at least this often
 const KEEPALIVE_PING_SEC: u32 = 10;
 
+/// The pushed `ping-restart` (seconds): a client that hears nothing from
+/// the server for this long restarts its session
+const KEEPALIVE_PING_RESTART_SEC: u32 = 60;
+
 /// How long an established session may stay silent before it can give its
-/// place to a new one at max_clients: two keepalive pings, so a live client
-/// is never dropped
-const SILENT_SESSION_LIMIT: Duration = Duration::from_secs(2 * KEEPALIVE_PING_SEC as u64);
+/// place to a new one at max_clients: the pushed ping-restart, after which
+/// the client itself treats the session as dead (a live client that lost a
+/// few keepalive pings is kept)
+const SILENT_SESSION_LIMIT: Duration = Duration::from_secs(KEEPALIVE_PING_RESTART_SEC as u64);
 
 /// At max_clients: remove the established session (other than at
 /// `except`) silent the longest, if beyond [`SILENT_SESSION_LIMIT`].
@@ -1158,6 +1160,11 @@ fn evict_silent_session(
                 && c.oauth_state.is_none()
                 && c.protocol.state() == ProtocolState::Established
                 && c.last_activity.elapsed() > SILENT_SESSION_LIMIT
+                // Its successor would take its place: no room made
+                && !c
+                    .successor
+                    .as_ref()
+                    .is_some_and(|s| s.tls_admitted && s.closing.is_none())
         })
         .max_by_key(|(_, c)| c.last_activity.elapsed())
         .map(|(addr, c)| (*addr, c.connection_id))?;
@@ -2505,7 +2512,8 @@ async fn handle_control_packet_locked(
                                                     }
 
                                                     push_reply.ping = KEEPALIVE_PING_SEC;
-                                                    push_reply.ping_restart = 60;
+                                                    push_reply.ping_restart =
+                                                        KEEPALIVE_PING_RESTART_SEC;
 
                                                     // Push renegotiation interval from config
                                                     push_reply.options.push(format!(
@@ -2982,9 +2990,7 @@ async fn handle_data_packet(
         let mut response_packets: Vec<Bytes> = Vec::new();
 
         if let ProcessedPacket::Data(ip_packet) = result {
-            if ip_packet.len() == OPENVPN_PING_PAYLOAD.len()
-                && ip_packet.as_ref() == OPENVPN_PING_PAYLOAD
-            {
+            if corevpn_protocol::is_keepalive_ping(&ip_packet) {
                 // OpenVPN keepalive ping - respond with ping back
                 trace!("Received keepalive ping from {}, responding", peer_addr);
                 match conn.protocol.encrypt_data(&OPENVPN_PING_PAYLOAD) {
@@ -3489,9 +3495,12 @@ async fn handle_auth_completed(
         packets
     };
 
-    // Send all control packets (lock released)
+    // Send all control packets (lock released). A failed send is only
+    // logged: the login is committed, and the packets are retransmitted
     for packet in packets {
-        socket.send_to(&packet, peer_addr).await?;
+        if let Err(e) = socket.send_to(&packet, peer_addr).await {
+            debug!("Control send to {} failed: {}", peer_addr, e);
+        }
     }
 
     Ok(())
@@ -4705,7 +4714,8 @@ mod revocation_tests {
         );
         assert!(server.connections.read().contains_key(&first));
 
-        // Once it has been silent for two keepalive pings, it gives its place
+        // Once it has been silent beyond the pushed ping-restart, it gives
+        // its place
         server
             .connections
             .write()
@@ -4933,6 +4943,40 @@ mod revocation_tests {
         assert!(!map.contains_key(&stuck));
         assert!(map.contains_key(&established));
         assert!(map.contains_key(&rekeying));
+    }
+
+    #[tokio::test]
+    async fn eviction_skips_sessions_whose_successor_would_take_their_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path()).await;
+        let silent = |port: u16, secs: u64| {
+            let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+            let mut conn = Connection::new(addr, CipherSuite::default(), ConnectionId::new());
+            conn.tls_admitted = true;
+            conn.protocol.set_state(ProtocolState::Established);
+            conn.last_activity = Instant::now() - SILENT_SESSION_LIMIT - Duration::from_secs(secs);
+            conn
+        };
+        let mut map = HashMap::new();
+        // The longest silent, but its restarted client's admitted successor
+        // would take its place (freeing nothing)
+        let mut restarted = silent(1, 50);
+        let mut successor = silent(1, 0);
+        successor.last_activity = Instant::now();
+        restarted.successor = Some(Box::new(successor));
+        map.insert(restarted.peer_addr, restarted);
+        let other = silent(2, 10);
+        let other_id = other.connection_id;
+        map.insert(other.peer_addr, other);
+        // Still live (within ping-restart)
+        let mut live = silent(3, 0);
+        live.last_activity = Instant::now() - SILENT_SESSION_LIMIT + Duration::from_secs(5);
+        map.insert(live.peer_addr, live);
+
+        let except: SocketAddr = ([127, 0, 0, 1], 9).into();
+        let evicted = evict_silent_session(&server, &mut map, except).unwrap();
+        assert_eq!(evicted.connection_id, other_id);
+        assert!(evict_silent_session(&server, &mut map, except).is_none());
     }
 
     #[tokio::test]
