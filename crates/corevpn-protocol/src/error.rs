@@ -45,12 +45,6 @@ pub enum ProtocolError {
     #[error("authentication failed: {0}")]
     AuthFailed(String),
 
-    /// A request refused by this side's state or limits (not a malformed
-    /// or forged packet): e.g. a renegotiation in the wrong state, or the
-    /// control channel's send queue being full
-    #[error("refused: {0}")]
-    Refused(String),
-
     /// The control channel cannot take more data: the peer stopped
     /// acknowledging (send window or queue full)
     #[error("control channel full: {0}")]

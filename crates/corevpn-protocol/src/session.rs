@@ -400,15 +400,7 @@ impl ProtocolSession {
                 let recent = old_key == self.data_key_id
                     || self.lame_duck.is_some_and(|(k, _)| k == old_key);
                 if let (true, Some(packet_id)) = (recent, ctrl.message_packet_id) {
-                    let acks = match &mut self.stale_acks {
-                        Some((key, acks)) if *key == old_key => acks,
-                        other => &mut other.insert((old_key, Vec::new())).1,
-                    };
-                    if !acks.contains(&packet_id)
-                        && acks.len() < ReliableTransport::MAX_ACKS_PER_PACKET
-                    {
-                        acks.push(packet_id);
-                    }
+                    self.queue_stale_ack(old_key, packet_id);
                 }
                 Ok(ProcessedPacket::None)
             }
@@ -457,15 +449,15 @@ impl ProtocolSession {
                     || self
                         .lame_duck
                         .is_some_and(|(key, _)| key == ctrl.header.key_id);
-                if !self.carries_data() {
-                    return Err(ProtocolError::Refused(format!(
-                        "soft reset for key {} in state {:?}",
-                        ctrl.header.key_id.0, self.state
-                    )));
-                }
-                if ctrl.header.key_id != next || in_use {
-                    // A delayed retransmit of an older renegotiation's soft
-                    // reset: harmless, ignored
+                if !self.carries_data() || ctrl.header.key_id != next || in_use {
+                    // Before the session carries data (e.g. during an OAuth
+                    // login) a renegotiation cannot start, and a delayed
+                    // retransmit of an older renegotiation's soft reset is
+                    // harmless: acknowledged (with its key ID, so the peer
+                    // stops resending it) and ignored
+                    if let Some(packet_id) = ctrl.message_packet_id {
+                        self.queue_stale_ack(ctrl.header.key_id, packet_id);
+                    }
                     return Ok(ProcessedPacket::None);
                 }
                 // A key whose key_method the peer already ACKed is in use
@@ -655,6 +647,18 @@ impl ProtocolSession {
 
         let serialized = Packet::Control(packet).serialize();
         Ok(self.maybe_wrap_tls_auth(serialized.freeze()))
+    }
+
+    /// Acknowledge a packet on a key other than the current one (with that
+    /// key's ID), at the next ACK opportunity
+    fn queue_stale_ack(&mut self, key: KeyId, packet_id: u32) {
+        let acks = match &mut self.stale_acks {
+            Some((queued, acks)) if *queued == key => acks,
+            other => &mut other.insert((key, Vec::new())).1,
+        };
+        if !acks.contains(&packet_id) && acks.len() < ReliableTransport::MAX_ACKS_PER_PACKET {
+            acks.push(packet_id);
+        }
     }
 
     /// Create an ACK packet
@@ -1148,6 +1152,26 @@ mod tests {
             _ => panic!("expected an ACK"),
         }
         assert!(server.create_ack_packet().is_none());
+    }
+
+    #[test]
+    fn soft_reset_before_data_is_acked_and_ignored() {
+        let (mut client, mut server) = established_pair();
+        // e.g. waiting for an OAuth login
+        server.set_state(ProtocolState::KeyExchange);
+        client.current_key_id = KeyId(1);
+        client.reliable = ReliableTransport::new(ReliableConfig::default());
+        let soft_reset = client.create_soft_reset_response().unwrap();
+        assert!(matches!(
+            server.process_packet(&soft_reset).unwrap(),
+            ProcessedPacket::None
+        ));
+        assert_eq!(server.state(), ProtocolState::KeyExchange);
+        assert_eq!(server.current_key_id, KeyId(0));
+        match Packet::parse(&server.create_ack_packet().unwrap(), false).unwrap() {
+            Packet::Control(ack) => assert_eq!(ack.header.key_id, KeyId(1)),
+            _ => panic!("expected an ACK"),
+        }
     }
 
     #[test]

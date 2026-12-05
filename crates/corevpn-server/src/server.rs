@@ -65,6 +65,11 @@ struct Connection {
     /// packets: buffered, not processed, so spoofed sources cannot make the
     /// server run (post-quantum) handshakes
     unconfirmed_tls: Vec<Bytes>,
+    /// The data cipher pushed at connect time: renegotiations keep it (the
+    /// client keeps using it whatever its new key_method lists)
+    data_cipher: Option<String>,
+    /// An incomplete (not yet NUL-terminated) control message
+    control_plaintext: Vec<u8>,
     /// Negotiated cipher name (stored for deferred PUSH_REPLY)
     negotiated_cipher: Option<String>,
     /// Identity from the verified client certificate
@@ -105,6 +110,8 @@ impl Connection {
             pending_push_reply: None,
             oauth_state: None,
             unconfirmed_tls: Vec::new(),
+            data_cipher: None,
+            control_plaintext: Vec::new(),
             negotiated_cipher: None,
             cert_identity: None,
             closing: None,
@@ -1137,7 +1144,15 @@ fn source_is_client_address(packet: &[u8], address: Option<&corevpn_core::VpnAdd
 
 /// Most TLS data buffered for a peer that has not confirmed it receives our
 /// packets (a ClientHello, even with post-quantum key shares, is far less)
-const UNCONFIRMED_TLS_LIMIT: usize = 64 * 1024;
+const UNCONFIRMED_TLS_LIMIT: usize = 16 * 1024;
+
+/// Most sessions (including successors) whose peer has not yet confirmed it
+/// receives our packets: each holds some state, and spoofed source
+/// addresses could otherwise create them without limit
+const MAX_UNCONFIRMED_SESSIONS: usize = 1024;
+
+/// Longest incomplete control message kept while waiting for its end
+const CONTROL_MESSAGE_LIMIT: usize = 64 * 1024;
 
 /// Session ID of a control packet (it follows the opcode in every control
 /// packet format, with or without tls-auth)
@@ -1294,6 +1309,23 @@ async fn handle_hard_reset(
         Action::Replace => false,
     };
 
+    // Bound the sessions spoofed hard resets can create: new ones wait
+    // until existing unconfirmed sessions confirm or expire
+    let unconfirmed = server
+        .connections
+        .read()
+        .values()
+        .flat_map(|c| std::iter::once(c).chain(c.successor.as_deref()))
+        .filter(|c| !c.protocol.peer_confirmed())
+        .count();
+    if unconfirmed >= MAX_UNCONFIRMED_SESSIONS {
+        debug!(
+            "Ignoring hard reset from {}: {} sessions await confirmation",
+            peer_addr, unconfirmed
+        );
+        return Ok(());
+    }
+
     if as_successor {
         // debug: without tls-auth anyone can send these (spoofed address)
         debug!(
@@ -1381,13 +1413,9 @@ async fn handle_control_packet(
     // (keys or an address but no PUSH_REPLY) until its setup deadline, it is
     // closed, and the control timer removes it and releases its address
     if let Err(e) = &result {
-        // (Also a refused soft reset: one before the session carries data)
         if matches!(
             e.downcast_ref::<corevpn_protocol::ProtocolError>(),
-            Some(
-                corevpn_protocol::ProtocolError::ControlChannelFull(_)
-                    | corevpn_protocol::ProtocolError::Refused(_)
-            )
+            Some(corevpn_protocol::ProtocolError::ControlChannelFull(_))
         ) {
             let ack = {
                 let mut connections = server.connections.write();
@@ -1743,7 +1771,12 @@ async fn handle_control_packet_locked(
                                                     .collect()
                                             })
                                             .unwrap_or_default();
-                                        let negotiated_cipher = if client_ciphers.is_empty() {
+                                        let negotiated_cipher = if conn.protocol.state()
+                                            == ProtocolState::Rekeying
+                                            && let Some(cipher) = conn.data_cipher.clone()
+                                        {
+                                            cipher
+                                        } else if client_ciphers.is_empty() {
                                             // No NCP list (legacy `cipher` option): use ours.
                                             server_cipher
                                         } else if let Some(c) = client_ciphers.iter().find(|c| {
@@ -1787,6 +1820,7 @@ async fn handle_control_packet_locked(
                                             "Negotiated cipher: {} for {}",
                                             negotiated_cipher, peer_addr
                                         );
+                                        conn.data_cipher = Some(negotiated_cipher.clone());
 
                                         // Update the session's cipher suite to match the negotiated cipher
                                         let negotiated_suite =
@@ -2295,6 +2329,18 @@ async fn handle_control_packet_locked(
                                 }
                             }
                         }
+                        // Complete (NUL-terminated) messages only: a tail
+                        // waits for the rest of its message
+                        let mut pending = std::mem::take(&mut conn.control_plaintext);
+                        pending.extend_from_slice(&plaintext);
+                        let complete = pending.iter().rposition(|&b| b == 0).map_or(0, |i| i + 1);
+                        let tail = pending.split_off(complete);
+                        if tail.len() <= CONTROL_MESSAGE_LIMIT {
+                            conn.control_plaintext = tail;
+                        } else {
+                            debug!("Dropping an overlong control message from {}", peer_addr);
+                        }
+                        let plaintext = pending;
                         let mut push_requested = false;
                         for message in plaintext.split(|&b| b == 0) {
                             let msg = String::from_utf8_lossy(message);

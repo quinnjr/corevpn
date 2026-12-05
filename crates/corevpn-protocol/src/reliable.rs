@@ -151,6 +151,14 @@ impl ReliableTransport {
     /// followed by any buffered packets it makes contiguous. Empty if the
     /// packet is out of order (it is buffered) or a duplicate.
     pub fn receive(&mut self, packet_id: u32, data: Bytes) -> Result<Vec<Bytes>> {
+        // Control packets carry at most about one MTU of payload (OpenVPN's
+        // tls-mtu is 1250 bytes): larger ones are refused, not buffered
+        if data.len() > Self::MAX_PAYLOAD {
+            return Err(ProtocolError::InvalidPacket(format!(
+                "control packet payload of {} bytes",
+                data.len()
+            )));
+        }
         // Only packets within MAX_OUT_OF_ORDER of the next expected one are
         // buffered, which also bounds the buffer (DoS). Packets further
         // ahead could not become contiguous soon, and buffering them would
@@ -211,6 +219,9 @@ impl ReliableTransport {
 
     /// Most ACKs one packet carries (OpenVPN's RELIABLE_ACK_SIZE)
     pub const MAX_ACKS_PER_PACKET: usize = 8;
+
+    /// Largest control packet payload accepted
+    pub const MAX_PAYLOAD: usize = 2048;
 
     /// Check if we should send a standalone ACK: whenever any are pending.
     /// ACKs are not delayed, because nothing sends a held ACK later, and a
@@ -371,6 +382,17 @@ impl TlsRecordReassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_control_payloads_are_refused_unacked() {
+        let mut transport = ReliableTransport::new(ReliableConfig::default());
+        let big = Bytes::from(vec![0u8; ReliableTransport::MAX_PAYLOAD + 1]);
+        assert!(transport.receive(1, big).is_err());
+        assert!(transport.get_acks().is_empty());
+        assert!(transport.out_of_order.is_empty());
+        let fits = Bytes::from(vec![0u8; ReliableTransport::MAX_PAYLOAD]);
+        assert_eq!(transport.receive(0, fits).unwrap().len(), 1);
+    }
 
     #[test]
     fn test_reliable_basic() {
