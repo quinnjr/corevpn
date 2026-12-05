@@ -76,6 +76,10 @@ struct Connection {
     /// certificate ([`promote_successor`]), so such a packet cannot end a
     /// live session.
     successor: Option<Box<Connection>>,
+    /// This successor uses its predecessor's VPN address (the pool was
+    /// full): it takes the address over on promotion, and releasing the
+    /// successor alone must not return the address to the pool
+    shares_predecessor_address: bool,
 }
 
 impl Connection {
@@ -97,6 +101,7 @@ impl Connection {
             cert_identity: None,
             closing: None,
             successor: None,
+            shares_predecessor_address: false,
         }
     }
 
@@ -248,17 +253,22 @@ impl FileRevocationCheck {
             .iter()
             .filter(|e| !file.revoked.iter().any(|f| f.name == e.name))
             .count();
-        let lowered = enforced
+        let lacking: Vec<&str> = enforced
             .revoked
             .iter()
-            .any(|e| !file.is_revoked(&e.name, e.revoked_through_generation));
-        if missing > 0 || lowered {
+            .filter(|e| !file.is_revoked(&e.name, e.revoked_through_generation))
+            .map(|e| e.name.as_str())
+            .collect();
+        if !lacking.is_empty() {
             warn!(
                 "Revocation list {} lacks revocations this server enforces ({} \
-                 client(s) missing); they stay revoked until restart. If the file \
-                 was lost, revoke those clients again.",
+                 missing, {} at an older generation: {}); they stay revoked until \
+                 restart. If the file was lost or restored from a backup, revoke \
+                 those clients again.",
                 self.path.display(),
-                missing
+                missing,
+                lacking.len() - missing,
+                lacking.join(", ")
             );
         }
         *state = (bytes, enforced);
@@ -316,7 +326,9 @@ impl VpnServer {
     /// every connection taken out of (or replaced in) `connections`.
     fn release_connection(&self, conn: &Connection) {
         if let Some(addr) = &conn.vpn_address {
-            self.address_pool.release(addr);
+            if !conn.shares_predecessor_address {
+                self.address_pool.release(addr);
+            }
         }
         // Lock order: `connections` (held by callers) before `pending_oauths`
         if let Some(state) = &conn.oauth_state {
@@ -718,7 +730,21 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
                     Ok((len, peer_addr)) => {
                         let packet_data = Bytes::copy_from_slice(&udp_buf[..len]);
                         if let Err(e) = handle_packet(&server, &socket, peer_addr, packet_data, &tun_write_tx).await {
-                            warn!("Packet handling error from {}: {}", peer_addr, e);
+                            // Packets anyone can forge (wrong session, replay,
+                            // bad HMAC) must not flood the log at warn level
+                            let forgeable = matches!(
+                                e.downcast_ref::<corevpn_protocol::ProtocolError>(),
+                                Some(
+                                    corevpn_protocol::ProtocolError::InvalidSessionId
+                                        | corevpn_protocol::ProtocolError::ReplayDetected
+                                        | corevpn_protocol::ProtocolError::CryptoError(_)
+                                )
+                            );
+                            if forgeable {
+                                debug!("Dropped packet from {}: {}", peer_addr, e);
+                            } else {
+                                warn!("Packet handling error from {}: {}", peer_addr, e);
+                            }
                         }
                     }
                     Err(e) => {
@@ -785,6 +811,14 @@ fn server_key_method(cipher: &str) -> corevpn_protocol::KeyMethodV2 {
 /// Longest a key renegotiation may take (OpenVPN's default hand-window)
 const RENEGOTIATION_WINDOW: Duration = Duration::from_secs(60);
 
+/// How recently a confirmed successor must have been active to be kept
+/// when another hard reset with a new session ID arrives
+const SUCCESSOR_GRACE: Duration = Duration::from_secs(5);
+
+/// Longest the initial TLS handshake may take (OpenVPN's default
+/// hand-window)
+const HANDSHAKE_WINDOW: Duration = Duration::from_secs(60);
+
 /// Longest a refused session is kept to deliver its refusal
 const REFUSAL_LINGER: Duration = Duration::from_secs(10);
 
@@ -811,6 +845,17 @@ async fn send_control_timers(server: &VpnServer, socket: &UdpSocket) {
             if conn.protocol.has_failed() {
                 warn!("Dropping {}: control packets went unacknowledged", addr);
                 return Some(DisconnectReason::ConnectionReset);
+            }
+            // A TLS handshake that does not finish (spoofed hard resets,
+            // vanished clients) ends the session, whatever the idle timeout
+            if conn
+                .tls
+                .as_ref()
+                .is_some_and(|tls| !tls.is_handshake_complete())
+                && conn.connected_at.elapsed() > HANDSHAKE_WINDOW
+            {
+                debug!("Dropping {}: TLS handshake did not complete", addr);
+                return Some(DisconnectReason::ProtocolError);
             }
             if conn
                 .protocol
@@ -946,9 +991,15 @@ fn take_connection(
 ) -> Option<Connection> {
     let mut conn = map.remove(addr)?;
     let successor = conn.successor.take();
-    server.release_connection(&conn);
-    if let Some(successor) = successor {
+    if let Some(mut successor) = successor {
+        // An address the successor shares becomes its own
+        if std::mem::take(&mut successor.shares_predecessor_address) {
+            conn.vpn_address = None;
+        }
+        server.release_connection(&conn);
         map.insert(*addr, *successor);
+    } else {
+        server.release_connection(&conn);
     }
     Some(conn)
 }
@@ -972,12 +1023,17 @@ async fn promote_successor(server: &VpnServer, peer_addr: SocketAddr, successor_
         if !ready {
             return;
         }
-        let Some(successor) = existing.successor.take() else {
+        let Some(mut successor) = existing.successor.take() else {
             return;
         };
-        let Some(old) = map.insert(peer_addr, *successor) else {
+        let shared = std::mem::take(&mut successor.shares_predecessor_address);
+        let Some(mut old) = map.insert(peer_addr, *successor) else {
             return;
         };
+        if shared {
+            // The address now belongs to the successor
+            old.vpn_address = None;
+        }
         server.release_connection(&old);
         old
     };
@@ -1104,7 +1160,23 @@ async fn handle_hard_reset(
                             .resend_hard_reset_response()
                             .or_else(|| target.protocol.create_ack_packet()),
                     ),
-                    Ok(ProcessedPacket::NewSessionHardReset) => Action::StartSuccessor,
+                    Ok(ProcessedPacket::NewSessionHardReset) => {
+                        // A successor that is making progress (its peer
+                        // confirmed it receives our packets, so not an
+                        // off-path spoofer) is not discarded for another
+                        let progressing = existing.successor.as_ref().is_some_and(|s| {
+                            s.protocol.peer_confirmed() && !s.is_stale(SUCCESSOR_GRACE)
+                        });
+                        if progressing {
+                            debug!(
+                                "Ignoring hard reset from {}: a new session is in progress",
+                                peer_addr
+                            );
+                            Action::Reply(None)
+                        } else {
+                            Action::StartSuccessor
+                        }
+                    }
                     Ok(_) => Action::Reply(None),
                     Err(e) => {
                         debug!("Ignoring hard reset from {}: {}", peer_addr, e);
@@ -1222,8 +1294,18 @@ async fn handle_control_packet(
     'locked: {
         // Scope for the write lock - release before any awaits
         let mut connections = server.connections.write();
+        // A successor may take over its predecessor's VPN address if the
+        // pool is full (the predecessor is replaced once it authenticates)
+        let mut predecessor_address = None;
         let conn = match connections.get_mut(&peer_addr) {
-            Some(c) => c.route(session_id.as_ref()),
+            Some(c) => {
+                let (main_id, main_address) = (c.connection_id, c.vpn_address);
+                let routed = c.route(session_id.as_ref());
+                if routed.connection_id != main_id {
+                    predecessor_address = main_address;
+                }
+                routed
+            }
             None => {
                 debug!("No session for {}", peer_addr);
                 return Ok(());
@@ -1660,7 +1742,16 @@ async fn handle_control_packet(
                                             // the first one) and build push reply
                                             let allocation = match conn.vpn_address {
                                                 Some(addr) => Ok(addr),
-                                                None => server.address_pool.allocate(),
+                                                None => match (
+                                                    server.address_pool.allocate(),
+                                                    predecessor_address,
+                                                ) {
+                                                    (Err(_), Some(addr)) => {
+                                                        conn.shares_predecessor_address = true;
+                                                        Ok(addr)
+                                                    }
+                                                    (result, _) => result,
+                                                },
                                             };
                                             match allocation {
                                                 Ok(vpn_addr) => {
@@ -2545,10 +2636,16 @@ async fn handle_auth_completed(
     let packets = {
         let mut connections = server.connections.write();
 
+        // Only the session that started this OAuth flow: the one at this
+        // address may have been replaced (e.g. by a restarted client)
         let conn = match connections.get_mut(&peer_addr) {
-            Some(c) => c,
-            None => {
-                warn!("OAuth completed but connection gone for {}", peer_addr);
+            Some(c)
+                if c.oauth_state.as_deref() == Some(auth.state.as_str()) && c.closing.is_none() =>
+            {
+                c
+            }
+            _ => {
+                warn!("OAuth completed but its session is gone for {}", peer_addr);
                 return Ok(());
             }
         };
@@ -3283,6 +3380,53 @@ mod revocation_tests {
             remove_connection_if(&server, &mut server.connections.write(), &peer, live).is_some()
         );
         assert_eq!(server.connections.read()[&peer].connection_id, successor_id);
+    }
+
+    #[tokio::test]
+    async fn a_shared_address_passes_to_the_successor_and_is_released_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path()).await;
+        let free = server.address_pool.available_v4();
+        let addr: SocketAddr = ([192, 0, 2, 9], 1).into();
+        let with_shared_successor = || {
+            let mut main = Connection::new(addr, CipherSuite::default(), ConnectionId::new());
+            main.vpn_address = Some(server.address_pool.allocate().unwrap());
+            let mut successor = Connection::new(addr, CipherSuite::default(), ConnectionId::new());
+            successor.vpn_address = main.vpn_address;
+            successor.shares_predecessor_address = true;
+            main.successor = Some(Box::new(successor));
+            main
+        };
+
+        // Dropping the successor alone leaves the address with the session
+        let mut main = with_shared_successor();
+        let successor = main.successor.take().unwrap();
+        server.release_connection(&successor);
+        assert_eq!(server.address_pool.available_v4(), free - 1);
+        server.release_connection(&main);
+        assert_eq!(server.address_pool.available_v4(), free);
+
+        // Removing the session hands the address to the successor
+        let main = with_shared_successor();
+        let main_id = main.connection_id;
+        let shared = main.vpn_address;
+        server.connections.write().insert(addr, main);
+        remove_connection_if(&server, &mut server.connections.write(), &addr, main_id).unwrap();
+        {
+            let map = server.connections.read();
+            assert_eq!(map[&addr].vpn_address, shared);
+            assert!(!map[&addr].shares_predecessor_address);
+        }
+        assert_eq!(server.address_pool.available_v4(), free - 1);
+        let successor_id = server.connections.read()[&addr].connection_id;
+        remove_connection_if(
+            &server,
+            &mut server.connections.write(),
+            &addr,
+            successor_id,
+        )
+        .unwrap();
+        assert_eq!(server.address_pool.available_v4(), free);
     }
 
     #[test]

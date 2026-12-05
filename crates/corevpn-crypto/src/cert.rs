@@ -14,6 +14,10 @@ use x509_cert::{Certificate as X509Certificate, der::Decode};
 use crate::pq::{ACCEPTED_SIGNATURE_ALGORITHMS, CaSigningKey, ISSUANCE_ALGORITHM};
 use crate::{CryptoError, Result};
 
+/// How far `not_before` is set in the past, so hosts whose clocks lag the
+/// issuer's accept a fresh certificate
+const CLOCK_SKEW_MARGIN: Duration = Duration::from_secs(3600);
+
 fn days(validity_days: u32) -> Duration {
     Duration::from_secs(u64::from(validity_days) * 24 * 60 * 60)
 }
@@ -55,7 +59,9 @@ impl CertificateAuthority {
         ];
 
         let now = SystemTime::now();
-        params.not_before = now.into();
+        // Backdated: a host whose clock runs behind the issuer's must not
+        // reject a certificate issued moments ago as not yet valid
+        params.not_before = (now - CLOCK_SKEW_MARGIN).into();
         params.not_after = (now + days(validity_days)).into();
 
         let ca_cert = params.self_signed(&key_pair).map_err(cert_err)?;
@@ -182,7 +188,9 @@ impl CertificateAuthority {
         params.subject_alt_names = sans;
 
         let now = SystemTime::now();
-        params.not_before = now.into();
+        // Backdated: a host whose clock runs behind the issuer's must not
+        // reject a certificate issued moments ago as not yet valid
+        params.not_before = (now - CLOCK_SKEW_MARGIN).into();
         params.not_after = (now + days(validity_days)).into();
         params.serial_number = serial;
 
@@ -543,6 +551,25 @@ pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certificates_are_valid_for_hosts_with_lagging_clocks() {
+        let ca = CertificateAuthority::new("CA", "Org", 30).unwrap();
+        let cert = ca.issue_client_certificate("alice", None, 30).unwrap();
+        let pem_data = pem::parse(cert.cert_pem.as_str()).unwrap();
+        let parsed = X509Certificate::from_der(pem_data.contents()).unwrap();
+        let not_before = SystemTime::UNIX_EPOCH
+            + Duration::from_secs(
+                parsed
+                    .tbs_certificate
+                    .validity
+                    .not_before
+                    .to_unix_duration()
+                    .as_secs(),
+            );
+        let lagging_clock = SystemTime::now() - Duration::from_secs(30 * 60);
+        assert!(not_before <= lagging_clock);
+    }
 
     #[test]
     fn test_ca_creation() {

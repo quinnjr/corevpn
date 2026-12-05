@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Control packets that arrived ahead of a lost or reordered one were dropped when the gap filled, corrupting the TLS stream.
 - Control packets were only retransmitted when a packet from the peer arrived, so losing the last packet of a flight stalled the handshake. The server and CLI now retransmit on a timer.
 - Disconnected sessions never returned their VPN address to the pool.
+- Certificates are issued valid from an hour before issuance, so a server whose clock lags the issuing host does not reject a fresh client certificate (the server now checks client certificates).
+- Sessions whose TLS handshake does not finish within 60 s are dropped even with no idle timeout, and packets anyone can forge (wrong session, replay, bad HMAC) are logged at debug level instead of warn.
 - Data-channel decryption printed part of each key and its IV to stderr for the first packets of every key.
 - The data channel recorded a packet ID in its replay window before authenticating the packet, so a forged packet with a high ID made the peer's real packets look like replays.
 - Key renegotiation (OpenVPN's hourly `reneg-sec` soft reset) was never acknowledged and stopped all traffic about an hour into every session. The server now runs a new TLS handshake (same client certificate name, revocation checked again) and key exchange for the new key. Traffic keeps flowing on the old key in both directions until the client has the new one, and the old key still decrypts for 60 s after the switch. A renegotiation can be retried with the next key, and one that does not finish within 60 s drops the session.
