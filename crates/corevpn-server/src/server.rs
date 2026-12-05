@@ -194,6 +194,9 @@ struct FileRevocationCheck {
     /// Raw file contents last read, and the list enforced: every revocation
     /// seen since startup (see [`Self::refresh`])
     state: parking_lot::RwLock<(Vec<u8>, corevpn_config::RevocationList)>,
+    /// The enforced list by name (revoked through which generation), so a
+    /// check is a lookup, not a scan of the list
+    index: parking_lot::RwLock<HashMap<String, u64>>,
     /// Last read error reported, so a lasting one is logged once
     read_error: parking_lot::Mutex<Option<String>>,
 }
@@ -215,9 +218,19 @@ impl FileRevocationCheck {
             .map_err(|e| anyhow::anyhow!("Failed to load revocation list: {}", e))?;
         Ok(Self {
             path,
+            index: parking_lot::RwLock::new(Self::index(&list)),
             state: parking_lot::RwLock::new((bytes, list)),
             read_error: parking_lot::Mutex::new(None),
         })
+    }
+
+    fn index(list: &corevpn_config::RevocationList) -> HashMap<String, u64> {
+        let mut index = HashMap::new();
+        for entry in &list.revoked {
+            let through = index.entry(entry.name.clone()).or_insert(0);
+            *through = (*through).max(entry.revoked_through_generation);
+        }
+        index
     }
 
     /// Current file contents; a missing file reads as empty
@@ -240,8 +253,9 @@ impl FileRevocationCheck {
     /// (the tools only add to the list), so a missing, emptied or recreated
     /// file cannot un-revoke anyone; the server warns, once per change of
     /// the file, while the file lacks revocations it still enforces. On a
-    /// read or parse error the enforced list is kept.
-    fn refresh(&self) {
+    /// read or parse error the enforced list is kept. Returns whether the
+    /// enforced list changed.
+    fn refresh(&self) -> bool {
         let bytes = match Self::read(&self.path) {
             Ok(bytes) => {
                 *self.read_error.lock() = None;
@@ -254,11 +268,11 @@ impl FileRevocationCheck {
                     warn!("Keeping previous revocation list: {}", message);
                     *last = Some(message);
                 }
-                return;
+                return false;
             }
         };
         if bytes == self.state.read().0 {
-            return;
+            return false;
         }
         let file = match Self::parse(&self.path, &bytes) {
             Ok(list) => list,
@@ -267,7 +281,7 @@ impl FileRevocationCheck {
                 // change of the file, not on every refresh
                 warn!("Keeping previous revocation list: {}", e);
                 self.state.write().0 = bytes;
-                return;
+                return false;
             }
         };
         let mut state = self.state.write();
@@ -296,7 +310,12 @@ impl FileRevocationCheck {
                 lacking.join(", ")
             );
         }
+        let changed = enforced != state.1;
+        if changed {
+            *self.index.write() = Self::index(&enforced);
+        }
         *state = (bytes, enforced);
+        changed
     }
 
     /// Whether a certificate with this identity is revoked
@@ -307,10 +326,10 @@ impl FileRevocationCheck {
     fn is_identity_revoked(&self, identity: &corevpn_crypto::CertificateIdentity) -> bool {
         match &identity.common_name {
             Some(name) => self
-                .state
+                .index
                 .read()
-                .1
-                .is_revoked(name, identity.revocation_generation),
+                .get(name)
+                .is_some_and(|&through| identity.revocation_generation <= through),
             None => true,
         }
     }
@@ -707,13 +726,13 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
         loop {
             interval.tick().await;
             let check = server_revocation.revocation.clone();
-            if tokio::task::spawn_blocking(move || check.refresh())
-                .await
-                .is_err()
-            {
-                warn!("Revocation list refresh task failed");
+            match tokio::task::spawn_blocking(move || check.refresh()).await {
+                // Connected sessions only need re-checking when the list
+                // changed (new ones are checked during their handshake)
+                Ok(true) => disconnect_revoked_sessions(&server_revocation).await,
+                Ok(false) => {}
+                Err(_) => warn!("Revocation list refresh task failed"),
             }
-            disconnect_revoked_sessions(&server_revocation).await;
         }
     });
 
@@ -1309,21 +1328,38 @@ async fn handle_hard_reset(
         Action::Replace => false,
     };
 
-    // Bound the sessions spoofed hard resets can create: new ones wait
-    // until existing unconfirmed sessions confirm or expire
-    let unconfirmed = server
-        .connections
-        .read()
-        .values()
-        .flat_map(|c| std::iter::once(c).chain(c.successor.as_deref()))
-        .filter(|c| !c.protocol.peer_confirmed())
-        .count();
-    if unconfirmed >= MAX_UNCONFIRMED_SESSIONS {
-        debug!(
-            "Ignoring hard reset from {}: {} sessions await confirmation",
-            peer_addr, unconfirmed
-        );
-        return Ok(());
+    // Bound the sessions spoofed hard resets can create: at the limit the
+    // oldest unconfirmed one makes room (a real client confirms within a
+    // round trip, so a spoofed flood cannot lock real clients out)
+    {
+        let mut map = server.connections.write();
+        let unconfirmed: Vec<(SocketAddr, bool, ConnectionId, Instant)> = map
+            .iter()
+            .flat_map(|(addr, c)| {
+                std::iter::once((*addr, false, c))
+                    .chain(c.successor.as_deref().map(|s| (*addr, true, s)))
+            })
+            .filter(|(_, _, c)| !c.protocol.peer_confirmed())
+            .map(|(addr, is_successor, c)| (addr, is_successor, c.connection_id, c.connected_at))
+            .collect();
+        if unconfirmed.len() >= MAX_UNCONFIRMED_SESSIONS {
+            if let Some(&(addr, is_successor, id, _)) =
+                unconfirmed.iter().min_by_key(|(_, _, _, at)| *at)
+            {
+                debug!(
+                    "{} sessions await confirmation: dropping the oldest ({})",
+                    unconfirmed.len(),
+                    addr
+                );
+                if is_successor {
+                    if let Some(successor) = map.get_mut(&addr).and_then(|c| c.successor.take()) {
+                        server.release_connection(&successor);
+                    }
+                } else {
+                    remove_connection_if(server, &mut map, &addr, id);
+                }
+            }
+        }
     }
 
     if as_successor {
@@ -1771,10 +1807,13 @@ async fn handle_control_packet_locked(
                                                     .collect()
                                             })
                                             .unwrap_or_default();
-                                        let negotiated_cipher = if conn.protocol.state()
-                                            == ProtocolState::Rekeying
-                                            && let Some(cipher) = conn.data_cipher.clone()
-                                        {
+                                        let kept_cipher =
+                                            if conn.protocol.state() == ProtocolState::Rekeying {
+                                                conn.data_cipher.clone()
+                                            } else {
+                                                None
+                                            };
+                                        let negotiated_cipher = if let Some(cipher) = kept_cipher {
                                             cipher
                                         } else if client_ciphers.is_empty() {
                                             // No NCP list (legacy `cipher` option): use ours.
@@ -2416,6 +2455,9 @@ async fn handle_control_packet_locked(
                     );
                 }
                 conn.awaiting_key_method = true;
+                // Nothing of the old TLS session carries over
+                conn.control_plaintext.clear();
+                conn.unconfirmed_tls.clear();
                 pending_packets.push(conn.protocol.create_soft_reset_response()?);
             }
             ProcessedPacket::None => {

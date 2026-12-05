@@ -407,6 +407,21 @@ impl ProtocolSession {
             OpCode::ControlV1 => {
                 // TLS data
                 if let Some(packet_id) = ctrl.message_packet_id {
+                    // Until the peer proves it receives our packets (anyone
+                    // can spoof its address), hold little: packets within
+                    // one send window, with everything buffered (out of
+                    // order and a partial record) bounded. Others are
+                    // dropped without an ACK; a real peer resends them.
+                    if !self.peer_confirmed
+                        && (packet_id.wrapping_sub(self.reliable.next_expected())
+                            >= UNCONFIRMED_WINDOW
+                            || self.reliable.buffered_bytes()
+                                + self.tls_reassembler.buffered()
+                                + ctrl.payload.len()
+                                > UNCONFIRMED_RECORD_LIMIT)
+                    {
+                        return Ok(ProcessedPacket::None);
+                    }
                     // Extract after each chunk: a filled gap can release
                     // more buffered data than the reassembler holds at once
                     let mut records = Vec::new();
@@ -952,6 +967,15 @@ impl ProtocolSession {
 /// default transition window)
 pub const LAME_DUCK_WINDOW: Duration = Duration::from_secs(60);
 
+/// Most partial TLS record data held for a peer that has not yet confirmed
+/// it receives our packets (a ClientHello, even with post-quantum key
+/// shares, is far smaller)
+const UNCONFIRMED_RECORD_LIMIT: usize = 16 * 1024;
+
+/// Packets ahead of the next expected one accepted from an unconfirmed peer
+/// (one send window: a reordered first flight still completes)
+const UNCONFIRMED_WINDOW: u32 = 8;
+
 /// Result of processing a packet
 #[derive(Debug)]
 pub enum ProcessedPacket {
@@ -1152,6 +1176,44 @@ mod tests {
             _ => panic!("expected an ACK"),
         }
         assert!(server.create_ack_packet().is_none());
+    }
+
+    #[test]
+    fn unconfirmed_peers_cannot_fill_the_reorder_buffer() {
+        let mut client = ProtocolSession::new_client(CipherSuite::default());
+        let mut server = ProtocolSession::new_server(CipherSuite::default());
+        server
+            .process_packet(&client.create_hard_reset_client().unwrap())
+            .unwrap();
+        assert!(!server.peer_confirmed());
+        let control = |packet_id: u32| {
+            Packet::Control(crate::packet::ControlPacketData {
+                header: crate::PacketHeader {
+                    opcode: OpCode::ControlV1,
+                    key_id: KeyId::default(),
+                    session_id: Some(*client.local_session_id()),
+                    hmac: None,
+                    packet_id: None,
+                    timestamp: None,
+                },
+                remote_session_id: None,
+                acks: Vec::new(),
+                message_packet_id: Some(packet_id),
+                payload: Bytes::from(vec![0x17; 1000]),
+            })
+            .serialize()
+            .freeze()
+        };
+        let ahead = server.reliable.next_expected() + UNCONFIRMED_WINDOW;
+        assert!(matches!(
+            server.process_packet(&control(ahead)).unwrap(),
+            ProcessedPacket::None
+        ));
+        assert_eq!(server.reliable.buffered_bytes(), 0);
+        assert!(!server.reliable.get_acks().contains(&ahead), "not ACKed");
+        // Within the window it is buffered (a reordered first flight)
+        server.process_packet(&control(ahead - 1)).unwrap();
+        assert_eq!(server.reliable.buffered_bytes(), 1000);
     }
 
     #[test]

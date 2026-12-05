@@ -316,9 +316,15 @@ fn write_file_atomically(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or_default();
+    // A shortened name keeps the temporary one within the file name limit
+    let name = name.to_string_lossy();
+    let mut short = name.len().min(100);
+    while !name.is_char_boundary(short) {
+        short -= 1;
+    }
     let temp = dir.join(format!(
         ".{}.{}.{}.tmp",
-        name.to_string_lossy(),
+        &name[..short],
         std::process::id(),
         nonce
     ));
@@ -541,6 +547,14 @@ mod tests {
         // a file we create is owned by our effective uid
         let probe = tempdir().unwrap();
         std::fs::metadata(probe.path()).unwrap().uid() == 0
+    }
+
+    #[test]
+    fn test_long_file_names_can_be_written() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join(format!("{}.ovpn", "a".repeat(240)));
+        write_private_file(&target, "key").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "key");
     }
 
     #[cfg(unix)]

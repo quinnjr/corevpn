@@ -145,6 +145,16 @@ impl ReliableTransport {
     /// Maximum number of out-of-order packets to buffer
     const MAX_OUT_OF_ORDER: usize = 100;
 
+    /// The packet ID expected next (everything before it was delivered)
+    pub fn next_expected(&self) -> u32 {
+        self.next_recv_id
+    }
+
+    /// Bytes buffered out of order
+    pub fn buffered_bytes(&self) -> usize {
+        self.out_of_order.values().map(Bytes::len).sum()
+    }
+
     /// Process received packet
     ///
     /// Returns the payloads that are now deliverable in order: this packet
@@ -333,6 +343,11 @@ impl TlsRecordReassembler {
             buffer: Vec::new(),
             max_size,
         }
+    }
+
+    /// Bytes held (an incomplete record)
+    pub fn buffered(&self) -> usize {
+        self.buffer.len()
     }
 
     /// Add data to the buffer
