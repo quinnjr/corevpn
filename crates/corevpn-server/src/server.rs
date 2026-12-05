@@ -841,7 +841,8 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
     // Main event loop: multiplex UDP recv, TUN read, and keepalive timer
     let mut udp_buf = vec![0u8; 65535];
     let mut tun_buf = vec![0u8; 65535];
-    let mut ping_interval = tokio::time::interval(Duration::from_secs(10));
+    // The interval pushed to clients (see KEEPALIVE_PING_SEC)
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(KEEPALIVE_PING_SEC.into()));
     let mut retransmit_interval = tokio::time::interval(CONTROL_TIMER_INTERVAL);
 
     loop {
@@ -1171,11 +1172,9 @@ fn evict_silent_session(
                 && c.oauth_state.is_none()
                 && c.protocol.state() == ProtocolState::Established
                 && c.last_activity.elapsed() > SILENT_SESSION_LIMIT
-                // Its successor would take its place: no room made
-                && !c
-                    .successor
-                    .as_ref()
-                    .is_some_and(|s| s.tls_admitted && s.closing.is_none())
+                // Its successor would take its place (counted, refused or
+                // not): no room made
+                && !c.successor.as_ref().is_some_and(|s| s.tls_admitted)
         })
         .max_by_key(|(_, c)| c.last_activity.elapsed())
         .map(|(addr, c)| (*addr, c.connection_id))?;
@@ -1495,15 +1494,17 @@ async fn handle_hard_reset(
         Action::Replace => false,
     };
 
-    if as_successor {
-        // debug: without tls-auth anyone can send these (spoofed address)
-        debug!(
-            "New session from {} (replaces the current one once authenticated)",
-            peer_addr
-        );
-    } else {
-        info!("New connection from {}", peer_addr);
-    }
+    // Not validated yet (tls-auth, time, replay): debug only, as anyone can
+    // send these; the accepted ones are logged below
+    debug!(
+        "Hard reset from {}{}",
+        peer_addr,
+        if as_successor {
+            " (a new session for this address)"
+        } else {
+            ""
+        }
+    );
 
     // Create connection ID for logging
     let event_builder = ConnectionEventBuilder::new();
@@ -1570,6 +1571,16 @@ async fn handle_hard_reset(
             }
             recent.insert(id, (peer_addr, now));
         }
+    }
+
+    if as_successor {
+        // debug: without tls-auth anyone can send these (spoofed address)
+        debug!(
+            "New session from {} (replaces the current one once authenticated)",
+            peer_addr
+        );
+    } else {
+        info!("New connection from {}", peer_addr);
     }
 
     // Log connection attempt if configured
@@ -4976,6 +4987,14 @@ mod revocation_tests {
         successor.last_activity = Instant::now();
         restarted.successor = Some(Box::new(successor));
         map.insert(restarted.peer_addr, restarted);
+        // Even longer silent, with an admitted successor since refused:
+        // that successor still takes its place (and its count)
+        let mut refused_restart = silent(4, 80);
+        let mut refused = silent(4, 0);
+        refused.last_activity = Instant::now();
+        refused.closing = Some((Instant::now(), DisconnectReason::AuthFailure));
+        refused_restart.successor = Some(Box::new(refused));
+        map.insert(refused_restart.peer_addr, refused_restart);
         let other = silent(2, 10);
         let other_id = other.connection_id;
         map.insert(other.peer_addr, other);

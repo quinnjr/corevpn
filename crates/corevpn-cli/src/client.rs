@@ -794,13 +794,8 @@ impl VpnClient {
                         break;
                     }
 
-                    // Send OpenVPN ping packet (0x2a 0x18 0x7b 0xf3 0x64 0x1e 0xb4 0xcb 0x07 0xed 0x2d 0x0a 0x98 0x1f 0xc7 0x48)
-                    // This is the well-known OpenVPN ping payload
-                    let ping_payload: [u8; 16] = [
-                        0x2a, 0x18, 0x7b, 0xf3, 0x64, 0x1e, 0xb4, 0xcb,
-                        0x07, 0xed, 0x2d, 0x0a, 0x98, 0x1f, 0xc7, 0x48,
-                    ];
-                    match session.encrypt_data(&ping_payload) {
+                    // The OpenVPN keepalive ping
+                    match session.encrypt_data(&corevpn_protocol::OPENVPN_PING_PAYLOAD) {
                         Ok(encrypted) => {
                             if let Err(e) = socket.send(&encrypted).await {
                                 warn!("Failed to send ping: {}", e);
