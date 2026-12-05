@@ -1466,7 +1466,10 @@ async fn handle_hard_reset(
         Action::Reply(reply) => {
             if let Some(packet) = reply {
                 debug!("Answering repeated hard reset from {}", peer_addr);
-                socket.send_to(&packet, peer_addr).await?;
+                // Only logged if it fails: the client retries
+                if let Err(e) = socket.send_to(&packet, peer_addr).await {
+                    debug!("Hard reset answer to {} failed: {}", peer_addr, e);
+                }
             }
             return Ok(());
         }
@@ -1710,7 +1713,20 @@ async fn handle_control_packet(
     peer_addr: SocketAddr,
     data: &[u8],
 ) -> Result<()> {
-    let result = handle_control_packet_locked(server, socket, peer_addr, data).await;
+    // A silent session removed to make room for this one (max_clients):
+    // logged however the packet's handling ends
+    let mut evicted_for_room = None;
+    let result =
+        handle_control_packet_locked(server, socket, peer_addr, data, &mut evicted_for_room).await;
+    if let Some(conn) = &evicted_for_room {
+        info!(
+            "Dropping {} (silent for {}s) to make room for {}",
+            conn.peer_addr,
+            conn.last_activity.elapsed().as_secs(),
+            peer_addr
+        );
+        log_disconnect(server, conn, DisconnectReason::IdleTimeout).await;
+    }
     // A session whose control channel is full (its peer stopped ACKing)
     // cannot finish what it was doing: rather than leave it half set up
     // (keys or an address but no PUSH_REPLY) until its setup deadline, it is
@@ -1744,6 +1760,7 @@ async fn handle_control_packet_locked(
     socket: &UdpSocket,
     peer_addr: SocketAddr,
     data: &[u8],
+    evicted_for_room: &mut Option<Connection>,
 ) -> Result<()> {
     // Collect data we need to send while holding the lock
     let packets_to_send: Vec<Bytes>;
@@ -1756,40 +1773,16 @@ async fn handle_control_packet_locked(
     // The session this packet went to: if it is a successor whose TLS
     // handshake just completed, it replaces the live session
     let candidate: ConnectionId;
-    // A silent session removed to make room for this one (max_clients)
-    let mut evicted_for_room: Option<Connection> = None;
-
     'locked: {
         // Scope for the write lock - release before any awaits
         let mut connections = server.connections.write();
-        // At max_clients, a session about to start its TLS handshake may
-        // take the place of a silent one (e.g. of a client that restarted
-        // from another port), so restarts are not locked out until idle
-        // cleanup
-        let max = server.config.server.max_clients as usize;
-        if server.admitted_sessions.load(Ordering::Relaxed) >= max
-            && data
-                .first()
-                .is_some_and(|b| b >> 3 == OpCode::ControlV1 as u8)
-        {
-            let wants_admission = connections.get_mut(&peer_addr).is_some_and(|c| {
-                let main_counted = c.tls_admitted && c.closing.is_none();
-                let main_id = c.connection_id;
-                let routed = c.route(session_id.as_ref());
-                let replaces_counted = routed.connection_id != main_id && main_counted;
-                !routed.tls_admitted && routed.closing.is_none() && !replaces_counted
-            });
-            if wants_admission {
-                evicted_for_room = evict_silent_session(server, &mut connections, peer_addr);
-            }
-        }
         // A successor may take over its predecessor's VPN address if the
         // pool is full (the predecessor is replaced once it authenticates)
         let mut predecessor_address = None;
         // A successor replacing a session that counts against max_clients
         // (admitted, not refused) takes its place in the count
         let mut replaces_counted = false;
-        let conn = match connections.get_mut(&peer_addr) {
+        let mut conn = match connections.get_mut(&peer_addr) {
             Some(c) => {
                 let (main_id, main_address) = (c.connection_id, c.vpn_address);
                 let main_counted = c.tls_admitted && c.closing.is_none();
@@ -1913,6 +1906,19 @@ async fn handle_control_packet_locked(
                 // takes that session's place
                 if !conn.tls_admitted {
                     let max = server.config.server.max_clients as usize;
+                    // Full: the session may take the place of a silent one
+                    // (e.g. of a client that restarted from another port),
+                    // now that its packet was validated and its peer
+                    // confirmed
+                    if !replaces_counted && server.admitted_sessions.load(Ordering::Relaxed) >= max
+                    {
+                        *evicted_for_room =
+                            evict_silent_session(server, &mut connections, peer_addr);
+                        conn = connections
+                            .get_mut(&peer_addr)
+                            .expect("sessions at peer_addr are never evicted")
+                            .route(session_id.as_ref());
+                    }
                     if !replaces_counted && server.admitted_sessions.load(Ordering::Relaxed) >= max
                     {
                         conn.closing = Some((Instant::now(), DisconnectReason::ServerDisconnect));
@@ -4639,12 +4645,18 @@ mod revocation_tests {
         handle_hard_reset(&server, &socket, peer, &hard_reset)
             .await
             .unwrap();
-        let mut connections = server.connections.write();
-        let conn = connections.get_mut(&peer).expect("the session is kept");
-        assert!(
-            conn.protocol.resend_hard_reset_response().is_some(),
-            "resent later"
-        );
+        {
+            let mut connections = server.connections.write();
+            let conn = connections.get_mut(&peer).expect("the session is kept");
+            assert!(
+                conn.protocol.resend_hard_reset_response().is_some(),
+                "resent later"
+            );
+        }
+        // Its retry is answered; that failing is not an error either
+        handle_hard_reset(&server, &socket, peer, &hard_reset)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -4663,6 +4675,33 @@ mod revocation_tests {
             .unwrap()
             .protocol
             .set_state(ProtocolState::Established);
+
+        // Packets from a session whose peer has not confirmed it (e.g.
+        // spoofed) evict nothing, even once the first session is silent
+        server
+            .connections
+            .write()
+            .get_mut(&first)
+            .unwrap()
+            .last_activity = Instant::now() - SILENT_SESSION_LIMIT - Duration::from_secs(1);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = socket.local_addr().unwrap();
+        let (mut spoofer, mut spoofer_tls) = start_client(&server, &socket, peer, &ca, None).await;
+        while let Some(out) = spoofer_tls.get_outgoing().unwrap() {
+            for packet in spoofer.create_control_packets(out).unwrap() {
+                let _ = handle_control_packet(&server, &socket, peer, &packet).await;
+            }
+        }
+        assert!(
+            server.connections.read().contains_key(&first),
+            "not evicted"
+        );
+        server
+            .connections
+            .write()
+            .get_mut(&first)
+            .unwrap()
+            .last_activity = Instant::now();
 
         // While the first session is live, the server is full
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
