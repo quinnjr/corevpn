@@ -1948,8 +1948,21 @@ async fn handle_control_packet_locked(
                         // Read client's key_method_v2 from TLS plaintext
                         // (with peer-info it can exceed 4 KB; nothing else
                         // follows it before our reply)
+                        // All of it that is available: each read may also
+                        // decrypt records held back by rustls's buffer limit
                         let mut buf = vec![0u8; 65536];
-                        match tls.read_plaintext(&mut buf) {
+                        let mut read = Ok(0);
+                        while let Ok(total) = read {
+                            if total == buf.len() {
+                                break;
+                            }
+                            match tls.read_plaintext(&mut buf[total..]) {
+                                Ok(0) => break,
+                                Ok(n) => read = Ok(total + n),
+                                Err(e) => read = Err(e),
+                            }
+                        }
+                        match read {
                             Err(e) => {
                                 // Held-back TLS bytes failed to process:
                                 // refuse like any TLS failure, sending
@@ -4220,23 +4233,36 @@ mod revocation_tests {
         assert!(redact_oauth_error(&"ü".repeat(300)).ends_with("..."));
     }
 
-    #[tokio::test]
-    async fn a_client_revoked_during_its_handshake_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+    /// A server with a post-quantum PKI and no tls-auth, and its CA
+    async fn pq_test_server(dir: &Path) -> (VpnServer, corevpn_crypto::CertificateAuthority) {
         let (ca, _) =
-            corevpn_config::generator::initialize_pki(dir.path(), "vpn.example.com", "Org")
-                .unwrap();
+            corevpn_config::generator::initialize_pki(dir, "vpn.example.com", "Org").unwrap();
         let mut config = ServerConfig::default_config("vpn.example.com");
-        config.server.data_dir = dir.path().to_path_buf();
+        config.server.data_dir = dir.to_path_buf();
         config.logging.connection_mode = ConnectionLogMode::None;
         config.security.tls_auth = false;
-        let server = VpnServer::new(config).await.unwrap();
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let peer = socket.local_addr().unwrap();
+        (VpnServer::new(config).await.unwrap(), ca)
+    }
 
-        let mut client = ProtocolSession::new_client(CipherSuite::default());
+    /// A client session for "alice" (hard reset sent) and its TLS client,
+    /// optionally sending records of at most `fragment` bytes
+    async fn start_client(
+        server: &VpnServer,
+        socket: &UdpSocket,
+        peer: SocketAddr,
+        ca: &corevpn_crypto::CertificateAuthority,
+        fragment: Option<usize>,
+    ) -> (ProtocolSession, corevpn_protocol::TlsClientHandler) {
+        // A wide send window: tests can deliver a whole flight at once
+        let mut client = ProtocolSession::new_client_with_reliable_config(
+            CipherSuite::default(),
+            corevpn_protocol::ReliableConfig {
+                window_size: 64,
+                ..Default::default()
+            },
+        );
         let hard_reset = client.create_hard_reset_client().unwrap();
-        handle_hard_reset(&server, &socket, peer, &hard_reset)
+        handle_hard_reset(server, socket, peer, &hard_reset)
             .await
             .unwrap();
         let client_cert = ca.issue_client_certificate("alice", None, 30).unwrap();
@@ -4248,24 +4274,34 @@ mod revocation_tests {
             )),
         )
         .unwrap();
-        // Small records, as OpenSSL-based clients send: the Certificate is
-        // verified packets before the flight's Finished arrives
         let mut tls_config = (*tls_config).clone();
-        tls_config.max_fragment_size = Some(512);
-        let mut tls = corevpn_protocol::TlsClientHandler::new(
+        tls_config.max_fragment_size = fragment;
+        let tls = corevpn_protocol::TlsClientHandler::new(
             std::sync::Arc::new(tls_config),
             rustls::pki_types::ServerName::try_from("vpn.example.com")
                 .unwrap()
                 .to_owned(),
         )
         .unwrap();
+        (client, tls)
+    }
 
-        // Run the handshake, holding back the client's latest packet of its
-        // final flight: when nothing moves any more, it is the flight's last
+    /// Exchange packets between the client and the server until nothing
+    /// moves. With `hold_final`, the client's latest packet of its final
+    /// handshake flight is held back (when nothing moves any more, it is
+    /// the flight's last) and returned.
+    async fn pump_handshake(
+        server: &VpnServer,
+        socket: &UdpSocket,
+        peer: SocketAddr,
+        client: &mut ProtocolSession,
+        tls: &mut corevpn_protocol::TlsClientHandler,
+        hold_final: bool,
+    ) -> Option<Bytes> {
         let mut held: Option<Bytes> = None;
         loop {
             let mut moved = false;
-            while let Some(packet) = next_datagram(&socket).await {
+            while let Some(packet) = next_datagram(socket).await {
                 moved = true;
                 if let Ok(ProcessedPacket::TlsData(records)) = client.process_packet(&packet) {
                     tls.process_tls_records(records).unwrap();
@@ -4273,7 +4309,7 @@ mod revocation_tests {
             }
             // The client's final flight (after which its handshake is
             // complete) is the one held back
-            let finishing = tls.is_handshake_complete();
+            let finishing = hold_final && tls.is_handshake_complete();
             let mut out = Vec::new();
             while let Some(data) = tls.get_outgoing().unwrap() {
                 out.extend(client.create_control_packets(data).unwrap());
@@ -4291,14 +4327,75 @@ mod revocation_tests {
                     } else {
                         packet
                     };
-                handle_control_packet(&server, &socket, peer, &packet)
+                handle_control_packet(server, socket, peer, &packet)
                     .await
                     .unwrap();
             }
             if !moved {
-                break;
+                return held;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_key_method_beyond_the_tls_plaintext_buffer_is_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, ca) = pq_test_server(dir.path()).await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = socket.local_addr().unwrap();
+        let (mut client, mut tls) = start_client(&server, &socket, peer, &ca, None).await;
+        pump_handshake(&server, &socket, peer, &mut client, &mut tls, false).await;
+        assert!(tls.is_handshake_complete());
+        assert!(server.connections.read()[&peer].awaiting_key_method);
+
+        // More than rustls buffers before a read (its 16 KB limit, checked
+        // before each further record)
+        let mut peer_info = String::from("IV_VER=2.6.12\nIV_CIPHERS=CHACHA20-POLY1305\n");
+        while peer_info.len() < 40_000 {
+            peer_info.push_str("UV_SOME_SETTING=some-long-value-for-testing\n");
+        }
+        let km = corevpn_protocol::KeyMethodV2 {
+            pre_master: [1; 48],
+            random1: [2; 32],
+            random2: [3; 32],
+            options: "V4,dev-type tun".to_string(),
+            username: None,
+            password: None,
+            peer_info: Some(peer_info),
+        };
+        tls.write_plaintext(&km.encode(false)).unwrap();
+        // Delivered all at once (the first packet last, so the others wait
+        // out of order): more TLS records than rustls takes before a read
+        let mut packets = Vec::new();
+        while let Some(data) = tls.get_outgoing().unwrap() {
+            packets.extend(client.create_control_packets(data).unwrap());
+        }
+        assert!(packets.len() > 16, "{} packets", packets.len());
+        packets.rotate_left(1);
+        for packet in &packets {
+            handle_control_packet(&server, &socket, peer, packet)
+                .await
+                .unwrap();
+        }
+        pump_handshake(&server, &socket, peer, &mut client, &mut tls, false).await;
+        let connections = server.connections.read();
+        let conn = &connections[&peer];
+        assert!(conn.closing.is_none());
+        assert!(!conn.awaiting_key_method, "key_method read and accepted");
+        assert!(conn.partial_key_method.is_empty());
+        assert_eq!(conn.data_cipher.as_deref(), Some("CHACHA20-POLY1305"));
+    }
+
+    #[tokio::test]
+    async fn a_client_revoked_during_its_handshake_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, ca) = pq_test_server(dir.path()).await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = socket.local_addr().unwrap();
+        // Small records, as OpenSSL-based clients send: the Certificate is
+        // verified packets before the flight's Finished arrives
+        let (mut client, mut tls) = start_client(&server, &socket, peer, &ca, Some(512)).await;
+        let held = pump_handshake(&server, &socket, peer, &mut client, &mut tls, true).await;
         assert!(tls.is_handshake_complete(), "client handshake finished");
         assert!(server.connections.read()[&peer].closing.is_none());
 

@@ -431,20 +431,19 @@ impl KeyMethodV2 {
     /// - 32 bytes: random1
     /// - 32 bytes: random2
     /// - 2 bytes + N bytes: options string (length-prefixed, null-terminated)
-    /// - 2 bytes + N bytes: username (length-prefixed, optional)
-    /// - 2 bytes + N bytes: password (length-prefixed, optional)
-    /// - 2 bytes + N bytes: peer_info (length-prefixed, optional)
+    /// - 2 bytes + N bytes: username (length-prefixed, may be empty)
+    /// - 2 bytes + N bytes: password (length-prefixed, may be empty)
+    /// - 2 bytes + N bytes: peer_info (length-prefixed, may be empty)
+    ///
+    /// OpenVPN 2.x and 3 always write all three (empty when unused).
     pub fn parse(data: &[u8]) -> Result<Self> {
         Self::parse_prefix(data).map(|(km, _)| km)
     }
 
     /// Like [`Self::parse`], also returning how many bytes the key method
-    /// used: what follows (e.g. a control message read with it) is not part
-    /// of it. An optional field is taken if it is a complete string (empty,
-    /// or NUL-terminated); one that runs past the end of the data with no
-    /// NUL so far is incomplete ([`ProtocolError::PacketTooShort`]: wait
-    /// for the rest), while a NUL before its end means what follows is not
-    /// a key method field.
+    /// used (anything after it is not part of it). Data ending before the
+    /// last field is incomplete ([`ProtocolError::PacketTooShort`]): the
+    /// rest is still to come.
     pub fn parse_prefix(data: &[u8]) -> Result<(Self, usize)> {
         // Minimum: 4 + 1 + 48 + 32 + 32 + 2 = 119 bytes
         if data.len() < 119 {
@@ -487,21 +486,12 @@ impl KeyMethodV2 {
         // Options string (length-prefixed)
         let options = Self::read_length_prefixed_string(data, &mut offset)?;
 
-        // Username, password and peer info (optional, length-prefixed):
-        // each present only if the ones before it are
-        let mut optional = || {
-            Self::read_optional_string(data, &mut offset)
-                .map(|field| field.map(|s| (!s.is_empty()).then_some(s)))
-        };
-        let username = optional()?;
-        let password = match username {
-            Some(_) => optional()?,
-            None => None,
-        };
-        let peer_info = match password {
-            Some(_) => optional()?,
-            None => None,
-        };
+        // Username, password and peer info (empty when unused)
+        let mut field =
+            || Self::read_field(data, &mut offset).map(|s| (!s.is_empty()).then_some(s));
+        let username = field()?;
+        let password = field()?;
+        let peer_info = field()?;
 
         Ok((
             Self {
@@ -509,49 +499,34 @@ impl KeyMethodV2 {
                 random1,
                 random2,
                 options,
-                username: username.flatten(),
-                password: password.flatten(),
-                peer_info: peer_info.flatten(),
+                username,
+                password,
+                peer_info,
             },
             offset,
         ))
     }
 
-    /// An optional length-prefixed string at `offset`: `Ok(Some)` if one is
-    /// there (advancing `offset` past it), `Ok(None)` if the data ends or
-    /// what follows is not one, and an error if it is cut off (see
-    /// [`Self::parse_prefix`])
-    fn read_optional_string(data: &[u8], offset: &mut usize) -> Result<Option<String>> {
-        let rest = &data[(*offset).min(data.len())..];
-        if rest.is_empty() {
-            return Ok(None);
-        }
+    /// A length-prefixed field at `offset` (advancing `offset` past it),
+    /// decoded leniently: invalid UTF-8 is replaced and trailing NULs are
+    /// dropped. Cut off by the end of the data, it is incomplete
+    /// ([`ProtocolError::PacketTooShort`]).
+    fn read_field(data: &[u8], offset: &mut usize) -> Result<String> {
         let incomplete = ProtocolError::PacketTooShort {
             expected: *offset + 2,
             got: data.len(),
         };
-        let Some(len_bytes) = rest.get(..2) else {
-            // One byte: a cut-off length
+        let Some(len_bytes) = data.get(*offset..*offset + 2) else {
             return Err(incomplete);
         };
         let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
-        let Some(bytes) = rest.get(2..2 + len) else {
-            // A string has a NUL only at its end: one in what is there
-            // means this is something else; none, that it is cut off
-            return if rest[2..].contains(&0) {
-                Ok(None)
-            } else {
-                Err(incomplete)
-            };
-        };
-        if bytes.last().is_some_and(|&b| b != 0) {
-            return Ok(None);
-        }
-        let Ok(s) = std::str::from_utf8(bytes) else {
-            return Ok(None);
+        let Some(bytes) = data.get(*offset + 2..*offset + 2 + len) else {
+            return Err(incomplete);
         };
         *offset += 2 + len;
-        Ok(Some(s.trim_end_matches('\0').to_string()))
+        Ok(String::from_utf8_lossy(bytes)
+            .trim_end_matches('\0')
+            .to_string())
     }
 
     /// Parse key method v2 data from server (received from TLS plaintext)
@@ -689,9 +664,12 @@ impl KeyMethodV2 {
             Self::write_string(&mut buf, "");
         }
 
-        // Peer info (optional, null-terminated)
+        // Peer info (written empty when unset, as OpenVPN does: a client's
+        // key method is only complete with it)
         if let Some(peer_info) = &self.peer_info {
             Self::write_string(&mut buf, peer_info);
+        } else if !is_server {
+            Self::write_string(&mut buf, "");
         }
 
         buf
@@ -702,19 +680,22 @@ impl KeyMethodV2 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn key_method_reports_its_length() {
-        let km = |peer_info: Option<&str>| KeyMethodV2 {
+    fn test_key_method(username: Option<&str>, peer_info: Option<&str>) -> KeyMethodV2 {
+        KeyMethodV2 {
             pre_master: [1; 48],
             random1: [2; 32],
             random2: [3; 32],
             options: "V4,dev-type tun".to_string(),
-            username: None,
-            password: None,
+            username: username.map(str::to_string),
+            password: username.map(|_| "hunter2".to_string()),
             peer_info: peer_info.map(str::to_string),
-        };
+        }
+    }
+
+    #[test]
+    fn key_method_reports_its_length() {
         for peer_info in [Some("IV_VER=2.6.12\nIV_CIPHERS=AES-256-GCM"), None] {
-            let encoded = km(peer_info).encode(false);
+            let encoded = test_key_method(None, peer_info).encode(false);
             let mut data = encoded.clone();
             data.extend_from_slice(b"PUSH_REQUEST\0");
             let (parsed, used) = KeyMethodV2::parse_prefix(&data).unwrap();
@@ -723,54 +704,40 @@ mod tests {
             assert_eq!(parsed.peer_info.as_deref(), peer_info);
             assert_eq!(parsed.options, "V4,dev-type tun");
         }
-        // Only options, then a control message
-        let mut data = km(None).encode(false);
-        data.truncate(data.len() - 6); // the empty username and password
-        let options_end = data.len();
-        data.extend_from_slice(b"PUSH_REQUEST\0");
-        let (parsed, used) = KeyMethodV2::parse_prefix(&data).unwrap();
-        assert_eq!(used, options_end);
-        assert_eq!(parsed.username, None);
     }
 
     #[test]
     fn cut_off_key_method_is_incomplete() {
-        let km = KeyMethodV2 {
-            pre_master: [1; 48],
-            random1: [2; 32],
-            random2: [3; 32],
-            options: "V4,dev-type tun".to_string(),
-            username: None,
-            password: None,
-            peer_info: Some("IV_VER=2.6.12\nIV_CIPHERS=CHACHA20-POLY1305".to_string()),
-        };
+        let km = test_key_method(Some("alice"), Some("IV_CIPHERS=CHACHA20-POLY1305"));
         let encoded = km.encode(false);
-        // Cut anywhere (here: in peer_info, and in its length), the rest is
-        // awaited instead of taken as a key method without it
-        for cut in [
-            encoded.len() - 10,
-            encoded.len() - 1 - km.peer_info.as_ref().unwrap().len() - 1,
-        ] {
-            assert!(matches!(
-                KeyMethodV2::parse_prefix(&encoded[..cut]),
-                Err(ProtocolError::PacketTooShort { .. })
-            ));
+        // Wherever a TLS record boundary falls, even between fields, the
+        // rest is awaited instead of parsed without it
+        for cut in 0..encoded.len() {
+            assert!(
+                matches!(
+                    KeyMethodV2::parse_prefix(&encoded[..cut]),
+                    Err(ProtocolError::PacketTooShort { .. })
+                ),
+                "cut at {cut}"
+            );
         }
         let (parsed, used) = KeyMethodV2::parse_prefix(&encoded).unwrap();
         assert_eq!(used, encoded.len());
         assert_eq!(parsed.peer_info, km.peer_info);
-        // A control message split across reads waits for its NUL, then is
-        // told apart from a key method field
-        let mut data = KeyMethodV2 {
-            peer_info: None,
-            ..km
-        }
-        .encode(false);
-        let km_end = data.len();
-        data.extend_from_slice(b"PUSH_REQ");
-        assert!(KeyMethodV2::parse_prefix(&data).is_err());
-        data.extend_from_slice(b"UEST\0");
-        assert_eq!(KeyMethodV2::parse_prefix(&data).unwrap().1, km_end);
+    }
+
+    #[test]
+    fn non_utf8_fields_do_not_end_the_key_method() {
+        let km = test_key_method(Some("jxrg"), Some("IV_CIPHERS=CHACHA20-POLY1305"));
+        let mut encoded = km.encode(false);
+        // A Latin-1 username: "j\xf6rg"
+        let at = encoded.windows(4).position(|w| w == b"jxrg").unwrap();
+        encoded[at + 1] = 0xf6;
+        let (parsed, used) = KeyMethodV2::parse_prefix(&encoded).unwrap();
+        assert_eq!(used, encoded.len());
+        assert_eq!(parsed.username.as_deref(), Some("j\u{fffd}rg"));
+        assert_eq!(parsed.password.as_deref(), Some("hunter2"));
+        assert_eq!(parsed.peer_info, km.peer_info);
     }
 
     #[test]

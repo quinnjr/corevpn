@@ -206,7 +206,16 @@ impl ProtocolSession {
 
     /// Create a new client-side session
     pub fn new_client(cipher_suite: CipherSuite) -> Self {
-        let mut session = Self::new_server(cipher_suite);
+        Self::new_client_with_reliable_config(cipher_suite, ReliableConfig::default())
+    }
+
+    /// A client-side session with custom reliable-transport settings (e.g.
+    /// its send window)
+    pub fn new_client_with_reliable_config(
+        cipher_suite: CipherSuite,
+        config: ReliableConfig,
+    ) -> Self {
+        let mut session = Self::with_reliable_config(cipher_suite, config);
         session.state = ProtocolState::Initial;
         // The client chose the server; it may retransmit freely
         session.peer_confirmed = true;
