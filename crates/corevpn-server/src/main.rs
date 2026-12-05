@@ -270,9 +270,15 @@ fn generate_client_config(
         .context("Failed to generate client config")?;
 
     // Write output
-    // Owner-only: the file holds the client's private key
-    corevpn_config::generator::write_private_file(&output_path, generated.ovpn_content.as_bytes())
-        .context("Failed to write config file")?;
+    // Owner-only: the file holds the client's private key. A default name
+    // is never written over, even if created since the check above.
+    let content = generated.ovpn_content.as_bytes();
+    if output.is_none() {
+        corevpn_config::generator::write_new_private_file(&output_path, content)
+    } else {
+        corevpn_config::generator::write_private_file(&output_path, content)
+    }
+    .with_context(|| format!("Failed to write config file {:?}", output_path))?;
 
     eprintln!("Client configuration saved to: {:?}", output_path);
     eprintln!("\nTo connect:");

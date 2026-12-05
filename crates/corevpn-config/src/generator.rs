@@ -235,20 +235,26 @@ impl GeneratedConfig {
 /// client config; a new file stays the writer's. See
 /// [`write_file_atomically`].
 pub fn write_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o600, false)
+    write_file_atomically(path, content.as_ref(), 0o600, false, true)
+}
+
+/// Like [`write_private_file`], but never replaces an existing file
+/// ([`std::io::ErrorKind::AlreadyExists`]), even one created meanwhile
+pub fn write_new_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    write_file_atomically(path, content.as_ref(), 0o600, false, false)
 }
 
 /// Like [`write_private_file`], for the service's own files in its data
 /// directory: a new file is given the directory's owner (the service user,
 /// also when `setup` runs as root), so the service can read its keys.
 pub fn write_service_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o600, true)
+    write_file_atomically(path, content.as_ref(), 0o600, true, true)
 }
 
 /// A world-readable service file (e.g. a certificate), owned like
 /// [`write_service_private_file`]'s.
 pub fn write_service_public_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o644, true)
+    write_file_atomically(path, content.as_ref(), 0o644, true, true)
 }
 
 /// Standard output or error, or an inherited descriptor, named as a path
@@ -288,6 +294,7 @@ fn write_file_atomically(
     content: &[u8],
     mode: u32,
     dir_owner: bool,
+    replace: bool,
 ) -> std::io::Result<()> {
     use std::io::Write;
     #[cfg(unix)]
@@ -341,7 +348,7 @@ fn write_file_atomically(
     }
     let mut file = match options.open(&temp) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+        Err(e) if replace && e.kind() == std::io::ErrorKind::PermissionDenied => {
             return rewrite_in_place(path, content, mode).map_err(|_| e);
         }
         Err(e) => return Err(e),
@@ -370,9 +377,14 @@ fn write_file_atomically(
         }
         file.write_all(content)?;
         file.sync_all()?;
-        std::fs::rename(&temp, path)
+        if replace {
+            std::fs::rename(&temp, path)
+        } else {
+            // A hard link fails if the name exists (unlike a rename)
+            std::fs::hard_link(&temp, path)
+        }
     })();
-    if written.is_err() {
+    if written.is_err() || !replace {
         let _ = std::fs::remove_file(&temp);
     }
     written?;
@@ -550,6 +562,18 @@ mod tests {
         // a file we create is owned by our effective uid
         let probe = tempdir().unwrap();
         std::fs::metadata(probe.path()).unwrap().uid() == 0
+    }
+
+    #[test]
+    fn test_new_files_never_replace_existing_ones() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("a_b.ovpn");
+        write_new_private_file(&target, "first").unwrap();
+        let err = write_new_private_file(&target, "second").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "first");
+        // No temporary file is left behind
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

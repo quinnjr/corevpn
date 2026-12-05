@@ -2418,8 +2418,16 @@ async fn handle_control_packet_locked(
                                                         // AUTH_PENDING extends the handshake timeout; the URL is delivered
                                                         // via INFO_PRE so standard clients (Tunnelblick, OpenVPN Connect)
                                                         // recognise it and open the browser.
-                                                        let auth_pending =
-                                                            "AUTH_PENDING,timeout 120\0";
+                                                        // As long as the server waits:
+                                                        // the rest of the setup window
+                                                        let auth_pending = format!(
+                                                            "AUTH_PENDING,timeout {}\0",
+                                                            SETUP_WINDOW
+                                                                .saturating_sub(
+                                                                    conn.connected_at.elapsed()
+                                                                )
+                                                                .as_secs()
+                                                        );
                                                         debug!(
                                                             "Sending AUTH_PENDING to {}",
                                                             peer_addr
@@ -3281,6 +3289,9 @@ async fn handle_auth_completed(
         // to answer a repeated PUSH_REQUEST (as for certificate-only
         // logins); clearing the state makes a repeated completion a no-op.
         conn.oauth_state = None;
+        // The session was silent during the login (exempt from idle
+        // cleanup until now): its idle time starts afresh
+        conn.last_activity = Instant::now();
         server.pending_oauths.write().remove(&auth.state);
         conn.username = Some(auth.email.clone());
         conn.auth_method = AuthMethod::OAuth2;
@@ -4426,6 +4437,44 @@ mod revocation_tests {
         let conn = &connections[&peer];
         assert!(conn.closing.is_some(), "revoked client refused");
         assert!(conn.cert_identity.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_completed_oauth_login_restarts_the_idle_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, ca) = pq_test_server(dir.path()).await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = socket.local_addr().unwrap();
+        let (mut client, mut tls) = start_client(&server, &socket, peer, &ca, None).await;
+        pump_handshake(&server, &socket, peer, &mut client, &mut tls, false).await;
+        // A session that waited 400 s for its user's login
+        {
+            let mut connections = server.connections.write();
+            let conn = connections.get_mut(&peer).unwrap();
+            conn.oauth_state = Some("state".to_string());
+            conn.pending_push_reply = Some("PUSH_REPLY,ping 10".to_string());
+            conn.last_activity = Instant::now() - Duration::from_secs(400);
+        }
+        server
+            .pending_oauths
+            .write()
+            .insert("state".to_string(), PendingOAuth { peer_addr: peer });
+        handle_auth_completed(
+            &server,
+            &socket,
+            AuthCompleted {
+                state: "state".to_string(),
+                email: "alice@example.com".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(server.connections.read()[&peer].oauth_state.is_none());
+        cleanup_stale_connections(&server, Duration::from_secs(300)).await;
+        assert!(
+            server.connections.read().contains_key(&peer),
+            "not dropped as idle right after logging in"
+        );
     }
 
     #[tokio::test]

@@ -884,8 +884,8 @@ mod tests {
         assert!(server.peer_certificates().is_some());
     }
 
-    /// More plaintext than rustls buffers (16 KB) arriving before the
-    /// server reads it is held back, not a TLS failure
+    /// TLS data after the peer's close_notify (which rustls no longer
+    /// consumes) ends the connection instead of piling up
     #[test]
     fn tls_data_after_close_notify_is_refused_not_kept() {
         let pki = new_pki();
@@ -922,6 +922,8 @@ mod tests {
         assert!(server.incoming.is_empty());
     }
 
+    /// More plaintext than rustls buffers (16 KB) arriving before the
+    /// server reads it is held back, not a TLS failure
     #[test]
     fn unread_plaintext_applies_backpressure() {
         let pki = new_pki();

@@ -392,16 +392,20 @@ impl ProtocolSession {
                 })
             }
             OpCode::HardResetServerV2 => {
+                // ACK the server's hard reset via reliable transport (again,
+                // for a resent one: our ACK was lost)
+                if let Some(packet_id) = ctrl.message_packet_id {
+                    let _ = self.reliable.receive(packet_id, Bytes::new())?;
+                }
+                if self.state != ProtocolState::Initial {
+                    // A resent response: the session is already past it
+                    return Ok(ProcessedPacket::None);
+                }
+
                 // Server response to hard reset
                 if let Some(remote_sid) = ctrl.header.session_id {
                     self.remote_session_id = Some(remote_sid);
                 }
-
-                // ACK the server's hard reset via reliable transport
-                if let Some(packet_id) = ctrl.message_packet_id {
-                    let _ = self.reliable.receive(packet_id, Bytes::new())?;
-                }
-
                 self.state = ProtocolState::TlsHandshake;
 
                 Ok(ProcessedPacket::HardResetAck)
@@ -1290,6 +1294,29 @@ mod tests {
         // Within the window it is buffered (a reordered first flight)
         server.process_packet(&control(ahead - 1)).unwrap();
         assert_eq!(server.reliable.buffered_bytes(), 1000);
+    }
+
+    #[test]
+    fn resent_hard_reset_response_is_acked_without_rewinding() {
+        let mut client = ProtocolSession::new_client(CipherSuite::default());
+        let mut server = ProtocolSession::new_server(CipherSuite::default());
+        server
+            .process_packet(&client.create_hard_reset_client().unwrap())
+            .unwrap();
+        let response = server.create_hard_reset_response().unwrap();
+        assert!(matches!(
+            client.process_packet(&response).unwrap(),
+            ProcessedPacket::HardResetAck
+        ));
+        while client.create_ack_packet().is_some() {}
+        client.set_state(ProtocolState::Established);
+        // Our ACK was lost: the server resends its response
+        assert!(matches!(
+            client.process_packet(&response).unwrap(),
+            ProcessedPacket::None
+        ));
+        assert_eq!(client.state(), ProtocolState::Established);
+        assert!(client.create_ack_packet().is_some(), "re-ACKed");
     }
 
     #[test]
