@@ -295,6 +295,21 @@ impl ProtocolSession {
 
         // Handle different opcodes
         match ctrl.header.opcode {
+            OpCode::HardResetClientV2 | OpCode::HardResetClientV3
+                if self.state != ProtocolState::Initial =>
+            {
+                // A hard reset for a session that already started: the
+                // client's retry (its first one, or our response, was lost)
+                // or a restarted client (new session ID)
+                if ctrl.header.session_id != self.remote_session_id {
+                    return Ok(ProcessedPacket::NewSessionHardReset);
+                }
+                // Re-ACK it: our response may have carried the only ACK
+                if let Some(packet_id) = ctrl.message_packet_id {
+                    let _ = self.reliable.receive(packet_id, Bytes::new())?;
+                }
+                Ok(ProcessedPacket::RepeatedHardReset)
+            }
             OpCode::HardResetClientV2 | OpCode::HardResetClientV3 => {
                 // Client initiating connection
                 // Security: Validate session ID - generate new one instead of accepting client's
@@ -638,7 +653,9 @@ impl ProtocolSession {
                 timestamp: None,
             },
             remote_session_id: self.remote_session_id,
-            acks: vec![],
+            // Carry pending ACKs: for a hard reset response this is the
+            // client's hard reset, which the lost original acknowledged
+            acks: self.reliable.get_acks(),
             message_packet_id: Some(id),
             payload: data,
         };
@@ -762,6 +779,12 @@ pub enum ProcessedPacket {
     },
     /// Hard reset acknowledged
     HardResetAck,
+    /// The client repeated the hard reset of this session (its ACK is
+    /// queued; answer with the hard reset response or an ACK)
+    RepeatedHardReset,
+    /// A hard reset with a different session ID: the client restarted, and
+    /// a new session should replace this one
+    NewSessionHardReset,
     /// TLS records to process
     TlsData(Vec<Bytes>),
     /// Decrypted data packet
@@ -811,6 +834,42 @@ mod tests {
         server.process_packet(&ack).unwrap();
         assert_eq!(server.take_queued_control_packets().unwrap().len(), 1);
         assert_eq!(server.get_retransmits().len(), 1);
+    }
+
+    #[test]
+    fn repeated_hard_reset_is_reacked_and_a_new_session_id_is_recognised() {
+        let instant = ReliableConfig {
+            initial_rto: Duration::ZERO,
+            max_rto: Duration::ZERO,
+            ..ReliableConfig::default()
+        };
+        let mut client = ProtocolSession::with_reliable_config(CipherSuite::default(), instant);
+        client.peer_confirmed = true; // a client session
+        let mut server = ProtocolSession::new_server(CipherSuite::default());
+        let hard_reset = client.create_hard_reset_client().unwrap();
+        server.process_packet(&hard_reset).unwrap();
+        // The response (carrying the only ACK of the hard reset) is lost
+        let _lost = server.create_hard_reset_response().unwrap();
+
+        // The client retries; the resent response ACKs its hard reset again
+        let retry = client.get_retransmits().remove(0);
+        assert!(matches!(
+            server.process_packet(&retry).unwrap(),
+            ProcessedPacket::RepeatedHardReset
+        ));
+        let resend = server.resend_hard_reset_response().unwrap();
+        match Packet::parse(&resend, false).unwrap() {
+            Packet::Control(ctrl) => assert_eq!(ctrl.acks, vec![0]),
+            Packet::Data(_) => panic!("not a control packet"),
+        }
+
+        // A restarted client (new session ID) is a new session
+        let mut restarted = ProtocolSession::new_client(CipherSuite::default());
+        let fresh = restarted.create_hard_reset_client().unwrap();
+        assert!(matches!(
+            server.process_packet(&fresh).unwrap(),
+            ProcessedPacket::NewSessionHardReset
+        ));
     }
 
     #[test]

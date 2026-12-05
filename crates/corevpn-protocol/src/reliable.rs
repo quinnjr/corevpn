@@ -100,8 +100,17 @@ impl ReliableTransport {
     }
 
     /// Whether another packet fits in the send window
+    ///
+    /// Like OpenVPN, the limit is on how far packet IDs run ahead of the
+    /// oldest unacknowledged packet, not on how many are unacknowledged: a
+    /// receiver drops packets beyond its window from the next ID it expects,
+    /// so sending far ahead while an early packet is lost only burns
+    /// retransmits.
     pub fn has_send_room(&self) -> bool {
-        self.pending.len() < self.config.window_size as usize
+        match self.pending.keys().next() {
+            Some(&oldest) => self.next_send_id.wrapping_sub(oldest) < self.config.window_size,
+            None => true,
+        }
     }
 
     /// Queue a packet for sending
@@ -411,6 +420,20 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn send_window_is_bounded_by_the_oldest_unacked_packet() {
+        let mut transport = ReliableTransport::new(ReliableConfig::default());
+        for _ in 0..8 {
+            transport.send(Bytes::new()).unwrap();
+        }
+        assert!(!transport.has_send_room());
+        // Packets 1..7 are ACKed but 0 is still outstanding: no room yet
+        transport.process_acks(&[1, 2, 3, 4, 5, 6, 7]);
+        assert!(!transport.has_send_room());
+        transport.process_acks(&[0]);
+        assert!(transport.has_send_room());
     }
 
     #[test]

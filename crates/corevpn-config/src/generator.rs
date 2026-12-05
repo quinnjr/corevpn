@@ -40,6 +40,15 @@ impl ConfigGenerator {
         username: &str,
         email: Option<&str>,
     ) -> Result<GeneratedConfig> {
+        // Only names that can later be revoked exactly
+        if !crate::revocation::is_valid_client_name(username) {
+            return Err(ConfigError::ValidationError(format!(
+                "Invalid client name {:?}: 1-64 characters, no surrounding spaces or \
+                 control characters",
+                username
+            )));
+        }
+
         // Issue the client certificate in the name's current revocation
         // generation, under the list's lock so a concurrent revocation
         // cannot slip in between reading the generation and issuing.
@@ -274,6 +283,21 @@ mod tests {
         assert!(dir.path().join("server.key").exists());
         assert!(dir.path().join("ta.key").exists());
         assert!(!ta_key.is_empty());
+    }
+
+    #[test]
+    fn test_unrevocable_names_are_not_issued() {
+        let dir = tempdir().unwrap();
+        let (ca, ta_key) = initialize_pki(dir.path(), "vpn.example.com", "Test Org").unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.path().to_path_buf();
+        let generator = ConfigGenerator::new(config, ca, Some(ta_key));
+        for name in [" alice", "", "a\nb", &"x".repeat(65)] {
+            assert!(
+                generator.generate_client_config(name, None).is_err(),
+                "{name:?}"
+            );
+        }
     }
 
     #[test]

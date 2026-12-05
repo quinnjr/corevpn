@@ -153,6 +153,9 @@ struct FileRevocationCheck {
     path: PathBuf,
     /// Raw file contents last parsed, and the list parsed from them
     state: parking_lot::RwLock<(Vec<u8>, corevpn_config::RevocationList)>,
+    /// Whether the file being missing or empty (after having entries) was
+    /// already reported, so it is logged once rather than every refresh
+    warned_missing: std::sync::atomic::AtomicBool,
 }
 
 impl FileRevocationCheck {
@@ -172,6 +175,7 @@ impl FileRevocationCheck {
         Ok(Self {
             path,
             state: parking_lot::RwLock::new((bytes, list)),
+            warned_missing: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -211,13 +215,17 @@ impl FileRevocationCheck {
         // Missing or empty after the list had entries: the file was removed
         // or the volume is unavailable, not an un-revocation (the tools
         // never empty the list). Keep enforcing the last good list.
+        use std::sync::atomic::Ordering;
         if bytes.is_empty() && previous_had_entries {
-            warn!(
-                "Revocation list {} is missing or empty; keeping the previous list",
-                self.path.display()
-            );
+            if !self.warned_missing.swap(true, Ordering::Relaxed) {
+                warn!(
+                    "Revocation list {} is missing or empty; keeping the previous list",
+                    self.path.display()
+                );
+            }
             return;
         }
+        self.warned_missing.store(false, Ordering::Relaxed);
         match Self::parse(&self.path, &bytes) {
             Ok(list) => *self.state.write() = (bytes, list),
             Err(e) => warn!("Keeping previous revocation list: {}", e),
@@ -936,34 +944,38 @@ async fn handle_hard_reset(
     peer_addr: SocketAddr,
     data: &[u8],
 ) -> Result<()> {
-    // Check if we already have a non-stale connection from this peer.
-    // If so, this is a UDP retransmit — resend the cached response
-    // instead of creating a new session (which would change the session ID
-    // and confuse the client).
-    // Build the resend while holding the lock (it gets a fresh tls-auth
-    // packet ID, or the client would drop it as a replay), then drop the
-    // guard before awaiting the send (no sync lock across .await).
-    let retransmit = {
+    // A hard reset from an address with a live session is either the
+    // client retrying (our response or its ACK was lost: re-ACK and resend
+    // the response, freshly wrapped so tls-auth peers do not drop it as a
+    // replay) or a restarted client with a new session ID (replace the
+    // session below). The reply is built under the lock and sent after it
+    // is released (no sync lock across .await).
+    let reply: Option<Option<Bytes>> = {
         let mut connections = server.connections.write();
         match connections.get_mut(&peer_addr) {
             Some(existing) if !existing.is_stale(Duration::from_secs(30)) => {
-                Some(existing.protocol.resend_hard_reset_response())
+                match existing.protocol.process_packet(data) {
+                    Ok(ProcessedPacket::RepeatedHardReset) => Some(
+                        existing
+                            .protocol
+                            .resend_hard_reset_response()
+                            .or_else(|| existing.protocol.create_ack_packet()),
+                    ),
+                    Ok(ProcessedPacket::NewSessionHardReset) => None,
+                    Ok(_) => Some(None),
+                    Err(e) => {
+                        debug!("Ignoring hard reset from {}: {}", peer_addr, e);
+                        Some(None)
+                    }
+                }
             }
             _ => None,
         }
     };
-    if let Some(response) = retransmit {
-        if let Some(response) = response {
-            debug!(
-                "Retransmitting hard reset response to {} (UDP retry)",
-                peer_addr
-            );
-            socket.send_to(&response, peer_addr).await?;
-        } else {
-            debug!(
-                "Ignoring repeated hard reset from {} (session active)",
-                peer_addr
-            );
+    if let Some(reply) = reply {
+        if let Some(packet) = reply {
+            debug!("Answering repeated hard reset from {}", peer_addr);
+            socket.send_to(&packet, peer_addr).await?;
         }
         return Ok(());
     }
@@ -1145,7 +1157,10 @@ async fn handle_control_packet(
 
                     // Check if handshake is complete - handle both initial completion
                     // (TlsHandshake → KeyExchange) and deferred KM2 reading (already KeyExchange)
-                    let should_try_km = tls.is_handshake_complete()
+                    // Not for a session refused just above: it only delivers
+                    // the alert
+                    let should_try_km = conn.closing.is_none()
+                        && tls.is_handshake_complete()
                         && matches!(
                             conn.protocol.state(),
                             ProtocolState::TlsHandshake | ProtocolState::KeyExchange

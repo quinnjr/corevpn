@@ -121,15 +121,25 @@ impl VpnClient {
         socket.send(&hard_reset).await?;
 
         // Phase 2: Wait for server's hard reset response
+        // (recv_control resends our hard reset while waiting, so one lost
+        // datagram does not end the attempt)
         let mut buf = vec![0u8; 4096];
-        let _server_response = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            self.receive_until(&socket, &mut session, &mut buf, |pkt| {
-                matches!(pkt, ProcessedPacket::HardResetAck)
-            }),
-        )
-        .await
-        .context("Timeout waiting for server hard reset response")??;
+        loop {
+            let n = recv_control(
+                &socket,
+                &mut session,
+                &mut buf,
+                std::time::Duration::from_secs(10),
+            )
+            .await
+            .context("Waiting for server hard reset response")?;
+            let result = session
+                .process_packet(&buf[..n])
+                .map_err(|e| anyhow::anyhow!("Failed to process packet: {}", e))?;
+            if matches!(result, ProcessedPacket::HardResetAck) {
+                break;
+            }
+        }
         info!("Received server hard reset response");
 
         // Send ACK for server's hard reset
@@ -689,27 +699,6 @@ impl VpnClient {
         }
 
         Ok(())
-    }
-
-    /// Receive packets until a condition is met
-    async fn receive_until(
-        &self,
-        socket: &UdpSocket,
-        session: &mut ProtocolSession,
-        buf: &mut [u8],
-        condition: impl Fn(&ProcessedPacket) -> bool,
-    ) -> Result<ProcessedPacket> {
-        loop {
-            let n = socket.recv(buf).await.context("Failed to receive packet")?;
-
-            let result = session
-                .process_packet(&buf[..n])
-                .map_err(|e| anyhow::anyhow!("Failed to process packet: {}", e))?;
-
-            if condition(&result) {
-                return Ok(result);
-            }
-        }
     }
 
     /// Main data plane forwarding loop
