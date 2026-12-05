@@ -3983,14 +3983,15 @@ mod revocation_tests {
             packet
         };
         let now = u32::from_be_bytes(wire[45..49].try_into().unwrap());
-        let old: SocketAddr = ([198, 51, 100, 3], 1194).into();
+        // Loopback peers: the server's replies to them are always sendable
+        let old: SocketAddr = ([127, 0, 0, 103], 1194).into();
         handle_hard_reset(&server, &socket, old, &resigned(now - 7200))
             .await
             .unwrap();
         assert!(!server.connections.read().contains_key(&old));
         // Re-signed with the current time it is accepted (the check above
         // refused it for its time, not its signature)
-        let fresh: SocketAddr = ([198, 51, 100, 4], 1194).into();
+        let fresh: SocketAddr = ([127, 0, 0, 104], 1194).into();
         handle_hard_reset(&server, &socket, fresh, &resigned(now))
             .await
             .unwrap();
@@ -4003,7 +4004,7 @@ mod revocation_tests {
         let mut server = test_server(dir.path()).await;
         server.tls_auth_key = None;
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let peer: SocketAddr = ([198, 51, 100, 5], 1194).into();
+        let peer: SocketAddr = ([127, 0, 0, 105], 1194).into();
         for _ in 0..3 * MAX_UNCONFIRMED_SESSIONS {
             let mut client = ProtocolSession::new_client(CipherSuite::default());
             handle_hard_reset(
@@ -4048,7 +4049,7 @@ mod revocation_tests {
         };
 
         // A forged one (wrong key) is refused and evicts nothing
-        let peer: SocketAddr = ([198, 51, 100, 1], 1194).into();
+        let peer: SocketAddr = ([127, 0, 0, 101], 1194).into();
         assert!(
             handle_hard_reset(&server, &socket, peer, &hard_reset([8u8; 256]))
                 .await
@@ -4067,7 +4068,7 @@ mod revocation_tests {
         assert_eq!(server.connections.read().len(), MAX_UNCONFIRMED_SESSIONS);
 
         // Replayed from another address, it creates nothing
-        let elsewhere: SocketAddr = ([198, 51, 100, 2], 1194).into();
+        let elsewhere: SocketAddr = ([127, 0, 0, 102], 1194).into();
         handle_hard_reset(&server, &socket, elsewhere, &valid)
             .await
             .unwrap();
