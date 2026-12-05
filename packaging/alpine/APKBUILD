@@ -53,8 +53,12 @@ server() {
 	install -Dm600 "$builddir"/packaging/config/environment.example \
 		"$subpkgdir"/etc/corevpn/environment
 
+	# Install the CA key isolation helper (run by post-install/upgrade)
+	install -Dm755 "$builddir"/packaging/scripts/isolate-ca-key.sh \
+		"$subpkgdir"/usr/lib/corevpn/isolate-ca-key
+
 	# Create directories with proper permissions
-	install -d -m750 "$subpkgdir"/var/lib/corevpn
+	install -d -m770 "$subpkgdir"/var/lib/corevpn
 	install -d -m750 "$subpkgdir"/var/log/corevpn
 	install -d -m750 "$subpkgdir"/etc/corevpn
 }

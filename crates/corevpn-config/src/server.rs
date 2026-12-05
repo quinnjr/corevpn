@@ -1108,13 +1108,23 @@ impl ServerConfig {
         }
     }
 
-    /// `security.ca_key` of the config file at `path`, if it exists and
-    /// sets one (read leniently: e.g. an example config `setup` replaces)
-    pub fn configured_ca_key(path: &Path) -> Option<PathBuf> {
+    /// `security.ca_key` of the config file at `path`, if it exists, sets
+    /// one, and is for `data_dir`: a relative key (under the data
+    /// directory), or a config whose `server.data_dir` is `data_dir` (so a
+    /// new PKI elsewhere never replaces that config's CA key). Read
+    /// leniently: e.g. an example config `setup` replaces.
+    pub fn configured_ca_key(path: &Path, data_dir: &Path) -> Option<PathBuf> {
         let content = std::fs::read_to_string(path).ok()?;
         let value: toml::Value = toml::from_str(&content).ok()?;
-        let key = value.get("security")?.get("ca_key")?.as_str()?;
-        (!key.is_empty()).then(|| PathBuf::from(key))
+        let key = PathBuf::from(value.get("security")?.get("ca_key")?.as_str()?);
+        if key.as_os_str().is_empty() {
+            return None;
+        }
+        let configured_dir = value
+            .get("server")
+            .and_then(|s| s.get("data_dir"))
+            .and_then(|d| d.as_str());
+        (key.is_relative() || configured_dir.map(Path::new) == Some(data_dir)).then_some(key)
     }
 
     /// Get DH parameters path (for compatibility)
@@ -1150,19 +1160,30 @@ mod tests {
     fn an_existing_config_names_its_ca_key() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        assert_eq!(ServerConfig::configured_ca_key(&path), None, "absent");
-        std::fs::write(&path, "[server]\npublic_host = \"x\"\n").unwrap();
-        assert_eq!(ServerConfig::configured_ca_key(&path), None, "unset");
-        std::fs::write(&path, "[security]\nca_key = \"\"\n").unwrap();
-        assert_eq!(ServerConfig::configured_ca_key(&path), None, "empty");
-        std::fs::write(
-            &path,
-            "[security]\nca_key = \"/var/lib/corevpn-ca/ca.key\"\n",
-        )
-        .unwrap();
+        let data = Path::new("/var/lib/corevpn");
+        let read = |content: &str| {
+            std::fs::write(&path, content).unwrap();
+            ServerConfig::configured_ca_key(&path, data)
+        };
+        assert_eq!(ServerConfig::configured_ca_key(&path, data), None, "absent");
+        assert_eq!(read("[server]\npublic_host = \"x\"\n"), None, "unset");
+        assert_eq!(read("[security]\nca_key = \"\"\n"), None, "empty");
+        let key = PathBuf::from("/var/lib/corevpn-ca/ca.key");
+        let same = "[server]\ndata_dir = \"/var/lib/corevpn\"\n\
+                    [security]\nca_key = \"/var/lib/corevpn-ca/ca.key\"\n";
+        assert_eq!(read(same), Some(key.clone()));
+        // A new PKI in another directory never takes over this CA's key
+        let other = "[server]\ndata_dir = \"/srv/old\"\n\
+                     [security]\nca_key = \"/var/lib/corevpn-ca/ca.key\"\n";
+        assert_eq!(read(other), None);
         assert_eq!(
-            ServerConfig::configured_ca_key(&path),
-            Some(PathBuf::from("/var/lib/corevpn-ca/ca.key"))
+            read("[security]\nca_key = \"/var/lib/corevpn-ca/ca.key\"\n"),
+            None
+        );
+        // A relative key is under whichever data directory
+        assert_eq!(
+            read("[server]\ndata_dir = \"/srv/old\"\n[security]\nca_key = \"ca/ca.key\"\n"),
+            Some(PathBuf::from("ca/ca.key"))
         );
     }
 

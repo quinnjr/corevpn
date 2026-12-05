@@ -74,6 +74,9 @@ install -m 0644 packaging/systemd/corevpn-server.service %{buildroot}%{_unitdir}
 install -m 0644 packaging/systemd/corevpn-server@.service %{buildroot}%{_unitdir}/
 install -m 0644 packaging/systemd/corevpn-web.service %{buildroot}%{_unitdir}/
 
+# Install the CA key isolation helper (run by %post)
+install -D -m 0755 packaging/scripts/isolate-ca-key.sh %{buildroot}%{_prefix}/lib/corevpn/isolate-ca-key
+
 # Install configuration
 install -m 0644 packaging/config/config.toml.example %{buildroot}%{_sysconfdir}/corevpn/
 install -m 0640 packaging/config/environment.example %{buildroot}%{_sysconfdir}/corevpn/
@@ -110,40 +113,9 @@ if [ ! -f %{_sysconfdir}/corevpn/config.toml ]; then
     chown root:corevpn %{_sysconfdir}/corevpn/config.toml
 fi
 
-# The CA private key lives where only the web UI's user can open it, in a
-# directory the VPN server (which never needs it) cannot write. A key from
-# an older install is moved there: renamed first (never following a link),
-# then checked where the server can no longer change it.
-install -d -m 0700 -o corevpn-web -g corevpn /var/lib/corevpn-ca
-chown corevpn-web:corevpn /var/lib/corevpn-ca
-chmod 0700 /var/lib/corevpn-ca
-if [ -e /var/lib/corevpn/ca.key ] || [ -L /var/lib/corevpn/ca.key ]; then
-    if [ ! -e /var/lib/corevpn-ca/ca.key ]; then
-        mv -f /var/lib/corevpn/ca.key /var/lib/corevpn-ca/ca.key
-        if [ ! -L /var/lib/corevpn-ca/ca.key ] && [ -f /var/lib/corevpn-ca/ca.key ] \
-            && [ "$(stat -c %h /var/lib/corevpn-ca/ca.key)" = 1 ]; then
-            chown corevpn-web:corevpn /var/lib/corevpn-ca/ca.key
-            chmod 0600 /var/lib/corevpn-ca/ca.key
-        else
-            mv -f /var/lib/corevpn-ca/ca.key /var/lib/corevpn-ca/ca.key.rejected
-            echo "Warning: /var/lib/corevpn/ca.key was not a plain file; kept as" \
-                 "/var/lib/corevpn-ca/ca.key.rejected" >&2
-        fi
-    else
-        echo "Warning: both /var/lib/corevpn/ca.key and /var/lib/corevpn-ca/ca.key" \
-             "exist; the VPN server can read the first: remove it" >&2
-    fi
-fi
-# ...and the config names it (`setup` keeps this when it rewrites the config)
-if [ -f /var/lib/corevpn-ca/ca.key ] && [ -f /etc/corevpn/config.toml ] \
-    && ! grep -q '^[[:space:]]*ca_key[[:space:]]*=' /etc/corevpn/config.toml; then
-    if grep -q '^\[security\][[:space:]]*$' /etc/corevpn/config.toml; then
-        sed -i 's|^\[security\][[:space:]]*$|[security]\nca_key = "/var/lib/corevpn-ca/ca.key"|' \
-            /etc/corevpn/config.toml
-    else
-        printf '\n[security]\nca_key = "/var/lib/corevpn-ca/ca.key"\n' >> /etc/corevpn/config.toml
-    fi
-fi
+# Keep the CA private key where only the web UI's user can open it, out of
+# the VPN server's reach (moves a key from an older install; idempotent)
+/usr/lib/corevpn/isolate-ca-key /etc/corevpn/config.toml || true
 
 # Create environment file if missing
 if [ ! -f %{_sysconfdir}/corevpn/environment ]; then
@@ -178,7 +150,9 @@ echo ""
 %dir %attr(0750,root,corevpn) %{_sysconfdir}/corevpn
 %config(noreplace) %attr(0644,root,corevpn) %{_sysconfdir}/corevpn/config.toml.example
 %config(noreplace) %attr(0600,root,root) %{_sysconfdir}/corevpn/environment.example
-%dir %attr(0750,corevpn,corevpn) %{_sharedstatedir}/corevpn
+%{_prefix}/lib/corevpn/isolate-ca-key
+# Group-writable: the web UI (corevpn-web) updates the revocation list here
+%dir %attr(0770,corevpn,corevpn) %{_sharedstatedir}/corevpn
 %dir %attr(0750,corevpn,corevpn) %{_localstatedir}/log/corevpn
 
 %files cli

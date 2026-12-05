@@ -768,7 +768,13 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
 
     // Drop privileges after binding and TUN creation (if running as root)
     drop_privileges(&server.config)?;
-    warn_if_ca_key_readable(&server.config.ca_key_path());
+    // (also a key left in the data directory after it was moved elsewhere)
+    let ca_key = server.config.ca_key_path();
+    let leftover = server.config.data_dir().join("ca.key");
+    warn_if_ca_key_readable(&ca_key);
+    if leftover != ca_key {
+        warn_if_ca_key_readable(&leftover);
+    }
     if server.config.security.tls_auth {
         share_ta_key(&server.config.ta_key_path());
     }
@@ -3284,8 +3290,9 @@ fn warn_if_ca_key_readable(ca_key: &Path) -> bool {
 /// Make the tls-auth key readable by its group (the service group, which
 /// the web UI's user is in: it puts the key in client configs). Every
 /// client holds this key anyway. Only a regular file this process owns is
-/// changed, through its descriptor (no symlink is followed). Returns
-/// whether the key is now group-readable.
+/// changed, through its descriptor (no symlink is followed); others (e.g. a
+/// read-only Kubernetes Secret) are left alone. Returns whether the key is
+/// now group-readable.
 #[cfg(unix)]
 fn share_ta_key(ta_key: &Path) -> bool {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -3303,12 +3310,17 @@ fn share_ta_key(ta_key: &Path) -> bool {
     let Ok(meta) = file.metadata() else {
         return false;
     };
+    use std::os::unix::fs::MetadataExt;
     let mode = meta.permissions().mode() & 0o7777;
     if !meta.file_type().is_file() {
         return false;
     }
     if mode & 0o040 != 0 {
         return true;
+    }
+    if meta.uid() != nix::unistd::geteuid().as_raw() {
+        debug!("Not sharing {}: not this process's file", ta_key.display());
+        return false;
     }
     match file.set_permissions(std::fs::Permissions::from_mode(mode | 0o040)) {
         Ok(()) => true,

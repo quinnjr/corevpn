@@ -133,7 +133,9 @@ spec:
             secretName: corevpn-pki
             defaultMode: 0400
             # Everything but ca.key: only the web UI issues certificates, so
-            # a compromised VPN server cannot
+            # a compromised VPN server cannot. Optional: a listed key the
+            # Secret lacks (e.g. ta.key) is skipped instead of failing the mount.
+            optional: true
             items:
               - key: ca.crt
                 path: ca.crt
@@ -141,7 +143,6 @@ spec:
                 path: server.crt
               - key: server.key
                 path: server.key
-              # (remove if the Secret has no ta.key: security.tls_auth off)
               - key: ta.key
                 path: ta.key
         - name: dev-net

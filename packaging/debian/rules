@@ -19,6 +19,9 @@ override_dh_auto_install:
 	install -D -m 0644 packaging/systemd/corevpn-server@.service $(CURDIR)/debian/corevpn-server/lib/systemd/system/corevpn-server@.service
 	install -D -m 0644 packaging/systemd/corevpn-web.service $(CURDIR)/debian/corevpn-server/lib/systemd/system/corevpn-web.service
 
+	# Install the CA key isolation helper (run by postinst)
+	install -D -m 0755 packaging/scripts/isolate-ca-key.sh $(CURDIR)/debian/corevpn-server/usr/lib/corevpn/isolate-ca-key
+
 	# Install default configuration
 	install -D -m 0644 packaging/config/config.toml.example $(CURDIR)/debian/corevpn-server/etc/corevpn/config.toml.example
 	install -D -m 0640 packaging/config/environment.example $(CURDIR)/debian/corevpn-server/etc/corevpn/environment.example

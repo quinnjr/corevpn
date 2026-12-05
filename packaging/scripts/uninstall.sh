@@ -60,6 +60,7 @@ fi
 echo "Removing binaries..."
 rm -f "${PREFIX}/bin/corevpn-server"
 rm -f "${PREFIX}/bin/corevpn-cli"
+rm -rf "${PREFIX}/lib/corevpn"
 
 # Remove systemd units
 echo "Removing systemd units..."

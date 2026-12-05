@@ -126,7 +126,9 @@ spec:
             secretName: {{ include "corevpn.pkiSecretName" . }}
             defaultMode: 0400
             # Everything but ca.key: only the web UI issues certificates, so
-            # a compromised VPN server cannot
+            # a compromised VPN server cannot. Optional: a listed key the
+            # Secret lacks (e.g. ta.key) is skipped instead of failing the mount.
+            optional: true
             items:
               - key: ca.crt
                 path: ca.crt

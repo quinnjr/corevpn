@@ -505,11 +505,6 @@ pub fn initialize_pki_with_ca_key(
     )
     .map_err(|e| ConfigError::ValidationError(e.to_string()))?;
 
-    // Save CA cert and key
-    write_service_public_file(&data_dir.join("ca.crt"), ca.certificate_pem())?;
-    // Private keys are readable by their owner only
-    write_service_private_file(ca_key, ca.private_key_pem())?;
-
     // Generate server certificate
     let server_cert = ca
         .issue_server_certificate(
@@ -519,6 +514,12 @@ pub fn initialize_pki_with_ca_key(
             365, // 1 year
         )
         .map_err(|e| ConfigError::ValidationError(e.to_string()))?;
+
+    // Save the CA key first: it may live elsewhere (and fail there), and
+    // nothing in the data directory is replaced until it is in place.
+    // Private keys are readable by their owner only.
+    write_service_private_file(ca_key, ca.private_key_pem())?;
+    write_service_public_file(&data_dir.join("ca.crt"), ca.certificate_pem())?;
 
     // Save server cert and key
     write_service_public_file(&data_dir.join("server.crt"), &server_cert.cert_pem)?;
@@ -560,6 +561,27 @@ mod tests {
         assert_eq!(mode(&ca_key), 0o600);
         assert_eq!(mode(&data.join("server.key")), 0o600);
         assert_eq!(mode(&data.join("ta.key")), 0o640);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_ca_key_that_cannot_be_written_leaves_the_data_directory_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        let ca_dir = dir.path().join("ca");
+        std::fs::create_dir(&ca_dir).unwrap();
+        std::fs::set_permissions(&ca_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::write(ca_dir.join("probe"), "").is_ok() {
+            return; // root writes anywhere
+        }
+        let result =
+            initialize_pki_with_ca_key(&data, &ca_dir.join("ca.key"), "vpn.example.com", "Org");
+        std::fs::set_permissions(&ca_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        for name in ["ca.crt", "server.crt", "server.key", "ta.key"] {
+            assert!(!data.join(name).exists(), "{name}");
+        }
     }
 
     #[test]

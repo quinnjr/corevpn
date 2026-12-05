@@ -16,9 +16,18 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        if [ -e /var/lib/corevpn/ca.key ] && [ ! -e /var/lib/corevpn-ca/ca.key ]; then
-          mv /var/lib/corevpn/ca.key /var/lib/corevpn-ca/ca.key || exit 1
-          chmod 0600 /var/lib/corevpn-ca/ca.key
+        old=/var/lib/corevpn/ca.key new=/var/lib/corevpn-ca/ca.key
+        if [ -e "$$old" ] || [ -L "$$old" ]; then
+          if [ -e "$$new" ] || [ -L "$$new" ]; then
+            echo "both $$old (corevpn-data) and $$new (corevpn-ca) exist:" \
+                 "keep the one matching ca.crt in corevpn-ca, remove the other" >&2
+            exit 1
+          fi
+          if [ -L "$$old" ] || [ ! -f "$$old" ]; then
+            echo "$$old is not a plain file: replace it with the CA key" >&2
+            exit 1
+          fi
+          mv "$$old" "$$new" && chmod 0600 "$$new" || exit 1
         fi
     volumes:
       - corevpn-data:/var/lib/corevpn

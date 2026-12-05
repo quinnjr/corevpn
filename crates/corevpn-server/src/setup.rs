@@ -203,7 +203,7 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     let config_path = config_dir.join("config.toml");
     let mut config = ServerConfig::default_config(&public_host);
     config.server.data_dir = data_dir.to_path_buf();
-    config.security.ca_key = ServerConfig::configured_ca_key(&config_path);
+    config.security.ca_key = ServerConfig::configured_ca_key(&config_path, data_dir);
     config.apply_ca_key_override(std::env::var_os("COREVPN_CA_KEY"));
 
     print!("  Generating PKI (certificates)... ");
