@@ -1162,7 +1162,7 @@ fn source_is_client_address(packet: &[u8], address: Option<&corevpn_core::VpnAdd
 }
 
 /// Most TLS data buffered for a peer that has not confirmed it receives our
-/// packets (a ClientHello, even with post-quantum key shares, is far less)
+/// packets (the protocol layer accepts no more than this before confirmation)
 const UNCONFIRMED_TLS_LIMIT: usize = 16 * 1024;
 
 /// Most sessions (including successors) whose peer has not yet confirmed it
@@ -1331,7 +1331,7 @@ async fn handle_hard_reset(
     // Bound the sessions spoofed hard resets can create: at the limit the
     // oldest unconfirmed one makes room (a real client confirms within a
     // round trip, so a spoofed flood cannot lock real clients out)
-    {
+    let evicted = {
         let mut map = server.connections.write();
         let unconfirmed: Vec<(SocketAddr, bool, ConnectionId, Instant)> = map
             .iter()
@@ -1352,14 +1352,24 @@ async fn handle_hard_reset(
                     addr
                 );
                 if is_successor {
-                    if let Some(successor) = map.get_mut(&addr).and_then(|c| c.successor.take()) {
-                        server.release_connection(&successor);
-                    }
+                    map.get_mut(&addr)
+                        .and_then(|c| c.successor.take())
+                        .map(|successor| {
+                            server.release_connection(&successor);
+                            *successor
+                        })
                 } else {
-                    remove_connection_if(server, &mut map, &addr, id);
+                    remove_connection_if(server, &mut map, &addr, id)
                 }
+            } else {
+                None
             }
+        } else {
+            None
         }
+    };
+    if let Some(conn) = evicted {
+        log_disconnect(server, &conn, DisconnectReason::SessionTimeout).await;
     }
 
     if as_successor {
@@ -1532,7 +1542,12 @@ async fn handle_control_packet_locked(
                     if buffered + incoming <= UNCONFIRMED_TLS_LIMIT {
                         conn.unconfirmed_tls.extend(records);
                     } else {
-                        debug!("Dropping TLS data from unconfirmed peer {}", peer_addr);
+                        // The protocol layer bounds what it accepts, so this
+                        // is not expected; dropping ACKed data would break
+                        // the TLS stream, so the session ends instead
+                        debug!("Too much TLS data from unconfirmed peer {}", peer_addr);
+                        conn.closing = Some((Instant::now(), DisconnectReason::ProtocolError));
+                        conn.unconfirmed_tls.clear();
                     }
                     ProcessedPacket::None
                 }
@@ -1666,6 +1681,33 @@ async fn handle_control_packet_locked(
                                 | ProtocolState::Rekeying
                         );
                     if should_try_km {
+                        // The certificate was checked for revocation when it
+                        // arrived; check again now (the list may have changed
+                        // while the handshake ran, and the periodic re-check
+                        // only covers sessions whose identity is recorded)
+                        let revoked = tls
+                            .peer_certificates()
+                            .and_then(|certs| certs.into_iter().next())
+                            .and_then(|cert| {
+                                corevpn_crypto::CertificateIdentity::from_der(&cert).ok()
+                            })
+                            .is_none_or(|id| server.revocation.is_identity_revoked(&id));
+                        if revoked {
+                            conn.closing = Some((Instant::now(), DisconnectReason::AuthFailure));
+                            refusal = Some(format!(
+                                "{} presented a certificate revoked during its handshake",
+                                peer_addr
+                            ));
+                            pending_packets.extend(auth_failed_packets(
+                                tls,
+                                &mut conn.protocol,
+                                Some(server_key_method(&server.config.security.cipher)),
+                                "client certificate revoked",
+                            ));
+                            pending_packets.extend(conn.protocol.create_ack_packet());
+                            packets_to_send = pending_packets;
+                            break 'locked;
+                        }
                         let mut key_exchange_done = false;
                         if conn.protocol.state() == ProtocolState::Rekeying {
                             // A renegotiation must authenticate the same
@@ -2910,10 +2952,20 @@ struct OAuthState {
     oauth_base_url: String,
 }
 
-/// Build the OAuth base URL from config.
-///
+/// At most 200 bytes of `text` (cut at a character boundary) for a log line
+fn truncate_for_log(text: &str) -> String {
+    if text.len() <= 200 {
+        return text.to_string();
+    }
+    let mut end = 200;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
 /// Truncate and redact an OAuth error response body for safe logging.
-/// Limits output to 200 chars and replaces values of fields containing
+/// Limits output to 200 bytes and replaces values of fields containing
 /// "token" or "secret" with `[REDACTED]`.
 fn redact_oauth_error(body: &str) -> String {
     // Try to parse as JSON and redact sensitive fields
@@ -2927,22 +2979,15 @@ fn redact_oauth_error(body: &str) -> String {
                 }
             }
         }
-        let redacted = value.to_string();
-        if redacted.len() > 200 {
-            format!("{}...", &redacted[..200])
-        } else {
-            redacted
-        }
+        truncate_for_log(&value.to_string())
     } else {
         // Not JSON — just truncate
-        if body.len() > 200 {
-            format!("{}...", &body[..200])
-        } else {
-            body.to_string()
-        }
+        truncate_for_log(body)
     }
 }
 
+/// Build the OAuth base URL from config.
+///
 /// If `external_url` is set in the OAuth config, use it directly (stripping
 /// any trailing slash).  Otherwise construct from the server's public_host
 /// and the configured oauth_port, always using HTTPS (required by Google
@@ -3852,6 +3897,116 @@ mod revocation_tests {
             tls_sent |= OpCode::from_byte(packet[0]).unwrap() == OpCode::ControlV1;
         }
         assert!(tls_sent, "no TLS data after confirmation");
+    }
+
+    #[test]
+    fn log_truncation_respects_character_boundaries() {
+        let text = format!("{}é{}", "a".repeat(199), "b".repeat(50));
+        assert_eq!(truncate_for_log(&text), format!("{}...", "a".repeat(199)));
+        assert_eq!(truncate_for_log("short"), "short");
+        assert!(redact_oauth_error(&"ü".repeat(300)).ends_with("..."));
+    }
+
+    #[tokio::test]
+    async fn a_client_revoked_during_its_handshake_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, _) =
+            corevpn_config::generator::initialize_pki(dir.path(), "vpn.example.com", "Org")
+                .unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.path().to_path_buf();
+        config.logging.connection_mode = ConnectionLogMode::None;
+        config.security.tls_auth = false;
+        let server = VpnServer::new(config).await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = socket.local_addr().unwrap();
+
+        let mut client = ProtocolSession::new_client(CipherSuite::default());
+        let hard_reset = client.create_hard_reset_client().unwrap();
+        handle_hard_reset(&server, &socket, peer, &hard_reset)
+            .await
+            .unwrap();
+        let client_cert = ca.issue_client_certificate("alice", None, 30).unwrap();
+        let tls_config = corevpn_protocol::create_client_config(
+            load_certs_from_pem(ca.certificate_pem()).unwrap(),
+            Some((
+                load_certs_from_pem(&client_cert.cert_pem).unwrap(),
+                load_key_from_pem(&client_cert.key_pem).unwrap(),
+            )),
+        )
+        .unwrap();
+        // Small records, as OpenSSL-based clients send: the Certificate is
+        // verified packets before the flight's Finished arrives
+        let mut tls_config = (*tls_config).clone();
+        tls_config.max_fragment_size = Some(512);
+        let mut tls = corevpn_protocol::TlsClientHandler::new(
+            std::sync::Arc::new(tls_config),
+            rustls::pki_types::ServerName::try_from("vpn.example.com")
+                .unwrap()
+                .to_owned(),
+        )
+        .unwrap();
+
+        // Run the handshake, holding back the client's latest packet of its
+        // final flight: when nothing moves any more, it is the flight's last
+        let mut held: Option<Bytes> = None;
+        loop {
+            let mut moved = false;
+            while let Some(packet) = next_datagram(&socket).await {
+                moved = true;
+                if let Ok(ProcessedPacket::TlsData(records)) = client.process_packet(&packet) {
+                    tls.process_tls_records(records).unwrap();
+                }
+            }
+            // The client's final flight (after which its handshake is
+            // complete) is the one held back
+            let finishing = tls.is_handshake_complete();
+            let mut out = Vec::new();
+            while let Some(data) = tls.get_outgoing().unwrap() {
+                out.extend(client.create_control_packets(data).unwrap());
+            }
+            out.extend(client.take_queued_control_packets().unwrap());
+            out.extend(client.create_ack_packet());
+            for packet in out {
+                moved = true;
+                let packet =
+                    if finishing && OpCode::from_byte(packet[0]).unwrap() == OpCode::ControlV1 {
+                        match held.replace(packet) {
+                            Some(previous) => previous,
+                            None => continue,
+                        }
+                    } else {
+                        packet
+                    };
+                handle_control_packet(&server, &socket, peer, &packet)
+                    .await
+                    .unwrap();
+            }
+            if !moved {
+                break;
+            }
+        }
+        assert!(tls.is_handshake_complete(), "client handshake finished");
+        assert!(server.connections.read()[&peer].closing.is_none());
+
+        // Revoked (and picked up) before the flight's last packet arrives
+        corevpn_config::RevocationList::update(&server.config.revocation_list_path(), |l| {
+            l.revoke("alice")
+        })
+        .unwrap();
+        assert!(server.revocation.refresh());
+        disconnect_revoked_sessions(&server).await;
+        let refused = handle_control_packet(&server, &socket, peer, &held.unwrap()).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("revoked during its handshake")),
+            "{refused:?}"
+        );
+        let connections = server.connections.read();
+        let conn = &connections[&peer];
+        assert!(conn.closing.is_some(), "revoked client refused");
+        assert!(conn.cert_identity.is_none());
     }
 
     #[tokio::test]

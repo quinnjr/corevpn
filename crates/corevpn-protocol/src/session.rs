@@ -124,8 +124,9 @@ pub struct ProtocolSession {
     /// [`LAME_DUCK_WINDOW`] (packets in flight), then it is dropped
     lame_duck: Option<(KeyId, Instant)>,
     /// Packet IDs to acknowledge on a key a renegotiation replaced (the
-    /// peer still retransmits what it sent on it), with that key
-    stale_acks: Option<(KeyId, Vec<u32>)>,
+    /// peer still retransmits what it sent on it), per key (at most four:
+    /// key IDs other than the current one that can still be in flight)
+    stale_acks: Vec<(KeyId, Vec<u32>)>,
     /// Reliable transport for control channel (one sequence per key, as in
     /// OpenVPN: a renegotiation starts a new one)
     reliable: ReliableTransport,
@@ -161,6 +162,9 @@ pub struct ProtocolSession {
     /// TLS data is sent and nothing is retransmitted on a timer, so a
     /// spoofed source address cannot be flooded (reflection).
     peer_confirmed: bool,
+    /// Control payload bytes delivered in order before the peer was
+    /// confirmed (bounded with what is buffered: see `process_packet`)
+    unconfirmed_received: usize,
 }
 
 impl ProtocolSession {
@@ -180,7 +184,7 @@ impl ProtocolSession {
             pending_data_key: None,
             rekey_started: None,
             lame_duck: None,
-            stale_acks: None,
+            stale_acks: Vec::new(),
             reliable: ReliableTransport::new(config.clone()),
             reliable_config: config,
             tls_reassembler: TlsRecordReassembler::new(65536),
@@ -196,6 +200,7 @@ impl ProtocolSession {
             send_queue: std::collections::VecDeque::new(),
             reliable_opcodes: std::collections::HashMap::new(),
             peer_confirmed: false,
+            unconfirmed_received: 0,
         }
     }
 
@@ -409,14 +414,15 @@ impl ProtocolSession {
                 if let Some(packet_id) = ctrl.message_packet_id {
                     // Until the peer proves it receives our packets (anyone
                     // can spoof its address), hold little: packets within
-                    // one send window, with everything buffered (out of
-                    // order and a partial record) bounded. Others are
-                    // dropped without an ACK; a real peer resends them.
+                    // one send window, and everything received (delivered,
+                    // which the caller holds until confirmation, or
+                    // buffered out of order) bounded. Others are dropped
+                    // without an ACK; a real peer resends them.
                     if !self.peer_confirmed
                         && (packet_id.wrapping_sub(self.reliable.next_expected())
                             >= UNCONFIRMED_WINDOW
-                            || self.reliable.buffered_bytes()
-                                + self.tls_reassembler.buffered()
+                            || self.unconfirmed_received
+                                + self.reliable.buffered_bytes()
                                 + ctrl.payload.len()
                                 > UNCONFIRMED_RECORD_LIMIT)
                     {
@@ -426,6 +432,9 @@ impl ProtocolSession {
                     // more buffered data than the reassembler holds at once
                     let mut records = Vec::new();
                     for data in self.reliable.receive(packet_id, ctrl.payload.clone())? {
+                        if !self.peer_confirmed {
+                            self.unconfirmed_received += data.len();
+                        }
                         self.tls_reassembler.add(&data)?;
                         records.extend(self.tls_reassembler.extract_records());
                     }
@@ -667,10 +676,21 @@ impl ProtocolSession {
     /// Acknowledge a packet on a key other than the current one (with that
     /// key's ID), at the next ACK opportunity
     fn queue_stale_ack(&mut self, key: KeyId, packet_id: u32) {
-        let acks = match &mut self.stale_acks {
-            Some((queued, acks)) if *queued == key => acks,
-            other => &mut other.insert((key, Vec::new())).1,
+        let index = match self
+            .stale_acks
+            .iter()
+            .position(|(queued, _)| *queued == key)
+        {
+            Some(index) => index,
+            None => {
+                if self.stale_acks.len() >= 4 {
+                    return;
+                }
+                self.stale_acks.push((key, Vec::new()));
+                self.stale_acks.len() - 1
+            }
         };
+        let acks = &mut self.stale_acks[index].1;
         if !acks.contains(&packet_id) && acks.len() < ReliableTransport::MAX_ACKS_PER_PACKET {
             acks.push(packet_id);
         }
@@ -682,7 +702,10 @@ impl ProtocolSession {
         let mut acks = self.reliable.get_acks();
         if acks.is_empty() {
             // Then any ACKs owed on a replaced key
-            let (key, stale) = self.stale_acks.take()?;
+            if self.stale_acks.is_empty() {
+                return None;
+            }
+            let (key, stale) = self.stale_acks.remove(0);
             key_id = key;
             acks = stale;
         }
@@ -885,7 +908,7 @@ impl ProtocolSession {
 
     /// Check if we should send an ACK
     pub fn should_send_ack(&self) -> bool {
-        self.reliable.should_send_ack() || self.stale_acks.is_some()
+        self.reliable.should_send_ack() || !self.stale_acks.is_empty()
     }
 
     /// Get next timeout
@@ -967,9 +990,10 @@ impl ProtocolSession {
 /// default transition window)
 pub const LAME_DUCK_WINDOW: Duration = Duration::from_secs(60);
 
-/// Most partial TLS record data held for a peer that has not yet confirmed
-/// it receives our packets (a ClientHello, even with post-quantum key
-/// shares, is far smaller)
+/// Most control data accepted from a peer that has not yet confirmed it
+/// receives our packets (a ClientHello, even with post-quantum key shares,
+/// is far smaller). Callers holding its TLS records until confirmation
+/// never hold more than this.
 const UNCONFIRMED_RECORD_LIMIT: usize = 16 * 1024;
 
 /// Packets ahead of the next expected one accepted from an unconfirmed peer
@@ -1178,6 +1202,66 @@ mod tests {
         assert!(server.create_ack_packet().is_none());
     }
 
+    /// A ControlV1 packet from `client` with `len` bytes of payload
+    fn control_packet(client: &ProtocolSession, packet_id: u32, len: usize) -> Bytes {
+        Packet::Control(crate::packet::ControlPacketData {
+            header: crate::PacketHeader {
+                opcode: OpCode::ControlV1,
+                key_id: KeyId::default(),
+                session_id: Some(*client.local_session_id()),
+                hmac: None,
+                packet_id: None,
+                timestamp: None,
+            },
+            remote_session_id: None,
+            acks: Vec::new(),
+            message_packet_id: Some(packet_id),
+            payload: Bytes::from(vec![0x17; len]),
+        })
+        .serialize()
+        .freeze()
+    }
+
+    #[test]
+    fn unconfirmed_peers_cannot_send_much_in_order() {
+        let mut client = ProtocolSession::new_client(CipherSuite::default());
+        let mut server = ProtocolSession::new_server(CipherSuite::default());
+        server
+            .process_packet(&client.create_hard_reset_client().unwrap())
+            .unwrap();
+        let mut accepted = 0;
+        for _ in 0..20 {
+            let id = server.reliable.next_expected();
+            server
+                .process_packet(&control_packet(&client, id, 2000))
+                .unwrap();
+            if server.reliable.next_expected() == id {
+                // Refused: not ACKed, so a real peer resends it
+                assert!(!server.reliable.get_acks().contains(&id));
+                break;
+            }
+            accepted += 2000;
+        }
+        assert!(accepted <= UNCONFIRMED_RECORD_LIMIT);
+        assert!(accepted + 2000 > UNCONFIRMED_RECORD_LIMIT);
+    }
+
+    #[test]
+    fn stale_acks_are_kept_per_key() {
+        let (_, mut session) = established_pair();
+        while session.create_ack_packet().is_some() {}
+        session.queue_stale_ack(KeyId(1), 5);
+        session.queue_stale_ack(KeyId(2), 7);
+        let mut sent = Vec::new();
+        while let Some(packet) = session.create_ack_packet() {
+            match Packet::parse(&packet, false).unwrap() {
+                Packet::Control(ack) => sent.push((ack.header.key_id, ack.acks)),
+                _ => panic!("expected an ACK"),
+            }
+        }
+        assert_eq!(sent, vec![(KeyId(1), vec![5]), (KeyId(2), vec![7])]);
+    }
+
     #[test]
     fn unconfirmed_peers_cannot_fill_the_reorder_buffer() {
         let mut client = ProtocolSession::new_client(CipherSuite::default());
@@ -1186,24 +1270,7 @@ mod tests {
             .process_packet(&client.create_hard_reset_client().unwrap())
             .unwrap();
         assert!(!server.peer_confirmed());
-        let control = |packet_id: u32| {
-            Packet::Control(crate::packet::ControlPacketData {
-                header: crate::PacketHeader {
-                    opcode: OpCode::ControlV1,
-                    key_id: KeyId::default(),
-                    session_id: Some(*client.local_session_id()),
-                    hmac: None,
-                    packet_id: None,
-                    timestamp: None,
-                },
-                remote_session_id: None,
-                acks: Vec::new(),
-                message_packet_id: Some(packet_id),
-                payload: Bytes::from(vec![0x17; 1000]),
-            })
-            .serialize()
-            .freeze()
-        };
+        let control = |packet_id: u32| control_packet(&client, packet_id, 1000);
         let ahead = server.reliable.next_expected() + UNCONFIRMED_WINDOW;
         assert!(matches!(
             server.process_packet(&control(ahead)).unwrap(),
