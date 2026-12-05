@@ -197,9 +197,13 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(&config_dir).context("Failed to create config directory")?;
     std::fs::create_dir_all(data_dir).context("Failed to create data directory")?;
 
-    // Build config (the CA key goes where COREVPN_CA_KEY says, if set)
+    // Build config. The CA key goes where COREVPN_CA_KEY says, else where
+    // the config being replaced put it (e.g. the packaged
+    // /var/lib/corevpn-ca, which only the web UI's user can read).
+    let config_path = config_dir.join("config.toml");
     let mut config = ServerConfig::default_config(&public_host);
     config.server.data_dir = data_dir.to_path_buf();
+    config.security.ca_key = ServerConfig::configured_ca_key(&config_path);
     config.apply_ca_key_override(std::env::var_os("COREVPN_CA_KEY"));
 
     print!("  Generating PKI (certificates)... ");
@@ -223,7 +227,6 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     // Save config
     print!("  Saving configuration... ");
     io::stdout().flush()?;
-    let config_path = config_dir.join("config.toml");
     config
         .save(&config_path)
         .context("Failed to save configuration")?;

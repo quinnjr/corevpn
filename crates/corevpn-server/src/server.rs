@@ -769,6 +769,9 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
     // Drop privileges after binding and TUN creation (if running as root)
     drop_privileges(&server.config)?;
     warn_if_ca_key_readable(&server.config.ca_key_path());
+    if server.config.security.tls_auth {
+        share_ta_key(&server.config.ta_key_path());
+    }
 
     info!("Server ready, waiting for connections...");
 
@@ -3269,13 +3272,61 @@ fn warn_if_ca_key_readable(ca_key: &Path) -> bool {
     if readable {
         warn!(
             "The VPN server can read the CA private key {}: only issuing (the web UI, \
-             `corevpn-server client`) needs it. Keep it out of the server's reach: \
-             owned by the web UI's user (the packaged services do this), or set \
-             security.ca_key / COREVPN_CA_KEY to a path the server cannot access.",
+             `corevpn-server client`) needs it. Move it out of the server's reach and \
+             point security.ca_key (or COREVPN_CA_KEY) at it: a directory only the web \
+             UI's user can open (the packages use /var/lib/corevpn-ca).",
             ca_key.display()
         );
     }
     readable
+}
+
+/// Make the tls-auth key readable by its group (the service group, which
+/// the web UI's user is in: it puts the key in client configs). Every
+/// client holds this key anyway. Only a regular file this process owns is
+/// changed, through its descriptor (no symlink is followed). Returns
+/// whether the key is now group-readable.
+#[cfg(unix)]
+fn share_ta_key(ta_key: &Path) -> bool {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(ta_key)
+    {
+        Ok(file) => file,
+        Err(e) => {
+            debug!("Not sharing {}: {}", ta_key.display(), e);
+            return false;
+        }
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let mode = meta.permissions().mode() & 0o7777;
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    if mode & 0o040 != 0 {
+        return true;
+    }
+    match file.set_permissions(std::fs::Permissions::from_mode(mode | 0o040)) {
+        Ok(()) => true,
+        Err(e) => {
+            warn!(
+                "Could not make {} readable by its group (the web UI cannot put it in \
+                 client configs): {}",
+                ta_key.display(),
+                e
+            );
+            false
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn share_ta_key(_ta_key: &Path) -> bool {
+    false
 }
 
 /// Drop privileges after binding privileged ports
@@ -5058,6 +5109,30 @@ mod revocation_tests {
         .unwrap();
         assert_eq!(list.revoked.len(), 1);
         assert_eq!(list.revoked[0].revoked_through_generation, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_ta_key_is_shared_with_its_group_without_following_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let key = dir.path().join("ta.key");
+        assert!(!share_ta_key(&key), "absent");
+        std::fs::write(&key, "key").unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(share_ta_key(&key));
+        assert_eq!(mode(&key), 0o640);
+        assert!(share_ta_key(&key), "already shared");
+        assert_eq!(mode(&key), 0o640);
+
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "x").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(!share_ta_key(&link));
+        assert_eq!(mode(&victim), 0o600, "a symlink's target is untouched");
     }
 
     #[test]

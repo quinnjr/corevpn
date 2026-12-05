@@ -217,7 +217,13 @@ async fn create_client(
     };
 
     // Load tls-auth key
-    let ta_key = state.config.client_ta_key();
+    let ta_key = match state.config.client_ta_key() {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!("Failed to read tls-auth key: {}", e);
+            return error_response(500, "Failed to read tls-auth key");
+        }
+    };
 
     // Generate config
     let config = (*state.config).clone();
@@ -283,7 +289,13 @@ async fn download_client_config(
         }
     };
 
-    let ta_key = state.config.client_ta_key();
+    let ta_key = match state.config.client_ta_key() {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!("Failed to read tls-auth key: {}", e);
+            return error_response(500, "Failed to read tls-auth key");
+        }
+    };
 
     let config = (*state.config).clone();
     let generator = ConfigGenerator::new(config, ca, ta_key);
@@ -423,7 +435,13 @@ async fn download_client_config_mobile(
         }
     };
 
-    let ta_key = state.config.client_ta_key();
+    let ta_key = match state.config.client_ta_key() {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!("Failed to read tls-auth key: {}", e);
+            return error_response(500, "Failed to read tls-auth key");
+        }
+    };
 
     let config = (*state.config).clone();
     let generator = ConfigGenerator::new(config, ca, ta_key);
@@ -513,7 +531,13 @@ async fn quick_generate_download(
         }
     };
 
-    let ta_key = state.config.client_ta_key();
+    let ta_key = match state.config.client_ta_key() {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!("Failed to read tls-auth key: {}", e);
+            return error_response(500, "Failed to read tls-auth key");
+        }
+    };
 
     let config = (*state.config).clone();
     let generator = ConfigGenerator::new(config, ca, ta_key);

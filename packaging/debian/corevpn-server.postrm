@@ -8,6 +8,11 @@ case "$1" in
             deluser --quiet --system corevpn || true
         fi
 
+        # The web UI's user (before its primary group, corevpn)
+        if getent passwd corevpn-web >/dev/null; then
+            deluser --quiet --system corevpn-web || true
+        fi
+
         if getent group corevpn >/dev/null; then
             delgroup --quiet --system corevpn || true
         fi
@@ -20,7 +25,7 @@ case "$1" in
         echo "  /etc/corevpn (configuration)"
         echo ""
         echo "To completely remove, run:"
-        echo "  rm -rf /var/lib/corevpn /var/log/corevpn /etc/corevpn"
+        echo "  rm -rf /var/lib/corevpn /var/lib/corevpn-ca /var/log/corevpn /etc/corevpn"
         echo ""
         ;;
 

@@ -33,6 +33,8 @@ DeviceAllow=/dev/net/tun rw
 
 # Writable directories
 ReadWritePaths=/var/lib/corevpn /var/log/corevpn /run/corevpn
+# The CA private key's directory (the web UI's alone): the server never needs it
+InaccessiblePaths=-/var/lib/corevpn-ca
 
 # Environment and configuration
 Environment=RUST_LOG=info
@@ -56,11 +58,6 @@ LogsDirectoryMode=0750
 ConfigurationDirectory=corevpn
 
 # Execution
-# Before the server starts (as root, '+'): give the CA private key to the
-# web UI's user, so the VPN server cannot read it, and let the web UI
-# (in the corevpn group) read ta.key. Only plain, singly-linked files.
-ExecStartPre=-+/usr/bin/find /var/lib/corevpn -maxdepth 1 -name ca.key -type f -links 1 ! -user corevpn-web -exec chown -h corevpn-web:corevpn {} + -exec chmod 0600 {} +
-ExecStartPre=-+/usr/bin/find /var/lib/corevpn -maxdepth 1 -name ta.key -type f -links 1 -exec chmod 0640 {} +
 ExecStart=/usr/bin/corevpn-server run --config /etc/corevpn/config.toml
 ExecReload=/bin/kill -HUP $MAINPID
 

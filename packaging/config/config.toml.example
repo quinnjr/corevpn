@@ -54,10 +54,11 @@ cipher = "chacha20-poly1305"
 # revocation_list = "/var/lib/corevpn/revoked-clients.json"
 
 # CA private key (default: ca.key in data_dir). Only issuing (the web UI and
-# `corevpn-server client`) needs it; keep it where the VPN server cannot read
-# it. The packaged services make it the web UI user's (corevpn-web). Also
-# settable with COREVPN_CA_KEY.
-# ca_key = "/var/lib/corevpn-ca/ca.key"
+# `corevpn-server client`) needs it, so it lives where the VPN server cannot
+# read it: the packages create this directory for the web UI's user
+# (corevpn-web, mode 0700), and `setup` keeps this setting. Also settable
+# with COREVPN_CA_KEY.
+ca_key = "/var/lib/corevpn-ca/ca.key"
 
 # Minimum TLS version
 tls_min_version = "1.3"

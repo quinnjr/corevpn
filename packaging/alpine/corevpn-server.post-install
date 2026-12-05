@@ -14,6 +14,41 @@ if [ ! -f /etc/corevpn/config.toml ]; then
     chown root:corevpn /etc/corevpn/config.toml
 fi
 
+# The CA private key lives where only the web UI's user can open it, in a
+# directory the VPN server (which never needs it) cannot write. A key from
+# an older install is moved there: renamed first (never following a link),
+# then checked where the server can no longer change it.
+install -d -m 0700 -o corevpn-web -g corevpn /var/lib/corevpn-ca
+chown corevpn-web:corevpn /var/lib/corevpn-ca
+chmod 0700 /var/lib/corevpn-ca
+if [ -e /var/lib/corevpn/ca.key ] || [ -L /var/lib/corevpn/ca.key ]; then
+    if [ ! -e /var/lib/corevpn-ca/ca.key ]; then
+        mv -f /var/lib/corevpn/ca.key /var/lib/corevpn-ca/ca.key
+        if [ ! -L /var/lib/corevpn-ca/ca.key ] && [ -f /var/lib/corevpn-ca/ca.key ] \
+            && [ "$(stat -c %h /var/lib/corevpn-ca/ca.key)" = 1 ]; then
+            chown corevpn-web:corevpn /var/lib/corevpn-ca/ca.key
+            chmod 0600 /var/lib/corevpn-ca/ca.key
+        else
+            mv -f /var/lib/corevpn-ca/ca.key /var/lib/corevpn-ca/ca.key.rejected
+            echo "Warning: /var/lib/corevpn/ca.key was not a plain file; kept as" \
+                 "/var/lib/corevpn-ca/ca.key.rejected" >&2
+        fi
+    else
+        echo "Warning: both /var/lib/corevpn/ca.key and /var/lib/corevpn-ca/ca.key" \
+             "exist; the VPN server can read the first: remove it" >&2
+    fi
+fi
+# ...and the config names it (`setup` keeps this when it rewrites the config)
+if [ -f /var/lib/corevpn-ca/ca.key ] && [ -f /etc/corevpn/config.toml ] \
+    && ! grep -q '^[[:space:]]*ca_key[[:space:]]*=' /etc/corevpn/config.toml; then
+    if grep -q '^\[security\][[:space:]]*$' /etc/corevpn/config.toml; then
+        sed -i 's|^\[security\][[:space:]]*$|[security]\nca_key = "/var/lib/corevpn-ca/ca.key"|' \
+            /etc/corevpn/config.toml
+    else
+        printf '\n[security]\nca_key = "/var/lib/corevpn-ca/ca.key"\n' >> /etc/corevpn/config.toml
+    fi
+fi
+
 # Load TUN module
 modprobe tun 2>/dev/null || true
 

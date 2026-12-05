@@ -264,7 +264,9 @@ fn generate_client_config(
     let ca = CertificateAuthority::from_pem(&ca_cert, &ca_key).context("Failed to load CA")?;
 
     // Load tls-auth key if exists
-    let ta_key = config.client_ta_key();
+    let ta_key = config
+        .client_ta_key()
+        .context("Failed to read tls-auth key")?;
 
     // Generate config
     let generator = ConfigGenerator::new(config.clone(), ca, ta_key);

@@ -1094,11 +1094,27 @@ impl ServerConfig {
     /// The tls-auth key to put in client configs: only while the server
     /// uses tls-auth (`security.tls_auth`). A client wrapping its packets
     /// in tls-auth cannot talk to a server that does not.
-    pub fn client_ta_key(&self) -> Option<String> {
+    /// A missing key is `None`; one that exists but cannot be read (e.g.
+    /// not readable by the web UI's user) is an error, so no config is
+    /// issued that its client could not connect with.
+    pub fn client_ta_key(&self) -> std::io::Result<Option<String>> {
         if !self.security.tls_auth {
-            return None;
+            return Ok(None);
         }
-        std::fs::read_to_string(self.ta_key_path()).ok()
+        match std::fs::read_to_string(self.ta_key_path()) {
+            Ok(key) => Ok(Some(key)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `security.ca_key` of the config file at `path`, if it exists and
+    /// sets one (read leniently: e.g. an example config `setup` replaces)
+    pub fn configured_ca_key(path: &Path) -> Option<PathBuf> {
+        let content = std::fs::read_to_string(path).ok()?;
+        let value: toml::Value = toml::from_str(&content).ok()?;
+        let key = value.get("security")?.get("ca_key")?.as_str()?;
+        (!key.is_empty()).then(|| PathBuf::from(key))
     }
 
     /// Get DH parameters path (for compatibility)
@@ -1129,6 +1145,26 @@ where
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_existing_config_names_its_ca_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(ServerConfig::configured_ca_key(&path), None, "absent");
+        std::fs::write(&path, "[server]\npublic_host = \"x\"\n").unwrap();
+        assert_eq!(ServerConfig::configured_ca_key(&path), None, "unset");
+        std::fs::write(&path, "[security]\nca_key = \"\"\n").unwrap();
+        assert_eq!(ServerConfig::configured_ca_key(&path), None, "empty");
+        std::fs::write(
+            &path,
+            "[security]\nca_key = \"/var/lib/corevpn-ca/ca.key\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ServerConfig::configured_ca_key(&path),
+            Some(PathBuf::from("/var/lib/corevpn-ca/ca.key"))
+        );
+    }
 
     #[test]
     fn ca_key_location() {

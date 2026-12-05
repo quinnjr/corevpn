@@ -10,9 +10,10 @@ command_args="web --config ${COREVPN_CONFIG:-/etc/corevpn/config.toml} --listen 
 command_user="${COREVPN_WEB_USER:-corevpn-web}:${COREVPN_GROUP:-corevpn}"
 command_background=true
 
-pidfile="/run/corevpn/corevpn-web.pid"
-output_log="/var/log/corevpn/web.log"
-error_log="/var/log/corevpn/web.err"
+# Its own directories, writable by its user
+pidfile="/run/corevpn-web/corevpn-web.pid"
+output_log="/var/log/corevpn-web/web.log"
+error_log="/var/log/corevpn-web/web.err"
 
 # Additional options
 extra_started_commands="reload"
@@ -24,9 +25,8 @@ depend() {
 
 start_pre() {
     # Create necessary directories
-    # The server's directories (it creates them first: `need corevpn-server`)
-    checkpath -d -m 0750 -o corevpn:${COREVPN_GROUP:-corevpn} /run/corevpn
-    checkpath -d -m 0770 -o corevpn:${COREVPN_GROUP:-corevpn} /var/log/corevpn
+    checkpath -d -m 0750 -o ${command_user} /run/corevpn-web
+    checkpath -d -m 0750 -o ${command_user} /var/log/corevpn-web
 
     # Check for admin password
     if [ -z "${COREVPN_ADMIN_PASSWORD}" ]; then

@@ -134,8 +134,10 @@ spec:
                 path: server.crt
               - key: server.key
                 path: server.key
+              {{- if or .Values.security.tlsAuth .Values.security.tlsCrypt }}
               - key: ta.key
                 path: ta.key
+              {{- end }}
         {{- if .Values.revocation.persistence.enabled }}
         - name: revocation
           persistentVolumeClaim:

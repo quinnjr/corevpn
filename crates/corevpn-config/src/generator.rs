@@ -474,7 +474,9 @@ pub fn initialize_pki(
 
 /// Like [`initialize_pki`], with the CA's private key written to `ca_key`
 /// (e.g. outside the VPN server's reach; see `security.ca_key`). A new
-/// key file is given its directory's owner.
+/// key file is given its directory's owner. That directory must exist
+/// (unless it is `data_dir`): created here it would be the caller's, e.g.
+/// root's, and the user that issues certificates could not read the key.
 pub fn initialize_pki_with_ca_key(
     data_dir: &Path,
     ca_key: &Path,
@@ -486,7 +488,13 @@ pub fn initialize_pki_with_ca_key(
     // Create data directory
     fs::create_dir_all(data_dir)?;
     if let Some(dir) = ca_key.parent().filter(|d| !d.as_os_str().is_empty()) {
-        fs::create_dir_all(dir)?;
+        if !dir.is_dir() {
+            return Err(ConfigError::ValidationError(format!(
+                "The CA key's directory {} does not exist: create it, owned by the \
+                 user that issues certificates (e.g. the web UI's) and mode 0700",
+                dir.display()
+            )));
+        }
     }
 
     // Generate CA
@@ -538,6 +546,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let data = dir.path().join("data");
         let ca_key = dir.path().join("ca").join("ca.key");
+        // Its directory is not created (it would be the caller's)
+        assert!(initialize_pki_with_ca_key(&data, &ca_key, "vpn.example.com", "Org").is_err());
+        assert!(!ca_key.parent().unwrap().exists());
+        std::fs::create_dir(ca_key.parent().unwrap()).unwrap();
         initialize_pki_with_ca_key(&data, &ca_key, "vpn.example.com", "Test Org").unwrap();
         assert!(ca_key.exists());
         assert!(
@@ -791,9 +803,15 @@ mod tests {
         config.server.data_dir = dir.path().to_path_buf();
         assert!(config.ta_key_path().exists());
         config.security.tls_auth = true;
-        assert!(config.client_ta_key().is_some());
+        assert!(config.client_ta_key().unwrap().is_some());
         config.security.tls_auth = false;
-        assert!(config.client_ta_key().is_none());
+        assert!(config.client_ta_key().unwrap().is_none());
+        config.security.tls_auth = true;
+        std::fs::remove_file(config.ta_key_path()).unwrap();
+        assert!(config.client_ta_key().unwrap().is_none(), "absent");
+        // An unreadable key is an error, not a config without tls-auth
+        std::fs::create_dir(config.ta_key_path()).unwrap();
+        assert!(config.client_ta_key().is_err());
     }
 
     #[test]

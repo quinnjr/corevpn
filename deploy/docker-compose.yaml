@@ -4,6 +4,26 @@
 version: '3.8'
 
 services:
+  # Moves the CA private key out of the server's volume (corevpn-data) into
+  # the web UI's alone (corevpn-ca), once, before either starts: e.g. a key
+  # an older version or `setup` left there
+  corevpn-ca-init:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: corevpn:latest
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        if [ -e /var/lib/corevpn/ca.key ] && [ ! -e /var/lib/corevpn-ca/ca.key ]; then
+          mv /var/lib/corevpn/ca.key /var/lib/corevpn-ca/ca.key || exit 1
+          chmod 0600 /var/lib/corevpn-ca/ca.key
+        fi
+    volumes:
+      - corevpn-data:/var/lib/corevpn
+      - corevpn-ca:/var/lib/corevpn-ca
+
   corevpn-server:
     build:
       context: ..
@@ -43,6 +63,10 @@ services:
 
     command: ["run", "--config", "/etc/corevpn/config.toml"]
 
+    depends_on:
+      corevpn-ca-init:
+        condition: service_completed_successfully
+
     healthcheck:
       test: ["CMD", "pgrep", "corevpn-server"]
       interval: 30s
@@ -77,7 +101,10 @@ services:
     command: ["web", "--config", "/etc/corevpn/config.toml", "--listen", "0.0.0.0:8080"]
 
     depends_on:
-      - corevpn-server
+      corevpn-server:
+        condition: service_started
+      corevpn-ca-init:
+        condition: service_completed_successfully
 
     healthcheck:
       test: ["CMD", "wget", "-q", "-O-", "http://localhost:8080/health"]

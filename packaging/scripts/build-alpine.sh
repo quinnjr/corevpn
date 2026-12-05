@@ -32,6 +32,7 @@ cp "${PROJECT_ROOT}/packaging/alpine/"*.initd "${BUILD_DIR}/"
 cp "${PROJECT_ROOT}/packaging/alpine/"*.confd "${BUILD_DIR}/"
 cp "${PROJECT_ROOT}/packaging/alpine/"*.pre-install "${BUILD_DIR}/" 2>/dev/null || true
 cp "${PROJECT_ROOT}/packaging/alpine/"*.post-install "${BUILD_DIR}/" 2>/dev/null || true
+cp "${PROJECT_ROOT}/packaging/alpine/"*.post-upgrade "${BUILD_DIR}/" 2>/dev/null || true
 cp "${PROJECT_ROOT}/packaging/alpine/"*.pre-deinstall "${BUILD_DIR}/" 2>/dev/null || true
 
 # Update version in APKBUILD
