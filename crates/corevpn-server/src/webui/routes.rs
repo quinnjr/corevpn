@@ -34,12 +34,12 @@ pub fn create_router(state: WebUiState) -> Router {
         .route("/admin/clients/", get(clients_list))
         .route("/admin/clients/new", get(new_client_form))
         .route("/admin/clients", post(create_client))
-        .route("/admin/clients/:id/download", get(download_client_config))
+        .route("/admin/clients/{id}/download", get(download_client_config))
         .route(
-            "/admin/clients/:id/download/mobile",
+            "/admin/clients/{id}/download/mobile",
             get(download_client_config_mobile),
         )
-        .route("/admin/clients/:id/revoke", post(revoke_client))
+        .route("/admin/clients/{id}/revoke", post(revoke_client))
         .route("/admin/clients/revoke", post(revoke_client_by_name))
         .route("/admin/clients/quick-generate", get(quick_generate_form))
         .route(
@@ -49,7 +49,7 @@ pub fn create_router(state: WebUiState) -> Router {
         // Sessions
         .route("/admin/sessions", get(sessions_list))
         .route("/admin/sessions/", get(sessions_list))
-        .route("/admin/sessions/:id/disconnect", post(disconnect_session))
+        .route("/admin/sessions/{id}/disconnect", post(disconnect_session))
         .route(
             "/admin/sessions/disconnect-all",
             post(disconnect_all_sessions),
@@ -844,6 +844,15 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_router_builds() {
+        // axum rejects malformed routes (e.g. 0.7-style `:id` captures) by
+        // panicking when the router is built, i.e. at web UI startup
+        let config = corevpn_config::ServerConfig::default_config("vpn.example.com");
+        let sessions = corevpn_core::SessionManager::new(8, chrono::Duration::hours(1));
+        let _ = super::create_router(super::WebUiState::new(config, sessions));
+    }
+
     #[test]
     fn the_clients_page_offers_revocation() {
         let page = super::templates::clients_list(&[], "token<1>", None);

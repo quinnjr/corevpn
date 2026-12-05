@@ -230,7 +230,7 @@ impl GeneratedConfig {
 
 /// Write a file only its owner can read (it holds a private key): created
 /// with mode 0600, and an existing file is restricted before it is written
-pub fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+pub fn write_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -245,7 +245,7 @@ pub fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    file.write_all(content)?;
+    file.write_all(content.as_ref())?;
     file.sync_all()
 }
 
@@ -270,7 +270,8 @@ pub fn initialize_pki(
 
     // Save CA cert and key
     fs::write(data_dir.join("ca.crt"), ca.certificate_pem())?;
-    fs::write(data_dir.join("ca.key"), ca.private_key_pem())?;
+    // Private keys (and the tls-auth key) are readable by their owner only
+    write_private_file(&data_dir.join("ca.key"), ca.private_key_pem())?;
 
     // Generate server certificate
     let server_cert = ca
@@ -284,12 +285,12 @@ pub fn initialize_pki(
 
     // Save server cert and key
     fs::write(data_dir.join("server.crt"), &server_cert.cert_pem)?;
-    fs::write(data_dir.join("server.key"), &server_cert.key_pem)?;
+    write_private_file(&data_dir.join("server.key"), &server_cert.key_pem)?;
 
     // Generate tls-auth key
     let ta_key_bytes = corevpn_crypto::cert::generate_static_key();
     let ta_key = corevpn_crypto::cert::format_static_key(&ta_key_bytes);
-    fs::write(data_dir.join("ta.key"), &ta_key)?;
+    write_private_file(&data_dir.join("ta.key"), &ta_key)?;
 
     Ok((ca, ta_key))
 }
@@ -310,6 +311,22 @@ mod tests {
         assert!(dir.path().join("server.key").exists());
         assert!(dir.path().join("ta.key").exists());
         assert!(!ta_key.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pki_secrets_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        initialize_pki(dir.path(), "vpn.example.com", "Test Org").unwrap();
+        for name in ["ca.key", "server.key", "ta.key"] {
+            let mode = std::fs::metadata(dir.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{name}");
+        }
     }
 
     #[cfg(unix)]

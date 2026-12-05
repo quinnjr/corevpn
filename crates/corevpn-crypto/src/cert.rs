@@ -137,7 +137,13 @@ impl CertificateAuthority {
         )
     }
 
-    /// Issue a client certificate (revocation generation 0)
+    /// Issue a client certificate in revocation generation 0.
+    ///
+    /// Only for a name that was never revoked: a revoked name's generation-0
+    /// certificates are all revoked. To issue for any name, use
+    /// [`Self::issue_client_certificate_for_generation`] with the revocation
+    /// list's current generation for the name (as corevpn-config's
+    /// `ConfigGenerator` does).
     pub fn issue_client_certificate(
         &self,
         common_name: &str,

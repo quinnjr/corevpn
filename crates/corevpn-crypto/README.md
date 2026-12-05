@@ -26,7 +26,11 @@ let ca = CertificateAuthority::new("My VPN CA", "My Org", 3650)?;
 
 // Issue ML-DSA-65 server and client certificates
 let server = ca.issue_server_certificate("vpn.example.com", &["vpn.example.com".into()], &[], 365)?;
-let client = ca.issue_client_certificate("alice", Some("alice@example.com"), 90)?;
+// Issue client certificates in the name's current revocation generation
+// (from corevpn-config's RevocationList::current_generation), so a client
+// reissued after being revoked gets a valid certificate
+let generation = 0; // list.current_generation("alice")
+let client = ca.issue_client_certificate_for_generation("alice", Some("alice@example.com"), 90, generation)?;
 
 // Verify the chain signature and validity period
 client.validate()?;

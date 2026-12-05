@@ -395,10 +395,13 @@ impl ProtocolSession {
             OpCode::ControlV1 => {
                 // TLS data
                 if let Some(packet_id) = ctrl.message_packet_id {
+                    // Extract after each chunk: a filled gap can release
+                    // more buffered data than the reassembler holds at once
+                    let mut records = Vec::new();
                     for data in self.reliable.receive(packet_id, ctrl.payload.clone())? {
                         self.tls_reassembler.add(&data)?;
+                        records.extend(self.tls_reassembler.extract_records());
                     }
-                    let records = self.tls_reassembler.extract_records();
                     if !records.is_empty() {
                         return Ok(ProcessedPacket::TlsData(records));
                     }

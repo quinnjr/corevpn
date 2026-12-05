@@ -2099,6 +2099,12 @@ async fn handle_control_packet(
                                             "Failed to parse key_method_v2 from {}: {}",
                                             peer_addr, e
                                         );
+                                        pending_packets.extend(auth_failed_packets(
+                                            tls,
+                                            &mut conn.protocol,
+                                            Some(server_key_method(&server.config.security.cipher)),
+                                            "invalid key_method",
+                                        ));
                                         conn.closing =
                                             Some((Instant::now(), DisconnectReason::ProtocolError));
                                         refusal = Some(format!("invalid key_method_v2: {}", e));
