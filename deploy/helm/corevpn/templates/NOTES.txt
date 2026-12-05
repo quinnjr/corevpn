@@ -83,7 +83,7 @@ client needs a certificate from this CA; expired client certificates must be
 reissued (corevpn-server client --user <name>).
 {{- if .Values.revocation.persistence.enabled }}
 
-Revoke a client from the web UI or the web pod (it has the writable list):
+Revoke a client from the web UI (Clients page) or the web pod (it has the writable list):
    kubectl exec -it deploy/{{ include "corevpn.fullname" . }}-web -n {{ .Release.Namespace }} -- \
      corevpn-server revoke --user user@example.com
 Servers drop the client's sessions within a few seconds.

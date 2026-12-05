@@ -1050,8 +1050,9 @@ impl ServerConfig {
     /// web UI agree on the file whatever their working directories.
     pub fn revocation_list_path(&self) -> PathBuf {
         match &self.security.revocation_list {
-            Some(path) => self.server.data_dir.join(path), // join keeps absolute paths
-            None => self.server.data_dir.join("revoked-clients.json"),
+            // (an empty value, e.g. from a template, means the default)
+            Some(path) if !path.as_os_str().is_empty() => self.server.data_dir.join(path), // join keeps absolute paths
+            _ => self.server.data_dir.join("revoked-clients.json"),
         }
     }
 
@@ -1110,6 +1111,12 @@ mod tests {
         assert_eq!(
             config.revocation_list_path(),
             PathBuf::from("/shared/revoked.json")
+        );
+        // An empty value is the default, not the data directory itself
+        config.security.revocation_list = Some(PathBuf::new());
+        assert_eq!(
+            config.revocation_list_path(),
+            config.server.data_dir.join("revoked-clients.json")
         );
         // Relative paths are under the data directory, not the CWD
         config.apply_revocation_list_override(Some("lists/revoked.json".into()));

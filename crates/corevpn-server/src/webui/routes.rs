@@ -40,6 +40,7 @@ pub fn create_router(state: WebUiState) -> Router {
             get(download_client_config_mobile),
         )
         .route("/admin/clients/:id/revoke", post(revoke_client))
+        .route("/admin/clients/revoke", post(revoke_client_by_name))
         .route("/admin/clients/quick-generate", get(quick_generate_form))
         .route(
             "/admin/clients/quick-generate",
@@ -315,9 +316,27 @@ async fn revoke_client(
     Path(id): Path<String>,
     Form(form): Form<RevokeClientForm>,
 ) -> Redirect {
+    revoke(state, id, form.csrf_token).await
+}
+
+/// Form on the clients page: revoke by the client's certificate name
+#[derive(Deserialize)]
+struct RevokeByNameForm {
+    name: String,
+    csrf_token: String,
+}
+
+async fn revoke_client_by_name(
+    State(state): State<WebUiState>,
+    Form(form): Form<RevokeByNameForm>,
+) -> Redirect {
+    revoke(state, form.name, form.csrf_token).await
+}
+
+async fn revoke(state: WebUiState, id: String, csrf_token: String) -> Redirect {
     // Validate CSRF token
     let session_id = get_session_id_from_state(&state);
-    if !csrf::validate_token(&session_id, &form.csrf_token) {
+    if !csrf::validate_token(&session_id, &csrf_token) {
         return Redirect::to("/admin/clients?error=csrf");
     }
 
@@ -825,6 +844,13 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_clients_page_offers_revocation() {
+        let page = super::templates::clients_list(&[], "token<1>", None);
+        assert!(page.contains(r#"action="/admin/clients/revoke""#));
+        assert!(page.contains(r#"name="csrf_token" value="token&lt;1&gt;""#));
+    }
+
     #[test]
     fn a_failed_revoke_is_reported() {
         use super::{ClientsQuery, templates::Notice};

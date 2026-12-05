@@ -202,17 +202,11 @@ impl VpnClient {
 
         // TLS handshake loop - exchange TLS records until handshake completes
         let mut handshake_complete = false;
-        let mut handshake_attempts = 0;
-        const MAX_HANDSHAKE_ATTEMPTS: usize = 50;
-        // OpenVPN's default hand-window
+        // OpenVPN's default hand-window; it bounds the loop below (counting
+        // datagrams would also count duplicates of a lossy PQ flight)
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 
         while !handshake_complete {
-            handshake_attempts += 1;
-            if handshake_attempts > MAX_HANDSHAKE_ATTEMPTS {
-                bail!("TLS handshake failed: too many iterations");
-            }
-
             // Receive data from server
             let n = recv_control(&socket, &mut session, &mut buf, deadline)
                 .await
@@ -313,17 +307,10 @@ impl VpnClient {
         let mut total_plaintext = Vec::new();
         let mut server_km: Option<KeyMethodV2> = None;
         let mut push_reply: Option<PushReply> = None;
-        let mut km_attempts = 0;
-        const MAX_KM_ATTEMPTS: usize = 100;
         // Long enough for an OAuth login (the server allows 10 minutes)
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
 
         while push_reply.is_none() {
-            km_attempts += 1;
-            if km_attempts > MAX_KM_ATTEMPTS {
-                bail!("Timeout waiting for server key exchange and push reply");
-            }
-
             // Try to read plaintext first (data may already be buffered)
             let n = tls
                 .read_plaintext(&mut plaintext_buf)
@@ -648,56 +635,49 @@ impl VpnClient {
             }
         }
 
-        // Try to parse control messages if we have server_km
-        if server_km.is_some() && !total_plaintext.is_empty() {
-            // Strip leading null bytes (separators between messages)
-            while total_plaintext.first() == Some(&0) {
-                total_plaintext.remove(0);
-            }
-            if total_plaintext.is_empty() {
-                return Ok(());
-            }
-
-            let msg = String::from_utf8_lossy(total_plaintext);
-            let msg_str = msg.trim_end_matches('\0');
-            debug!("Checking plaintext for control message: {:?}", msg_str);
-
-            if msg_str.starts_with("PUSH_REPLY") {
-                *push_reply = Some(
-                    PushReply::parse(msg_str)
-                        .map_err(|e| anyhow::anyhow!("Failed to parse PUSH_REPLY: {}", e))?,
-                );
-                info!("Received PUSH_REPLY");
-            } else if let Some(reason) = msg_str.strip_prefix("AUTH_FAILED") {
-                let reason = reason.trim_start_matches(',').trim();
-                if reason.is_empty() {
-                    bail!("Server refused the connection (AUTH_FAILED)");
+        // Then the control messages. Each is NUL-terminated and several can
+        // arrive in one read (e.g. AUTH_PENDING and the WEB_AUTH URL):
+        // handle every complete one, keep an incomplete tail for later.
+        if server_km.is_some() {
+            while let Some(end) = total_plaintext.iter().position(|&b| b == 0) {
+                let message: Vec<u8> = total_plaintext.drain(..=end).collect();
+                let msg = String::from_utf8_lossy(&message[..end]);
+                let msg_str = msg.trim();
+                if msg_str.is_empty() {
+                    continue;
                 }
-                bail!("Server refused the connection: {}", reason);
-            } else if msg_str.contains("AUTH_PENDING") {
-                info!("Server requires authentication (pending)");
-                total_plaintext.clear();
-            } else if msg_str.starts_with("INFO_PRE,WEB_AUTH:") {
-                // WEB_AUTH format: INFO_PRE,WEB_AUTH:flags:url
-                // flags may be empty, so the URL follows the second ':'
-                if let Some(rest) = msg_str.strip_prefix("INFO_PRE,WEB_AUTH:") {
-                    // Skip flags (everything up to the next ':')
+                debug!("Control message: {:?}", msg_str);
+
+                if msg_str.starts_with("PUSH_REPLY") {
+                    *push_reply = Some(
+                        PushReply::parse(msg_str)
+                            .map_err(|e| anyhow::anyhow!("Failed to parse PUSH_REPLY: {}", e))?,
+                    );
+                    info!("Received PUSH_REPLY");
+                } else if let Some(reason) = msg_str.strip_prefix("AUTH_FAILED") {
+                    let reason = reason.trim_start_matches(',').trim();
+                    if reason.is_empty() {
+                        bail!("Server refused the connection (AUTH_FAILED)");
+                    }
+                    bail!("Server refused the connection: {}", reason);
+                } else if msg_str.starts_with("AUTH_PENDING") {
+                    info!("Server requires authentication (pending)");
+                } else if let Some(rest) = msg_str.strip_prefix("INFO_PRE,WEB_AUTH:") {
+                    // WEB_AUTH format: INFO_PRE,WEB_AUTH:flags:url
+                    // flags may be empty, so the URL follows the second ':'
                     let url = rest.split_once(':').map(|(_, u)| u).unwrap_or(rest).trim();
                     info!("Server requires OAuth authentication.");
                     info!("Please open this URL in your browser: {}", url);
                     eprintln!("\n  Open this URL to authenticate:\n  {}\n", url);
+                } else if let Some(url) = msg_str.strip_prefix("INFO_PRE,OPEN_URL:") {
+                    // Deprecated OPEN_URL format
+                    let url = url.trim();
+                    info!("Server requires OAuth authentication.");
+                    info!("Please open this URL in your browser: {}", url);
+                    eprintln!("\n  Open this URL to authenticate:\n  {}\n", url);
+                } else {
+                    debug!("Ignoring control message: {:?}", msg_str);
                 }
-                total_plaintext.clear();
-            } else if msg_str.starts_with("INFO_PRE,OPEN_URL:") {
-                // Deprecated OPEN_URL format
-                let url = msg_str
-                    .strip_prefix("INFO_PRE,OPEN_URL:")
-                    .unwrap_or("")
-                    .trim();
-                info!("Server requires OAuth authentication.");
-                info!("Please open this URL in your browser: {}", url);
-                eprintln!("\n  Open this URL to authenticate:\n  {}\n", url);
-                total_plaintext.clear();
             }
         }
 
@@ -835,10 +815,11 @@ impl VpnClient {
     }
 }
 
-/// Receive one datagram during the handshake. While waiting, retransmit
-/// unacknowledged control packets and send queued ones that now fit the
-/// send window, so a lost packet does not stall the exchange until the
-/// server happens to send something. Fails after `limit` of silence.
+/// Receive one datagram during the handshake. While waiting (and between
+/// datagrams), retransmit unacknowledged control packets that are due and
+/// send queued ones that now fit the send window, so a lost packet does not
+/// stall the exchange until the server happens to send something. Fails
+/// once `deadline` passes, however many datagrams arrive.
 async fn recv_control(
     socket: &UdpSocket,
     session: &mut ProtocolSession,
@@ -850,21 +831,21 @@ async fn recv_control(
         if session.has_failed() {
             bail!("The server stopped acknowledging control packets");
         }
-        match tokio::time::timeout(TICK, socket.recv(buf)).await {
-            Ok(received) => return received.context("Failed to receive from server"),
-            Err(_) if tokio::time::Instant::now() >= deadline => {
-                bail!("Timed out waiting for the server")
-            }
-            Err(_) => {
-                for packet in session
-                    .take_queued_control_packets()
-                    .map_err(|e| anyhow::anyhow!("Failed to create control packets: {}", e))?
-                    .into_iter()
-                    .chain(session.get_retransmits())
-                {
-                    socket.send(&packet).await?;
-                }
-            }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            bail!("Timed out waiting for the server");
+        }
+        for packet in session
+            .take_queued_control_packets()
+            .map_err(|e| anyhow::anyhow!("Failed to create control packets: {}", e))?
+            .into_iter()
+            .chain(session.get_retransmits())
+        {
+            socket.send(&packet).await?;
+        }
+        let wait = TICK.min(deadline - now);
+        if let Ok(received) = tokio::time::timeout(wait, socket.recv(buf)).await {
+            return received.context("Failed to receive from server");
         }
     }
 }

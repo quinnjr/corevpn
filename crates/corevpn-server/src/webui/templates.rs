@@ -475,6 +475,15 @@ pub fn clients_list(clients: &[ClientInfo], csrf_token: &str, notice: Option<&No
             </header>
             {notice}
 
+            <form action="/admin/clients/revoke" method="POST" class="glass rounded-xl p-6 mb-6 flex items-end gap-3" onsubmit="return confirm('Revoke every certificate issued to this client?')">
+                <input type="hidden" name="csrf_token" value="{csrf_token}">
+                <label class="flex-1">
+                    <span class="block text-sm font-medium text-void-300 mb-2">Revoke a client (exact certificate name)</span>
+                    <input type="text" name="name" required maxlength="64" class="w-full px-4 py-2 rounded-lg bg-void-900/50 border border-void-700/50 text-void-100" placeholder="alice@example.com">
+                </label>
+                <button type="submit" class="px-4 py-2 rounded-lg bg-neon-pink/10 text-neon-pink font-medium hover:bg-neon-pink/20 transition-colors">Revoke</button>
+            </form>
+
             <div class="glass rounded-xl overflow-hidden">
                 <table class="w-full">
                     <thead class="bg-void-900/50 border-b border-void-700/30">
@@ -496,10 +505,9 @@ pub fn clients_list(clients: &[ClientInfo], csrf_token: &str, notice: Option<&No
         nav = nav("clients"),
         rows = rows,
         notice = notice.map(Notice::html).unwrap_or_default(),
+        csrf_token = html_escape(csrf_token),
     );
 
-    // Note: csrf_token available for future use in forms
-    let _ = csrf_token;
     base("Clients", &content)
 }
 
