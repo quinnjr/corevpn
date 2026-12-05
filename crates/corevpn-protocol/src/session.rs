@@ -130,6 +130,9 @@ pub struct ProtocolSession {
     tls_auth_key: Option<corevpn_crypto::HmacAuth>,
     /// Replay window for tls-auth packet IDs
     replay_window: ReplayWindow,
+    /// tls-auth timestamp of the client's hard reset (OpenVPN fixes it when
+    /// the session starts), to tell a restarted client from a replay
+    remote_start_time: Option<u32>,
     /// Outgoing tls-auth packet ID counter (for replay protection)
     tls_auth_packet_id: u32,
     /// Session creation time
@@ -170,6 +173,7 @@ impl ProtocolSession {
             use_tls_auth: false,
             tls_auth_key: None,
             replay_window: ReplayWindow::new(),
+            remote_start_time: None,
             tls_auth_packet_id: 1, // OpenVPN packet IDs start at 1 (0 is invalid)
             created_at: Instant::now(),
             last_activity: Instant::now(),
@@ -270,6 +274,31 @@ impl ProtocolSession {
     }
 
     fn process_control_packet(&mut self, ctrl: ControlPacketData) -> Result<ProcessedPacket> {
+        // A hard reset with a new session ID for a session that already
+        // started is checked before this session's replay window: it belongs
+        // to a new session, whose tls-auth packet IDs start again from 1.
+        if matches!(
+            ctrl.header.opcode,
+            OpCode::HardResetClientV2 | OpCode::HardResetClientV3
+        ) && self.state != ProtocolState::Initial
+            && ctrl.header.session_id != self.remote_session_id
+        {
+            // Only an authenticated (tls-auth, HMAC checked in
+            // process_packet) hard reset started no earlier than this
+            // session may replace it: otherwise one spoofed or replayed
+            // packet could tear down a live session.
+            let restarted = self.use_tls_auth
+                && matches!(
+                    (ctrl.header.timestamp, self.remote_start_time),
+                    (Some(new), Some(current)) if new >= current
+                );
+            return Ok(if restarted {
+                ProcessedPacket::NewSessionHardReset
+            } else {
+                ProcessedPacket::None
+            });
+        }
+
         // Check replay protection for tls-auth packets
         if self.use_tls_auth {
             if let Some(packet_id) = ctrl.header.packet_id {
@@ -298,13 +327,8 @@ impl ProtocolSession {
             OpCode::HardResetClientV2 | OpCode::HardResetClientV3
                 if self.state != ProtocolState::Initial =>
             {
-                // A hard reset for a session that already started: the
-                // client's retry (its first one, or our response, was lost)
-                // or a restarted client (new session ID)
-                if ctrl.header.session_id != self.remote_session_id {
-                    return Ok(ProcessedPacket::NewSessionHardReset);
-                }
-                // Re-ACK it: our response may have carried the only ACK
+                // The client retrying the hard reset of this session (its
+                // first one, or our response, was lost). Re-ACK it: our response may have carried the only ACK
                 if let Some(packet_id) = ctrl.message_packet_id {
                     let _ = self.reliable.receive(packet_id, Bytes::new())?;
                 }
@@ -322,6 +346,7 @@ impl ProtocolSession {
                     // Accept the session ID but we'll use our own for the response
                     self.remote_session_id = Some(remote_sid);
                 }
+                self.remote_start_time = ctrl.header.timestamp;
 
                 // Queue ACK for the client's hard reset packet via the reliable
                 // transport so it will be included in our response
@@ -782,8 +807,9 @@ pub enum ProcessedPacket {
     /// The client repeated the hard reset of this session (its ACK is
     /// queued; answer with the hard reset response or an ACK)
     RepeatedHardReset,
-    /// A hard reset with a different session ID: the client restarted, and
-    /// a new session should replace this one
+    /// An authenticated (tls-auth) hard reset with a different session ID,
+    /// started no earlier than this session: the client restarted, and a new
+    /// session should replace this one. Unauthenticated ones are ignored.
     NewSessionHardReset,
     /// TLS records to process
     TlsData(Vec<Bytes>),
@@ -863,12 +889,58 @@ mod tests {
             Packet::Data(_) => panic!("not a control packet"),
         }
 
-        // A restarted client (new session ID) is a new session
+        // Without tls-auth, a hard reset with another session ID cannot be
+        // told from a spoofed one: it does not replace the session
         let mut restarted = ProtocolSession::new_client(CipherSuite::default());
         let fresh = restarted.create_hard_reset_client().unwrap();
         assert!(matches!(
             server.process_packet(&fresh).unwrap(),
+            ProcessedPacket::None
+        ));
+    }
+
+    #[test]
+    fn authenticated_restart_replaces_the_session_but_replays_do_not() {
+        let key = || corevpn_crypto::HmacAuth::from_single_key([7u8; 32]);
+        let client = || {
+            let mut client = ProtocolSession::new_client(CipherSuite::default());
+            client.set_tls_auth(key());
+            client
+        };
+        let mut server = ProtocolSession::new_server(CipherSuite::default());
+        server.set_tls_auth(key());
+        let mut first = client();
+        server
+            .process_packet(&first.create_hard_reset_client().unwrap())
+            .unwrap();
+        let response = server.create_hard_reset_response().unwrap();
+        // Advance the session's tls-auth packet IDs past the restarted
+        // client's
+        first.process_packet(&response).unwrap();
+        server
+            .process_packet(&first.create_ack_packet().unwrap())
+            .unwrap();
+        for packet in first
+            .create_control_packets(Bytes::from(vec![0u8; 3000]))
+            .unwrap()
+        {
+            server.process_packet(&packet).unwrap();
+        }
+
+        // The restarted client's hard reset (packet ID 1 again) is not
+        // rejected as a replay, and replaces the session
+        let restarted = client().create_hard_reset_client().unwrap();
+        assert!(matches!(
+            server.process_packet(&restarted).unwrap(),
             ProcessedPacket::NewSessionHardReset
+        ));
+
+        // One from a session started before this one (a captured packet
+        // replayed) does not
+        server.remote_start_time = Some(u32::MAX);
+        assert!(matches!(
+            server.process_packet(&restarted).unwrap(),
+            ProcessedPacket::None
         ));
     }
 

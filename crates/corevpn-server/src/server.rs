@@ -948,7 +948,9 @@ async fn handle_hard_reset(
     // client retrying (our response or its ACK was lost: re-ACK and resend
     // the response, freshly wrapped so tls-auth peers do not drop it as a
     // replay) or a restarted client with a new session ID (replace the
-    // session below). The reply is built under the lock and sent after it
+    // session below; only for a tls-auth verified hard reset no older than
+    // the session, so a spoofed or replayed packet cannot end a live session
+    // — without tls-auth the restarted client waits until it goes stale). The reply is built under the lock and sent after it
     // is released (no sync lock across .await).
     let reply: Option<Option<Bytes>> = {
         let mut connections = server.connections.write();

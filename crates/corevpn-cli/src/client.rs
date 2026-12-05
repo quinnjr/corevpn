@@ -356,19 +356,18 @@ impl VpnClient {
                 anyhow::anyhow!("Failed to process packet during key exchange: {}", e)
             })?;
 
+            // ACK whatever the packet was (TLS data, a resent hard reset
+            // response, ...): the server waits for it
+            if let Some(ack) = session.create_ack_packet() {
+                socket.send(&ack).await?;
+                debug!("Sent ACK during KM exchange");
+            }
+
             match result {
                 ProcessedPacket::TlsData(records) => {
                     debug!("Got {} TLS records during KM exchange", records.len());
                     tls.process_tls_records(records)
                         .map_err(|e| anyhow::anyhow!("TLS processing failed: {}", e))?;
-
-                    // Send ACKs
-                    if session.should_send_ack() {
-                        if let Some(ack) = session.create_ack_packet() {
-                            socket.send(&ack).await?;
-                            debug!("Sent ACK during KM exchange");
-                        }
-                    }
 
                     // Flush any TLS responses
                     self.flush_tls_to_socket(&mut tls, &mut session, &socket)
@@ -376,12 +375,6 @@ impl VpnClient {
                 }
                 ProcessedPacket::None => {
                     debug!("Got None (ACK) during KM exchange");
-                    // May need to send ACKs back
-                    if session.should_send_ack() {
-                        if let Some(ack) = session.create_ack_packet() {
-                            socket.send(&ack).await?;
-                        }
-                    }
                 }
                 other => {
                     debug!("Unexpected packet during key exchange: {:?}", other);
