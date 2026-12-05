@@ -142,13 +142,15 @@ async fn create_client(
         return error_response(403, "Invalid CSRF token");
     }
 
-    // Validate and sanitize input
-    let name = sanitize_filename(&form.name);
+    // The name becomes the certificate's Common Name, which revocation
+    // matches exactly: reject a name rather than rewrite it
+    let Some(name) = client_name_param(&form.name) else {
+        return error_response(
+            400,
+            "Invalid client name: 1-64 characters, no surrounding spaces or control characters",
+        );
+    };
     let email = sanitize_email(&form.email);
-
-    if name.is_empty() || name.len() > 64 {
-        return error_response(400, "Invalid client name");
-    }
 
     use corevpn_config::generator::ConfigGenerator;
     use corevpn_crypto::CertificateAuthority;
@@ -411,11 +413,13 @@ async fn quick_generate_download(
     use corevpn_config::generator::ConfigGenerator;
     use corevpn_crypto::CertificateAuthority;
 
-    // Validate and sanitize name
-    let name = sanitize_filename(form.name.trim());
-    if name.is_empty() || name.len() > 64 {
-        return error_response(400, "Invalid client name. Must be 1-64 characters.");
-    }
+    // Validate the name (used exactly as the certificate's Common Name)
+    let Some(name) = client_name_param(&form.name) else {
+        return error_response(
+            400,
+            "Invalid client name: 1-64 characters, no surrounding spaces or control characters",
+        );
+    };
 
     // Load CA
     let ca_cert = match std::fs::read_to_string(state.config.ca_cert_path()) {
@@ -656,21 +660,13 @@ fn sanitize_filename_for_download(filename: &str) -> String {
     // Remove path separators and control characters
     filename
         .chars()
-        .filter(|c| !matches!(c, '/' | '\\' | '\0'..='\x1f' | '\x7f'..='\u{9f}'))
+        // (and quotes, which would end the Content-Disposition filename)
+        .filter(|c| !matches!(c, '/' | '\\' | '"' | '\0'..='\x1f' | '\x7f'..='\u{9f}'))
         .collect::<String>()
         .trim()
         .to_string()
         .chars()
         .take(255) // Limit length
-        .collect()
-}
-
-/// Sanitize filename input
-fn sanitize_filename(input: &str) -> String {
-    input
-        .chars()
-        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .take(64)
         .collect()
 }
 

@@ -422,10 +422,19 @@ impl ProtocolSession {
                 // key keeps carrying data until the new one is installed.
                 // (Also while renegotiating: a client whose renegotiation
                 // failed retries with the next key ID)
-                if !self.carries_data()
-                    || ctrl.header.key_id == KeyId::default()
-                    || ctrl.header.key_id == self.data_key_id
-                {
+                // Only the next key ID (as OpenVPN assigns them: 1..=7, then
+                // wrapping past 0) starts one: a delayed retransmit of an
+                // older soft reset must not restart a renegotiation or
+                // overwrite a key still in use (data or lame duck).
+                let mut next = self.current_key_id.next();
+                if next == KeyId::default() {
+                    next = next.next();
+                }
+                let in_use = ctrl.header.key_id == self.data_key_id
+                    || self
+                        .lame_duck
+                        .is_some_and(|(key, _)| key == ctrl.header.key_id);
+                if !self.carries_data() || ctrl.header.key_id != next || in_use {
                     return Err(ProtocolError::InvalidPacket(format!(
                         "soft reset for key {} in state {:?}",
                         ctrl.header.key_id.0, self.state
@@ -439,7 +448,11 @@ impl ProtocolSession {
                 if let Some(packet_id) = ctrl.message_packet_id {
                     let _ = self.reliable.receive(packet_id, Bytes::new())?;
                 }
-                self.pending_data_key = None;
+                // A key installed by a renegotiation this one replaces was
+                // never used for sending; it must not keep decrypting
+                if let Some(abandoned) = self.pending_data_key.take() {
+                    self.data_channels[abandoned.0 as usize] = None;
+                }
                 self.rekey_started = Some(Instant::now());
                 self.state = ProtocolState::Rekeying;
                 Ok(ProcessedPacket::SoftReset)
@@ -1147,12 +1160,26 @@ mod tests {
         assert_eq!(server.data_key_id, KeyId(2));
         assert!(server.rekeying_for().is_none());
 
+        // A delayed retransmit of an older soft reset does not restart it
+        assert!(server.process_packet(&first).is_err());
+        assert_eq!(server.state(), ProtocolState::Established);
+
         // Two renegotiations within the lame-duck window: the key replaced
         // first is retired, not left decrypting
         rekey(&mut server, soft_reset(3), 6);
         assert_eq!(server.data_key_id, KeyId(3));
         assert!(server.data_channels[0].is_none(), "key 0 retired");
         assert!(server.data_channels[2].is_some(), "key 2 is the lame duck");
+
+        // A key installed but never activated (the client never ACKed our
+        // key_method) is cleared when the client restarts with the next key
+        server.process_packet(&soft_reset(4)).unwrap();
+        server.create_soft_reset_response().unwrap();
+        server.install_keys(&KeyMaterial::from_openvpn_key2_block(&[7; 256]), true);
+        assert!(server.data_channels[4].is_some());
+        server.process_packet(&soft_reset(5)).unwrap();
+        assert!(server.data_channels[4].is_none(), "abandoned key 4 cleared");
+        assert_eq!(server.data_key_id, KeyId(3));
     }
 
     #[test]
