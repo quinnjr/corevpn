@@ -132,20 +132,28 @@ spec:
           configMap:
             name: corevpn-config
         - name: pki
-          secret:
-            secretName: corevpn-pki
+          # Everything but ca.key: only the web UI issues certificates, so a
+          # compromised VPN server cannot. The certificates and server key
+          # are required (a missing Secret still blocks the pod); ta.key is
+          # mounted only if the Secret has it (needed with tls-auth/crypt).
+          projected:
             defaultMode: 0400
-            # Everything but ca.key: only the web UI issues certificates, so
-            # a compromised VPN server cannot (ta.key is required: tls_auth)
-            items:
-              - key: ca.crt
-                path: ca.crt
-              - key: server.crt
-                path: server.crt
-              - key: server.key
-                path: server.key
-              - key: ta.key
-                path: ta.key
+            sources:
+              - secret:
+                  name: corevpn-pki
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+                    - key: server.crt
+                      path: server.crt
+                    - key: server.key
+                      path: server.key
+              - secret:
+                  name: corevpn-pki
+                  optional: true
+                  items:
+                    - key: ta.key
+                      path: ta.key
         - name: dev-net
           emptyDir: {}
         - name: run

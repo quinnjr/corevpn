@@ -9,7 +9,8 @@ BindsTo=corevpn-server.service
 Type=simple
 # Its own user, the only one that can read the CA private key
 # (/var/lib/corevpn-ca, security.ca_key); in the corevpn group to read the
-# server's certificates and ta.key and update the revocation list
+# server's certificates and ta.key and update the revocation list. To run it
+# as another user, also give that user /var/lib/corevpn-ca and its key.
 User=corevpn-web
 Group=corevpn
 

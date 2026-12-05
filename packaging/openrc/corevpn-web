@@ -7,8 +7,8 @@ description="Web-based administration interface for CoreVPN"
 command="/usr/bin/corevpn-server"
 command_args="web --config ${COREVPN_CONFIG:-/etc/corevpn/config.toml} --listen ${COREVPN_WEB_LISTEN:-127.0.0.1:8080}"
 # Its own user, the only one that can read the CA private key
-# (COREVPN_USER, its former setting, still applies when set)
-command_user="${COREVPN_WEB_USER:-${COREVPN_USER:-corevpn-web}}:${COREVPN_GROUP:-corevpn}"
+# (another user must own /var/lib/corevpn-ca, where the CA key is)
+command_user="${COREVPN_WEB_USER:-corevpn-web}:${COREVPN_GROUP:-corevpn}"
 command_background=true
 
 # Its own directories, writable by its user
@@ -26,6 +26,11 @@ depend() {
 
 start_pre() {
     # Create necessary directories
+    if [ -n "${COREVPN_USER:-}" ]; then
+        ewarn "COREVPN_USER no longer applies to ${RC_SVCNAME}: it runs as ${command_user%%:*}"
+        ewarn "(COREVPN_WEB_USER), the owner of the CA key in /var/lib/corevpn-ca"
+    fi
+
     checkpath -d -m 0750 -o ${command_user} /run/corevpn-web
     checkpath -d -m 0750 -o ${command_user} /var/log/corevpn-web
 

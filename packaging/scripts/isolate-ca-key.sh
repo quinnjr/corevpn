@@ -4,7 +4,7 @@
 # never needs the key) cannot reach. Run as root by the packages on install
 # and upgrade (installed as /usr/lib/corevpn/isolate-ca-key).
 #
-# For each config: unless it already names a CA key (security.ca_key), a
+# For each config: unless it names a CA key elsewhere (security.ca_key), a
 # key in its data directory is moved out (renamed first, never following a
 # link, then checked where the server can no longer change it) and the
 # config is pointed at it. With no key yet, the config is pointed there so
@@ -108,8 +108,14 @@ isolate() {
             || warn "could not make ${data_dir}/ta.key readable by the ${GROUP} group"
     fi
 
-    if [ -n "$(toml_value "${config}" security ca_key)" ]; then
-        # Already named (by this script or the admin)
+    old_key="${data_dir}/ca.key"
+    named="$(toml_value "${config}" security ca_key)"
+    if [ -n "${named}" ] && [ "${named}" != "${new_key}" ]; then
+        # The admin's own location: theirs to manage
+        if [ "${named}" != "${old_key}" ] && { [ -e "${old_key}" ] || [ -L "${old_key}" ]; }; then
+            warn "${config} names ${named}, but ${old_key} also exists, where the VPN" \
+                 "server can read it: remove it"
+        fi
         return 0
     fi
 
@@ -117,7 +123,6 @@ isolate() {
     chown "${WEB_USER}:${GROUP}" "${ca_dir}"
     chmod 0700 "${ca_dir}"
 
-    old_key="${data_dir}/ca.key"
     if [ -e "${old_key}" ] || [ -L "${old_key}" ]; then
         if [ -e "${new_key}" ] || [ -L "${new_key}" ]; then
             warn "both ${old_key} and ${new_key} exist: keep the one matching" \
@@ -136,7 +141,10 @@ isolate() {
         chmod 0600 "${new_key}"
     fi
 
-    set_ca_key "${config}" "${new_key}"
+    # (already named, e.g. by the shipped example config)
+    if [ -z "${named}" ]; then
+        set_ca_key "${config}" "${new_key}"
+    fi
 }
 
 if [ "$#" -gt 0 ]; then

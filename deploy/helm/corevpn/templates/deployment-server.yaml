@@ -125,23 +125,28 @@ spec:
           configMap:
             name: {{ include "corevpn.fullname" . }}-config
         - name: pki
-          secret:
-            secretName: {{ include "corevpn.pkiSecretName" . }}
+          # Everything but ca.key: only the web UI issues certificates, so a
+          # compromised VPN server cannot. The certificates and server key
+          # are required (a missing Secret still blocks the pod); ta.key is
+          # mounted only if the Secret has it (needed with tls-auth/crypt).
+          projected:
             defaultMode: 0400
-            # Everything but ca.key: only the web UI issues certificates, so
-            # a compromised VPN server cannot. ta.key is required while
-            # security.tlsAuth or security.tlsCrypt is on.
-            items:
-              - key: ca.crt
-                path: ca.crt
-              - key: server.crt
-                path: server.crt
-              - key: server.key
-                path: server.key
-              {{- if or .Values.security.tlsAuth .Values.security.tlsCrypt }}
-              - key: ta.key
-                path: ta.key
-              {{- end }}
+            sources:
+              - secret:
+                  name: {{ include "corevpn.pkiSecretName" . }}
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+                    - key: server.crt
+                      path: server.crt
+                    - key: server.key
+                      path: server.key
+              - secret:
+                  name: {{ include "corevpn.pkiSecretName" . }}
+                  optional: true
+                  items:
+                    - key: ta.key
+                      path: ta.key
         {{- if .Values.revocation.persistence.enabled }}
         - name: revocation
           persistentVolumeClaim:

@@ -521,10 +521,14 @@ pub fn initialize_pki_with_ca_key(
 
     // Write every file under a staging name first (the CA key, which may
     // live elsewhere, first of all), and rename them into place only once
-    // all are written: a failure leaves the old PKI whole, never a CA key
-    // that does not match its certificate. Private keys are readable by
-    // their owner only; the tls-auth key also by the service group (the web
-    // UI, running as its own user in that group, puts it in client configs).
+    // all are written: a failure while writing (e.g. a full disk or an
+    // unwritable key directory) leaves the old PKI whole. Only the renames,
+    // which do not fail on a sound filesystem, could still leave a mix.
+    // Where a directory cannot take new files (only its existing files are
+    // writable), they are rewritten in place instead, CA key first. Private
+    // keys are readable by their owner only; the tls-auth key also by the
+    // service group (the web UI, running as its own user in that group,
+    // puts it in client configs).
     let ca_key_pem = ca.private_key_pem();
     type Writer = fn(&Path, &[u8]) -> std::io::Result<()>;
     let files: [(std::path::PathBuf, &[u8], Writer); 5] = [
@@ -555,19 +559,32 @@ pub fn initialize_pki_with_ca_key(
         name.push(".new");
         path.with_file_name(name)
     };
+    let remove_staged = |paths: &[std::path::PathBuf]| {
+        for path in paths {
+            let _ = fs::remove_file(staged(path));
+        }
+    };
     let mut written = Vec::new();
     for (path, content, write) in &files {
-        let stage = staged(path);
-        if let Err(e) = write(&stage, content) {
-            for stage in written {
-                let _ = fs::remove_file(stage);
+        if let Err(e) = write(&staged(path), content) {
+            remove_staged(&written);
+            let in_place = e.kind() == std::io::ErrorKind::PermissionDenied
+                && files.iter().all(|(path, _, _)| path.is_file());
+            if !in_place {
+                return Err(e.into());
             }
+            for (path, content, write) in &files {
+                write(path, content)?;
+            }
+            return Ok((ca, ta_key));
+        }
+        written.push(path.clone());
+    }
+    for (i, (path, _, _)) in files.iter().enumerate() {
+        if let Err(e) = fs::rename(staged(path), path) {
+            remove_staged(&written[i..]);
             return Err(e.into());
         }
-        written.push(stage);
-    }
-    for (path, _, _) in &files {
-        fs::rename(staged(path), path)?;
     }
 
     Ok((ca, ta_key))
@@ -622,6 +639,41 @@ mod tests {
             "staged files are removed"
         );
         assert!(!data.join("ca.crt.new").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pki_whose_directories_take_no_new_files_is_rewritten_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        let ca_dir = dir.path().join("ca");
+        std::fs::create_dir(&ca_dir).unwrap();
+        let ca_key = ca_dir.join("ca.key");
+        initialize_pki_with_ca_key(&data, &ca_key, "vpn.example.com", "Org").unwrap();
+        let old_key = std::fs::read(&ca_key).unwrap();
+        let lock = |mode| {
+            for d in [&data, &ca_dir] {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        lock(0o500);
+        if std::fs::write(data.join("probe"), "").is_ok() {
+            lock(0o700);
+            return; // root writes anywhere
+        }
+        let result = initialize_pki_with_ca_key(&data, &ca_key, "vpn.example.com", "Org");
+        lock(0o700);
+        let (ca, _) = result.unwrap();
+        assert_ne!(std::fs::read(&ca_key).unwrap(), old_key);
+        assert_eq!(
+            std::fs::read_to_string(&ca_key).unwrap(),
+            *ca.private_key_pem()
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.join("ca.crt")).unwrap(),
+            ca.certificate_pem()
+        );
     }
 
     #[cfg(unix)]

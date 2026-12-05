@@ -87,7 +87,7 @@ security:
   cipher: "chacha20-poly1305"
   # -- Minimum TLS version
   tlsMinVersion: "1.3"
-  # -- Enable TLS auth (the PKI Secret must then hold ta.key)
+  # -- Enable TLS auth (the PKI Secret then needs ta.key)
   tlsAuth: true
   # -- Enable TLS crypt (stronger than tlsAuth)
   tlsCrypt: false

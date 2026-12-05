@@ -1141,7 +1141,14 @@ impl ServerConfig {
             .and_then(|s| s.get("data_dir"))
             .and_then(|d| d.as_str())
             .map_or_else(default_data_dir, PathBuf::from);
-        if key.is_relative() || configured_dir == data_dir {
+        // (compared resolved: `./data` and `data`, or a link and its target,
+        // are one directory)
+        let resolve = |dir: &Path| {
+            dir.canonicalize()
+                .or_else(|_| std::path::absolute(dir))
+                .unwrap_or_else(|_| dir.to_path_buf())
+        };
+        if key.is_relative() || resolve(&configured_dir) == resolve(data_dir) {
             return Ok(Some(key));
         }
         Err(format!(
@@ -1217,7 +1224,17 @@ mod tests {
         // A new PKI elsewhere neither takes over this CA's key nor silently
         // puts its own in the server's reach
         assert!(read(same, Path::new("/srv/new")).is_err());
-        assert!(read(default, Path::new("/srv/new")).is_err());
+        // Spelled differently, the same directory
+        let here = std::env::current_dir().unwrap();
+        let dotted = "[server]\ndata_dir = \"./y\"\n[security]\nca_key = \"/k/ca.key\"\n";
+        assert_eq!(
+            read(dotted, Path::new("y")),
+            Ok(Some(PathBuf::from("/k/ca.key")))
+        );
+        assert_eq!(
+            read(dotted, &here.join("y")),
+            Ok(Some(PathBuf::from("/k/ca.key")))
+        );
         // A relative key is under whichever data directory
         let relative = "[server]\ndata_dir = \"/srv/old\"\n[security]\nca_key = \"ca/ca.key\"\n";
         assert_eq!(read(relative, data), Ok(Some(PathBuf::from("ca/ca.key"))));
