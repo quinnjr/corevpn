@@ -435,6 +435,14 @@ impl KeyMethodV2 {
     /// - 2 bytes + N bytes: password (length-prefixed, optional)
     /// - 2 bytes + N bytes: peer_info (length-prefixed, optional)
     pub fn parse(data: &[u8]) -> Result<Self> {
+        Self::parse_prefix(data).map(|(km, _)| km)
+    }
+
+    /// Like [`Self::parse`], also returning how many bytes the key method
+    /// used: what follows (e.g. a control message read with it) is not part
+    /// of it. An optional field is only taken if it is a complete string
+    /// (empty, or NUL-terminated within the data).
+    pub fn parse_prefix(data: &[u8]) -> Result<(Self, usize)> {
         // Minimum: 4 + 1 + 48 + 32 + 32 + 2 = 119 bytes
         if data.len() < 119 {
             return Err(ProtocolError::PacketTooShort {
@@ -476,39 +484,41 @@ impl KeyMethodV2 {
         // Options string (length-prefixed)
         let options = Self::read_length_prefixed_string(data, &mut offset)?;
 
-        // Username (optional, length-prefixed)
-        let username = if offset + 2 <= data.len() {
-            let s = Self::read_length_prefixed_string(data, &mut offset)?;
-            if s.is_empty() { None } else { Some(s) }
-        } else {
-            None
-        };
+        // Username, password and peer info (optional, length-prefixed):
+        // each present only if the ones before it are
+        let mut optional =
+            || Self::read_optional_string(data, &mut offset).map(|s| (!s.is_empty()).then_some(s));
+        let username = optional();
+        let password = username.as_ref().and_then(|_| optional());
+        let peer_info = password.as_ref().and_then(|_| optional());
 
-        // Password (optional, length-prefixed)
-        let password = if offset + 2 <= data.len() {
-            let s = Self::read_length_prefixed_string(data, &mut offset)?;
-            if s.is_empty() { None } else { Some(s) }
-        } else {
-            None
-        };
+        Ok((
+            Self {
+                pre_master,
+                random1,
+                random2,
+                options,
+                username: username.flatten(),
+                password: password.flatten(),
+                peer_info: peer_info.flatten(),
+            },
+            offset,
+        ))
+    }
 
-        // Peer info (optional, length-prefixed)
-        let peer_info = if offset + 2 <= data.len() {
-            let s = Self::read_length_prefixed_string(data, &mut offset)?;
-            if s.is_empty() { None } else { Some(s) }
-        } else {
-            None
-        };
-
-        Ok(Self {
-            pre_master,
-            random1,
-            random2,
-            options,
-            username,
-            password,
-            peer_info,
-        })
+    /// An optional length-prefixed string at `offset`, if one is there: it
+    /// must fit the data and be empty or NUL-terminated (anything else is
+    /// data that follows the key method). Advances `offset` past it.
+    fn read_optional_string(data: &[u8], offset: &mut usize) -> Option<String> {
+        let len_bytes = data.get(*offset..*offset + 2)?;
+        let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+        let bytes = data.get(*offset + 2..*offset + 2 + len)?;
+        if bytes.last().is_some_and(|&b| b != 0) {
+            return None;
+        }
+        let s = std::str::from_utf8(bytes).ok()?;
+        *offset += 2 + len;
+        Some(s.trim_end_matches('\0').to_string())
     }
 
     /// Parse key method v2 data from server (received from TLS plaintext)
@@ -658,6 +668,37 @@ impl KeyMethodV2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_method_reports_its_length() {
+        let km = |peer_info: Option<&str>| KeyMethodV2 {
+            pre_master: [1; 48],
+            random1: [2; 32],
+            random2: [3; 32],
+            options: "V4,dev-type tun".to_string(),
+            username: None,
+            password: None,
+            peer_info: peer_info.map(str::to_string),
+        };
+        for peer_info in [Some("IV_VER=2.6.12\nIV_CIPHERS=AES-256-GCM"), None] {
+            let encoded = km(peer_info).encode(false);
+            let mut data = encoded.clone();
+            data.extend_from_slice(b"PUSH_REQUEST\0");
+            let (parsed, used) = KeyMethodV2::parse_prefix(&data).unwrap();
+            assert_eq!(used, encoded.len());
+            assert_eq!(&data[used..], b"PUSH_REQUEST\0");
+            assert_eq!(parsed.peer_info.as_deref(), peer_info);
+            assert_eq!(parsed.options, "V4,dev-type tun");
+        }
+        // Only options, then a control message
+        let mut data = km(None).encode(false);
+        data.truncate(data.len() - 6); // the empty username and password
+        let options_end = data.len();
+        data.extend_from_slice(b"PUSH_REQUEST\0");
+        let (parsed, used) = KeyMethodV2::parse_prefix(&data).unwrap();
+        assert_eq!(used, options_end);
+        assert_eq!(parsed.username, None);
+    }
 
     #[test]
     fn test_push_reply_roundtrip() {

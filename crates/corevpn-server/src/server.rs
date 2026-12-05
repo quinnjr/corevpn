@@ -1925,9 +1925,14 @@ async fn handle_control_packet_locked(
                                 debug!("Received {} bytes of key_method_v2 from {}", n, peer_addr);
 
                                 // Parse client's key_method_v2
-                                match corevpn_protocol::KeyMethodV2::parse(&buf[..n]) {
-                                    Ok(client_km) => {
+                                match corevpn_protocol::KeyMethodV2::parse_prefix(&buf[..n]) {
+                                    Ok((client_km, used)) => {
                                         conn.awaiting_key_method = false;
+                                        // Control messages read along with it
+                                        // are handled with the ones after it
+                                        conn.control_framing
+                                            .pending
+                                            .extend_from_slice(&buf[used..n]);
                                         debug!("Client options: {}", client_km.options);
                                         if let Some(ref pi) = client_km.peer_info {
                                             let summary: Vec<&str> = pi

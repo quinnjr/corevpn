@@ -298,10 +298,7 @@ async fn download_client_config(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/x-openvpn-profile")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", filename),
-        )
+        .header(header::CONTENT_DISPOSITION, content_disposition(&filename))
         .body(content.into())
         .unwrap_or_else(|_| error_response(500, "Failed to build response"))
 }
@@ -428,10 +425,7 @@ async fn download_client_config_mobile(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/x-openvpn-profile")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", filename),
-        )
+        .header(header::CONTENT_DISPOSITION, content_disposition(&filename))
         .body(content.into())
         .unwrap_or_else(|_| error_response(500, "Failed to build response"))
 }
@@ -533,10 +527,7 @@ async fn quick_generate_download(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/x-openvpn-profile")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", filename),
-        )
+        .header(header::CONTENT_DISPOSITION, content_disposition(&filename))
         .body(content.into())
         .unwrap_or_else(|_| error_response(500, "Failed to build response"))
 }
@@ -708,6 +699,21 @@ fn get_session_id_from_state(_state: &WebUiState) -> String {
     "default".to_string()
 }
 
+/// A Content-Disposition attachment header for a (sanitized) file name:
+/// an ASCII `filename` for old clients and the exact name as RFC 6266/5987
+/// `filename*` (UTF-8, percent-encoded), which browsers prefer
+fn content_disposition(filename: &str) -> String {
+    let ascii: String = filename
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { '_' })
+        .collect();
+    format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii,
+        urlencoding::encode(filename)
+    )
+}
+
 /// Sanitize filename for use in Content-Disposition header
 fn sanitize_filename_for_download(filename: &str) -> String {
     // Remove path separators and control characters
@@ -844,6 +850,15 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn download_names_keep_non_ascii_characters() {
+        assert_eq!(
+            super::content_disposition("jürgen_example_com.ovpn"),
+            "attachment; filename=\"j_rgen_example_com.ovpn\"; \
+             filename*=UTF-8''j%C3%BCrgen_example_com.ovpn"
+        );
+    }
+
     #[test]
     fn the_router_builds() {
         // axum rejects malformed routes (e.g. 0.7-style `:id` captures) by

@@ -844,8 +844,14 @@ async fn recv_control(
             socket.send(&packet).await?;
         }
         let wait = TICK.min(deadline - now);
-        if let Ok(received) = tokio::time::timeout(wait, socket.recv(buf)).await {
-            return received.context("Failed to receive from server");
+        match tokio::time::timeout(wait, socket.recv(buf)).await {
+            // An ICMP port unreachable (e.g. the server restarting): like a
+            // lost packet, retried until the deadline
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                tokio::time::sleep(TICK.min(deadline.saturating_duration_since(now))).await;
+            }
+            Ok(received) => return received.context("Failed to receive from server"),
+            Err(_) => {}
         }
     }
 }
@@ -940,6 +946,28 @@ fn offered_data_ciphers(cipher: &str, data_ciphers: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod cipher_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_unreachable_port_is_retried_until_the_deadline() {
+        // A port nothing listens on: the kernel answers with ICMP port
+        // unreachable, which a connected socket reports as ECONNREFUSED
+        let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = closed.local_addr().unwrap();
+        drop(closed);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(target).await.unwrap();
+        let mut session = ProtocolSession::new_client(CipherSuite::default());
+        socket
+            .send(&session.create_hard_reset_client().unwrap())
+            .await
+            .unwrap();
+        let mut buf = [0u8; 2048];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+        let err = recv_control(&socket, &mut session, &mut buf, deadline)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Timed out"), "{err:#}");
+    }
 
     #[test]
     fn offers_configured_cipher_first_and_drops_128_bit() {
