@@ -57,8 +57,6 @@ struct Connection {
     auth_method: AuthMethod,
     /// Transfer statistics
     stats: TransferStats,
-    /// Cached hard reset response for retransmission on UDP retries
-    hard_reset_response: Option<Bytes>,
     /// Pending PUSH_REPLY string (waiting for OAuth authentication)
     pending_push_reply: Option<String>,
     /// OAuth state token for this connection
@@ -86,7 +84,6 @@ impl Connection {
             username: None,
             auth_method: AuthMethod::Unknown,
             stats: TransferStats::default(),
-            hard_reset_response: None,
             pending_push_reply: None,
             oauth_state: None,
             negotiated_cipher: None,
@@ -785,7 +782,7 @@ async fn send_control_timers(server: &VpnServer, socket: &UdpSocket) {
             }
             out.extend(
                 conn.protocol
-                    .get_timer_retransmits()
+                    .get_retransmits()
                     .into_iter()
                     .map(|p| (*addr, p)),
             );
@@ -943,24 +940,31 @@ async fn handle_hard_reset(
     // If so, this is a UDP retransmit — resend the cached response
     // instead of creating a new session (which would change the session ID
     // and confuse the client).
-    // Extract any cached response while holding the lock, then drop the guard
-    // before awaiting the send (avoids holding a sync lock across .await).
-    let cached_response = {
-        let connections = server.connections.read();
-        connections.get(&peer_addr).and_then(|existing| {
-            if !existing.is_stale(Duration::from_secs(30)) {
-                existing.hard_reset_response.clone()
-            } else {
-                None
+    // Build the resend while holding the lock (it gets a fresh tls-auth
+    // packet ID, or the client would drop it as a replay), then drop the
+    // guard before awaiting the send (no sync lock across .await).
+    let retransmit = {
+        let mut connections = server.connections.write();
+        match connections.get_mut(&peer_addr) {
+            Some(existing) if !existing.is_stale(Duration::from_secs(30)) => {
+                Some(existing.protocol.resend_hard_reset_response())
             }
-        })
+            _ => None,
+        }
     };
-    if let Some(cached_response) = cached_response {
-        debug!(
-            "Retransmitting cached hard reset response to {} (UDP retry)",
-            peer_addr
-        );
-        socket.send_to(&cached_response, peer_addr).await?;
+    if let Some(response) = retransmit {
+        if let Some(response) = response {
+            debug!(
+                "Retransmitting hard reset response to {} (UDP retry)",
+                peer_addr
+            );
+            socket.send_to(&response, peer_addr).await?;
+        } else {
+            debug!(
+                "Ignoring repeated hard reset from {} (session active)",
+                peer_addr
+            );
+        }
         return Ok(());
     }
 
@@ -1001,10 +1005,10 @@ async fn handle_hard_reset(
         conn.tls = Some(tls);
     }
 
-    // Send hard reset response and cache it for retransmission
+    // Send hard reset response (resent by `resend_hard_reset_response`
+    // while unacknowledged)
     let response = conn.protocol.create_hard_reset_response()?;
     socket.send_to(&response, peer_addr).await?;
-    conn.hard_reset_response = Some(response.clone());
 
     debug!("Sent hard reset response to {}", peer_addr);
 
@@ -1028,9 +1032,10 @@ async fn handle_control_packet(
     // Collect data we need to send while holding the lock
     let packets_to_send: Vec<Bytes>;
     let mut log_events: Vec<ConnectionEvent> = Vec::new();
-    // Set when the peer is refused (TLS failure, no acceptable cipher):
-    // send what is queued (alert, ACKs), then drop the connection
-    let mut refusal: Option<(ConnectionId, DisconnectReason, String)> = None;
+    // Set when the peer is refused (TLS failure, no acceptable cipher). The
+    // connection is marked closing right away (under the lock), so it only
+    // delivers the refusal and is removed once that is acknowledged.
+    let mut refusal: Option<String> = None;
 
     'locked: {
         // Scope for the write lock - release before any awaits
@@ -1064,7 +1069,7 @@ async fn handle_control_packet(
         // again: one packet out per packet in, so no amplification, and it
         // lets the client re-ACK so the handshake can continue
         if !conn.protocol.peer_confirmed() {
-            pending_packets.extend(conn.hard_reset_response.clone());
+            pending_packets.extend(conn.protocol.resend_hard_reset_response());
         }
 
         match result {
@@ -1108,11 +1113,8 @@ async fn handle_control_packet(
                         // rustls queued an alert (e.g. certificate_revoked);
                         // it is sent below with the ACKs, so the client
                         // learns why instead of timing out
-                        refusal = Some((
-                            conn.connection_id,
-                            DisconnectReason::AuthFailure,
-                            format!("TLS processing failed: {}", e),
-                        ));
+                        conn.closing = Some((Instant::now(), DisconnectReason::AuthFailure));
+                        refusal = Some(format!("TLS processing failed: {}", e));
                     }
 
                     // If TLS handler wants to write, get the data and split
@@ -1276,11 +1278,11 @@ async fn handle_control_packet(
                                             }
                                             pending_packets
                                                 .extend(conn.protocol.create_ack_packet());
-                                            refusal = Some((
-                                                conn.connection_id,
+                                            conn.closing = Some((
+                                                Instant::now(),
                                                 DisconnectReason::AuthFailure,
-                                                reason,
                                             ));
+                                            refusal = Some(reason);
                                             packets_to_send = pending_packets;
                                             break 'locked;
                                         };
@@ -1807,17 +1809,9 @@ async fn handle_control_packet(
         socket.send_to(&packet, peer_addr).await?;
     }
 
-    if let Some((connection_id, reason, error)) = refusal {
-        // Keep the session until the refusal is delivered (the control timer
-        // removes it once acknowledged, or after REFUSAL_LINGER)
-        if let Some(conn) = server
-            .connections
-            .write()
-            .get_mut(&peer_addr)
-            .filter(|conn| conn.connection_id == connection_id)
-        {
-            conn.closing = Some((Instant::now(), reason));
-        }
+    if let Some(error) = refusal {
+        // The session stays (marked closing) until the refusal is delivered;
+        // the control timer removes it, at the latest after REFUSAL_LINGER
         anyhow::bail!(error);
     }
 

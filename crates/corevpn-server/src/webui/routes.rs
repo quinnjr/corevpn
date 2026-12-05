@@ -691,11 +691,7 @@ async fn blocking<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
 /// instead of rewriting them, since a rewritten name would match no
 /// certificate.
 fn client_name_param(name: &str) -> Option<String> {
-    let valid = !name.is_empty()
-        && name.trim() == name
-        && name.chars().count() <= 64
-        && !name.chars().any(char::is_control);
-    valid.then(|| name.to_string())
+    corevpn_config::revocation::is_valid_client_name(name).then(|| name.to_string())
 }
 
 /// Sanitize email input

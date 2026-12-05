@@ -161,6 +161,13 @@ async fn main() -> Result<()> {
         Commands::Revoke { config, user } => {
             let server_config = ServerConfig::load(&config)
                 .with_context(|| format!("Failed to load config from {:?}", config))?;
+            if !corevpn_config::revocation::is_valid_client_name(&user) {
+                anyhow::bail!(
+                    "Invalid client name {:?}: it must be the exact certificate name \
+                     (1-64 characters, no surrounding spaces or control characters)",
+                    user
+                );
+            }
             let path = server_config.revocation_list_path();
             corevpn_config::RevocationList::update(&path, |list| list.revoke(&user))
                 .with_context(|| format!("Failed to update {:?}", path))?;

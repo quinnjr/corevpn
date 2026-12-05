@@ -585,45 +585,69 @@ impl ProtocolSession {
         }
     }
 
-    /// Get packets needing retransmission
+    /// Get packets needing retransmission.
+    ///
+    /// Empty until the peer has confirmed it receives our packets
+    /// ([`Self::peer_confirmed`]): otherwise one spoofed hard reset would
+    /// make the server send to the forged address again and again
+    /// (reflection). An unconfirmed peer instead gets
+    /// [`Self::resend_hard_reset_response`], one packet per packet it sends.
     pub fn get_retransmits(&mut self) -> Vec<Bytes> {
+        if !self.peer_confirmed {
+            return Vec::new();
+        }
         self.reliable
             .get_retransmits()
             .into_iter()
-            .map(|(id, data)| {
-                // Rebuild the packet with the same ID and type
-                let opcode = self
-                    .reliable_opcodes
-                    .get(&id)
-                    .copied()
-                    .unwrap_or(OpCode::ControlV1);
-                let key_id = if opcode == OpCode::ControlV1 {
-                    self.current_key_id
-                } else {
-                    KeyId::default()
-                };
-                let packet = crate::packet::ControlPacketData {
-                    header: crate::PacketHeader {
-                        opcode,
-                        key_id,
-                        session_id: Some(self.local_session_id),
-                        hmac: None,
-                        packet_id: None,
-                        timestamp: None,
-                    },
-                    remote_session_id: self.remote_session_id,
-                    acks: vec![],
-                    message_packet_id: Some(id),
-                    payload: data,
-                };
-                let serialized = Packet::Control(packet).serialize();
-                self.maybe_wrap_tls_auth(serialized.freeze())
-            })
+            .map(|(id, data)| self.rebuild_reliable_packet(id, data))
             .collect()
     }
 
+    /// The hard reset response again, if it is still unacknowledged, with
+    /// a fresh tls-auth packet ID (resending the original bytes would be
+    /// dropped by the peer as a replay)
+    pub fn resend_hard_reset_response(&mut self) -> Option<Bytes> {
+        let id = self
+            .reliable_opcodes
+            .iter()
+            .find(|(_, opcode)| **opcode == OpCode::HardResetServerV2)
+            .map(|(id, _)| *id)?;
+        let data = self.reliable.pending_data(id)?;
+        Some(self.rebuild_reliable_packet(id, data))
+    }
+
+    /// Serialize a reliable packet again with its original ID and type
+    fn rebuild_reliable_packet(&mut self, id: u32, data: Bytes) -> Bytes {
+        let opcode = self
+            .reliable_opcodes
+            .get(&id)
+            .copied()
+            .unwrap_or(OpCode::ControlV1);
+        let key_id = if opcode == OpCode::ControlV1 {
+            self.current_key_id
+        } else {
+            KeyId::default()
+        };
+        let packet = crate::packet::ControlPacketData {
+            header: crate::PacketHeader {
+                opcode,
+                key_id,
+                session_id: Some(self.local_session_id),
+                hmac: None,
+                packet_id: None,
+                timestamp: None,
+            },
+            remote_session_id: self.remote_session_id,
+            acks: vec![],
+            message_packet_id: Some(id),
+            payload: data,
+        };
+        let serialized = Packet::Control(packet).serialize();
+        self.maybe_wrap_tls_auth(serialized.freeze())
+    }
+
     /// Whether the peer has acknowledged one of our packets with our
-    /// session ID (see [`Self::get_timer_retransmits`])
+    /// session ID (see [`Self::get_retransmits`])
     pub fn peer_confirmed(&self) -> bool {
         self.peer_confirmed
     }
@@ -631,20 +655,6 @@ impl ProtocolSession {
     /// Whether sent control packets await ACKs or TLS data awaits window room
     pub fn has_unacked_control_data(&self) -> bool {
         self.reliable.has_pending() || !self.send_queue.is_empty()
-    }
-
-    /// Retransmits to send on a timer (with no packet from the peer to
-    /// answer). Empty until the peer has confirmed it receives our packets:
-    /// otherwise one spoofed hard reset would make the server send its
-    /// response to the forged address again and again (reflection). An
-    /// unconfirmed peer that retransmits its hard reset gets the cached
-    /// response instead.
-    pub fn get_timer_retransmits(&mut self) -> Vec<Bytes> {
-        if self.peer_confirmed {
-            self.get_retransmits()
-        } else {
-            Vec::new()
-        }
     }
 
     /// Whether a control packet went unacknowledged through every
@@ -777,7 +787,7 @@ mod tests {
             .process_packet(&client.create_hard_reset_client().unwrap())
             .unwrap();
         let response = server.create_hard_reset_response().unwrap();
-        assert!(server.get_timer_retransmits().is_empty(), "reflection");
+        assert!(server.get_retransmits().is_empty(), "reflection");
 
         // A spoofed follow-up that cannot echo our session ID confirms
         // nothing: the server's TLS output stays queued
@@ -792,7 +802,7 @@ mod tests {
             .create_control_packets(Bytes::from_static(b"server flight"))
             .unwrap();
         assert!(flight.is_empty(), "TLS data sent to an unconfirmed peer");
-        assert!(server.get_timer_retransmits().is_empty(), "reflection");
+        assert!(server.get_retransmits().is_empty(), "reflection");
 
         // Once the real client ACKs the response with our session ID, the
         // queued flight is released and retransmitted on the timer
@@ -800,7 +810,33 @@ mod tests {
         let ack = client.create_ack_packet().unwrap();
         server.process_packet(&ack).unwrap();
         assert_eq!(server.take_queued_control_packets().unwrap().len(), 1);
-        assert_eq!(server.get_timer_retransmits().len(), 1);
+        assert_eq!(server.get_retransmits().len(), 1);
+    }
+
+    #[test]
+    fn hard_reset_response_resend_is_rewrapped_and_stops_once_acked() {
+        let key = || corevpn_crypto::HmacAuth::from_single_key([7u8; 32]);
+        let mut client = ProtocolSession::new_client(CipherSuite::default());
+        let mut server = ProtocolSession::new_server(CipherSuite::default());
+        client.set_tls_auth(key());
+        server.set_tls_auth(key());
+        server
+            .process_packet(&client.create_hard_reset_client().unwrap())
+            .unwrap();
+        let first = server.create_hard_reset_response().unwrap();
+        let resend = server.resend_hard_reset_response().unwrap();
+        assert_ne!(
+            first, resend,
+            "a byte-identical resend is a tls-auth replay"
+        );
+
+        // The client accepts both copies (no ReplayDetected) ...
+        client.process_packet(&first).unwrap();
+        client.process_packet(&resend).unwrap();
+        // ... and once its ACK arrives there is nothing left to resend
+        let ack = client.create_ack_packet().unwrap();
+        server.process_packet(&ack).unwrap();
+        assert!(server.resend_hard_reset_response().is_none());
     }
 
     #[test]
@@ -812,6 +848,7 @@ mod tests {
             ..ReliableConfig::default()
         };
         let mut client = ProtocolSession::with_reliable_config(CipherSuite::default(), config);
+        client.peer_confirmed = true; // a client session (it chose its server)
         client.create_hard_reset_client().unwrap();
 
         for _ in 0..3 {

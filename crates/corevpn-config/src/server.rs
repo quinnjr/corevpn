@@ -1045,12 +1045,14 @@ impl ServerConfig {
         self.server.data_dir.join("ca.key")
     }
 
-    /// Get the revoked-clients list path
+    /// Get the revoked-clients list path. A relative `revocation_list` is
+    /// resolved against the data directory, so the server, the CLI and the
+    /// web UI agree on the file whatever their working directories.
     pub fn revocation_list_path(&self) -> PathBuf {
-        self.security
-            .revocation_list
-            .clone()
-            .unwrap_or_else(|| self.server.data_dir.join("revoked-clients.json"))
+        match &self.security.revocation_list {
+            Some(path) => self.server.data_dir.join(path), // join keeps absolute paths
+            None => self.server.data_dir.join("revoked-clients.json"),
+        }
     }
 
     /// Get server certificate path
@@ -1108,6 +1110,12 @@ mod tests {
         assert_eq!(
             config.revocation_list_path(),
             PathBuf::from("/shared/revoked.json")
+        );
+        // Relative paths are under the data directory, not the CWD
+        config.apply_revocation_list_override(Some("lists/revoked.json".into()));
+        assert_eq!(
+            config.revocation_list_path(),
+            config.server.data_dir.join("lists/revoked.json")
         );
     }
 

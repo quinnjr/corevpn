@@ -13,6 +13,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ConfigError, Result};
 
+/// Whether `name` can be a client name (certificate Common Name) to revoke:
+/// non-empty, at most 64 characters, no surrounding whitespace and no
+/// control characters. Names are matched exactly, so a name is rejected
+/// rather than rewritten (a rewritten name would match no certificate).
+pub fn is_valid_client_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && name.chars().count() <= 64
+        && !name.chars().any(char::is_control)
+}
+
 /// How long to wait for another process holding the list's lock
 const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 

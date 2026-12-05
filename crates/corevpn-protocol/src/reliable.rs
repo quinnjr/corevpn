@@ -89,6 +89,11 @@ impl ReliableTransport {
         }
     }
 
+    /// Payload of a sent packet still awaiting its ACK
+    pub fn pending_data(&self, packet_id: u32) -> Option<Bytes> {
+        self.pending.get(&packet_id).map(|p| p.data.clone())
+    }
+
     /// Whether `packet_id` was sent and is still awaiting its ACK
     pub fn is_pending(&self, packet_id: u32) -> bool {
         self.pending.contains_key(&packet_id)
@@ -137,16 +142,16 @@ impl ReliableTransport {
     /// followed by any buffered packets it makes contiguous. Empty if the
     /// packet is out of order (it is buffered) or a duplicate.
     pub fn receive(&mut self, packet_id: u32, data: Bytes) -> Result<Vec<Bytes>> {
-        // ACK only packets that are delivered, buffered or already received
-        // (a duplicate means our ACK was lost). A packet dropped because the
-        // buffer is full must not be ACKed, or the peer never resends it.
+        // Only packets within MAX_OUT_OF_ORDER of the next expected one are
+        // buffered, which also bounds the buffer (DoS). Packets further
+        // ahead could not become contiguous soon, and buffering them would
+        // let a spoofer block real reordering: they are dropped without an
+        // ACK (the peer resends them). Everything else is ACKed: delivered,
+        // buffered, or a duplicate (our earlier ACK may have been lost).
         if packet_id > self.next_recv_id
-            && !self.out_of_order.contains_key(&packet_id)
-            && self.out_of_order.len() >= Self::MAX_OUT_OF_ORDER
+            && packet_id - self.next_recv_id > Self::MAX_OUT_OF_ORDER as u32
         {
-            return Err(ProtocolError::InvalidPacket(
-                "too many out-of-order packets".into(),
-            ));
+            return Ok(Vec::new());
         }
         self.pending_acks.push_back(packet_id);
 
@@ -380,18 +385,41 @@ mod tests {
     }
 
     #[test]
-    fn packet_dropped_for_a_full_buffer_is_not_acked() {
+    fn far_future_packets_are_dropped_unacked() {
         let mut transport = ReliableTransport::new(ReliableConfig::default());
-        for id in 1..=ReliableTransport::MAX_OUT_OF_ORDER as u32 {
-            transport.receive(id, Bytes::new()).unwrap();
-        }
-        transport.get_acks();
-        let overflow = ReliableTransport::MAX_OUT_OF_ORDER as u32 + 1;
-        assert!(transport.receive(overflow, Bytes::new()).is_err());
+        let far = ReliableTransport::MAX_OUT_OF_ORDER as u32 + 1;
+        assert!(transport.receive(far, Bytes::new()).unwrap().is_empty());
         assert!(transport.get_acks().is_empty());
-        // Duplicates are still ACKed (our earlier ACK may have been lost)
-        transport.receive(1, Bytes::new()).unwrap();
-        assert_eq!(transport.get_acks(), vec![1]);
+        // ...and do not take buffer space from real reordering
+        assert!(
+            transport
+                .receive(2, Bytes::from_static(b"b"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            transport
+                .receive(0, Bytes::from_static(b"a"))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            transport
+                .receive(1, Bytes::from_static(b"m"))
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn duplicates_are_acked_again() {
+        let mut transport = ReliableTransport::new(ReliableConfig::default());
+        transport.receive(0, Bytes::new()).unwrap();
+        transport.get_acks();
+        assert!(transport.receive(0, Bytes::new()).unwrap().is_empty());
+        assert_eq!(transport.get_acks(), vec![0]);
     }
 
     #[test]
