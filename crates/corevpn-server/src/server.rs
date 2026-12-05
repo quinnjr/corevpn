@@ -1132,6 +1132,38 @@ fn remove_connection_if(
     take_connection(server, map, addr)
 }
 
+/// The keepalive ping interval pushed to clients (seconds): a live client
+/// sends something at least this often
+const KEEPALIVE_PING_SEC: u32 = 10;
+
+/// How long an established session may stay silent before it can give its
+/// place to a new one at max_clients: two keepalive pings, so a live client
+/// is never dropped
+const SILENT_SESSION_LIMIT: Duration = Duration::from_secs(2 * KEEPALIVE_PING_SEC as u64);
+
+/// At max_clients: remove the established session (other than at
+/// `except`) silent the longest, if beyond [`SILENT_SESSION_LIMIT`].
+/// Sessions waiting for an OAuth login are silent by design and kept.
+fn evict_silent_session(
+    server: &VpnServer,
+    map: &mut HashMap<SocketAddr, Connection>,
+    except: SocketAddr,
+) -> Option<Connection> {
+    let (addr, id) = map
+        .iter()
+        .filter(|(addr, c)| {
+            **addr != except
+                && c.tls_admitted
+                && c.closing.is_none()
+                && c.oauth_state.is_none()
+                && c.protocol.state() == ProtocolState::Established
+                && c.last_activity.elapsed() > SILENT_SESSION_LIMIT
+        })
+        .max_by_key(|(_, c)| c.last_activity.elapsed())
+        .map(|(addr, c)| (*addr, c.connection_id))?;
+    remove_connection_if(server, map, &addr, id)
+}
+
 /// Remove the session at `addr` and release its resources. A provisional
 /// successor (see [`Connection::successor`]) takes its place: the old
 /// session is gone, so it has nothing left to protect.
@@ -1535,9 +1567,6 @@ async fn handle_hard_reset(
     // Send hard reset response (resent by `resend_hard_reset_response`
     // while unacknowledged)
     let response = conn.protocol.create_hard_reset_response()?;
-    socket.send_to(&response, peer_addr).await?;
-
-    debug!("Sent hard reset response to {}", peer_addr);
 
     // Store the session: as the live session's successor, or replacing a
     // stale session (or none)
@@ -1570,6 +1599,18 @@ async fn handle_hard_reset(
         log_disconnect(server, &old, DisconnectReason::ConnectionReset).await;
         if let Some(successor) = successor {
             log_disconnect(server, &successor, DisconnectReason::ConnectionReset).await;
+        }
+    }
+
+    // After the session is stored: a failed send is only logged (the
+    // response is resent while unacknowledged, see
+    // `resend_hard_reset_response`), not a reason to drop the session
+    match socket.send_to(&response, peer_addr).await {
+        Ok(_) => {
+            debug!("Sent hard reset response to {}", peer_addr);
+        }
+        Err(e) => {
+            debug!("Hard reset response to {} failed: {}", peer_addr, e);
         }
     }
 
@@ -1715,10 +1756,33 @@ async fn handle_control_packet_locked(
     // The session this packet went to: if it is a successor whose TLS
     // handshake just completed, it replaces the live session
     let candidate: ConnectionId;
+    // A silent session removed to make room for this one (max_clients)
+    let mut evicted_for_room: Option<Connection> = None;
 
     'locked: {
         // Scope for the write lock - release before any awaits
         let mut connections = server.connections.write();
+        // At max_clients, a session about to start its TLS handshake may
+        // take the place of a silent one (e.g. of a client that restarted
+        // from another port), so restarts are not locked out until idle
+        // cleanup
+        let max = server.config.server.max_clients as usize;
+        if server.admitted_sessions.load(Ordering::Relaxed) >= max
+            && data
+                .first()
+                .is_some_and(|b| b >> 3 == OpCode::ControlV1 as u8)
+        {
+            let wants_admission = connections.get_mut(&peer_addr).is_some_and(|c| {
+                let main_counted = c.tls_admitted && c.closing.is_none();
+                let main_id = c.connection_id;
+                let routed = c.route(session_id.as_ref());
+                let replaces_counted = routed.connection_id != main_id && main_counted;
+                !routed.tls_admitted && routed.closing.is_none() && !replaces_counted
+            });
+            if wants_admission {
+                evicted_for_room = evict_silent_session(server, &mut connections, peer_addr);
+            }
+        }
         // A successor may take over its predecessor's VPN address if the
         // pool is full (the predecessor is replaced once it authenticates)
         let mut predecessor_address = None;
@@ -2434,7 +2498,7 @@ async fn handle_control_packet_locked(
                                                         }
                                                     }
 
-                                                    push_reply.ping = 10;
+                                                    push_reply.ping = KEEPALIVE_PING_SEC;
                                                     push_reply.ping_restart = 60;
 
                                                     // Push renegotiation interval from config
@@ -2820,6 +2884,16 @@ async fn handle_control_packet_locked(
 
         packets_to_send = pending_packets;
     } // Lock released here
+
+    if let Some(conn) = &evicted_for_room {
+        info!(
+            "Dropping {} (silent for {}s) to make room for {}",
+            conn.peer_addr,
+            conn.last_activity.elapsed().as_secs(),
+            peer_addr
+        );
+        log_disconnect(server, conn, DisconnectReason::IdleTimeout).await;
+    }
 
     // Log any events
     for event in log_events {
@@ -4527,6 +4601,93 @@ mod revocation_tests {
             server.connections.read()[&peer].data_cipher.as_deref(),
             Some("CHACHA20-POLY1305")
         );
+    }
+
+    /// A new client's ClientHello from `peer`: whether it was refused as
+    /// the server being full
+    async fn hello_refused(
+        server: &VpnServer,
+        ca: &corevpn_crypto::CertificateAuthority,
+        socket: &UdpSocket,
+        peer: SocketAddr,
+    ) -> bool {
+        let (mut client, mut tls) = start_client(server, socket, peer, ca, None).await;
+        let response = next_datagram(socket).await.unwrap();
+        client.process_packet(&response).unwrap();
+        let mut packets: Vec<Bytes> = client.create_ack_packet().into_iter().collect();
+        while let Some(out) = tls.get_outgoing().unwrap() {
+            packets.extend(client.create_control_packets(out).unwrap());
+        }
+        let mut refused = false;
+        for packet in &packets {
+            refused |= handle_control_packet(server, socket, peer, packet)
+                .await
+                .is_err_and(|e| e.to_string().contains("server is full"));
+        }
+        refused
+    }
+
+    #[tokio::test]
+    async fn a_failed_hard_reset_response_keeps_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path()).await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Sending to port 0 fails (EINVAL)
+        let peer: SocketAddr = ([127, 0, 0, 1], 0).into();
+        let mut client = ProtocolSession::new_client(CipherSuite::default());
+        let hard_reset = client.create_hard_reset_client().unwrap();
+        handle_hard_reset(&server, &socket, peer, &hard_reset)
+            .await
+            .unwrap();
+        let mut connections = server.connections.write();
+        let conn = connections.get_mut(&peer).expect("the session is kept");
+        assert!(
+            conn.protocol.resend_hard_reset_response().is_some(),
+            "resent later"
+        );
+    }
+
+    #[tokio::test]
+    async fn at_max_clients_a_silent_session_makes_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut server, ca) = pq_test_server(dir.path()).await;
+        server.config.server.max_clients = 1;
+        let first_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first = first_socket.local_addr().unwrap();
+        let (mut client, mut tls) = start_client(&server, &first_socket, first, &ca, None).await;
+        pump_handshake(&server, &first_socket, first, &mut client, &mut tls, false).await;
+        server
+            .connections
+            .write()
+            .get_mut(&first)
+            .unwrap()
+            .protocol
+            .set_state(ProtocolState::Established);
+
+        // While the first session is live, the server is full
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = socket.local_addr().unwrap();
+        assert!(
+            hello_refused(&server, &ca, &socket, peer).await,
+            "a live session is kept"
+        );
+        assert!(server.connections.read().contains_key(&first));
+
+        // Once it has been silent for two keepalive pings, it gives its place
+        server
+            .connections
+            .write()
+            .get_mut(&first)
+            .unwrap()
+            .last_activity = Instant::now() - SILENT_SESSION_LIMIT - Duration::from_secs(1);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = socket.local_addr().unwrap();
+        assert!(
+            !hello_refused(&server, &ca, &socket, peer).await,
+            "admitted"
+        );
+        assert!(!server.connections.read().contains_key(&first));
+        assert_eq!(server.admitted_sessions.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
