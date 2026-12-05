@@ -2891,16 +2891,6 @@ async fn handle_control_packet_locked(
         packets_to_send = pending_packets;
     } // Lock released here
 
-    if let Some(conn) = &evicted_for_room {
-        info!(
-            "Dropping {} (silent for {}s) to make room for {}",
-            conn.peer_addr,
-            conn.last_activity.elapsed().as_secs(),
-            peer_addr
-        );
-        log_disconnect(server, conn, DisconnectReason::IdleTimeout).await;
-    }
-
     // Log any events
     for event in log_events {
         server.log_event(event).await;
@@ -4664,6 +4654,8 @@ mod revocation_tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut server, ca) = pq_test_server(dir.path()).await;
         server.config.server.max_clients = 1;
+        let logger = Arc::new(crate::connection_log::MemoryConnectionLogger::new(1000));
+        server.connection_logger = logger.clone();
         let first_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let first = first_socket.local_addr().unwrap();
         let (mut client, mut tls) = start_client(&server, &first_socket, first, &ca, None).await;
@@ -4675,6 +4667,7 @@ mod revocation_tests {
             .unwrap()
             .protocol
             .set_state(ProtocolState::Established);
+        let first_id = server.connections.read()[&first].connection_id;
 
         // Packets from a session whose peer has not confirmed it (e.g.
         // spoofed) evict nothing, even once the first session is silent
@@ -4727,6 +4720,13 @@ mod revocation_tests {
         );
         assert!(!server.connections.read().contains_key(&first));
         assert_eq!(server.admitted_sessions.load(Ordering::Relaxed), 1);
+        // Its disconnect is logged once
+        let events = logger.query_connection(first_id).await.unwrap().unwrap();
+        let disconnects = events
+            .iter()
+            .filter(|e| matches!(e, ConnectionEvent::Disconnected { .. }))
+            .count();
+        assert_eq!(disconnects, 1, "{events:?}");
     }
 
     #[tokio::test]
