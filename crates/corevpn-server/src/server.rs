@@ -211,7 +211,9 @@ struct FileRevocationCheck {
 impl FileRevocationCheck {
     /// Load the list; fails if the file exists but cannot be parsed
     fn load(path: PathBuf) -> Result<Self> {
-        if !path.exists() {
+        // Only a file known to be absent: one that cannot be reached (e.g.
+        // a permission error) is a read error below, not a missing list
+        if matches!(path.try_exists(), Ok(false)) {
             warn!(
                 "Revocation list {} does not exist: no client is revoked. If clients \
                  were revoked before, check the volume or path (security.revocation_list, \
@@ -252,7 +254,13 @@ impl FileRevocationCheck {
         if bytes.trim_ascii().is_empty() {
             return Ok(corevpn_config::RevocationList::default());
         }
-        serde_json::from_slice(bytes).map_err(|e| anyhow::anyhow!("{}: {}", path.display(), e))
+        let parsed: corevpn_config::RevocationList = serde_json::from_slice(bytes)
+            .map_err(|e| anyhow::anyhow!("{}: {}", path.display(), e))?;
+        // One entry per name, at its highest generation, as
+        // RevocationList::load reads it (a hand-merged file may repeat one)
+        let mut list = corevpn_config::RevocationList::default();
+        list.merge(&parsed);
+        Ok(list)
     }
 
     /// Re-read the file (blocking I/O; call off the async runtime) and add
@@ -5020,6 +5028,18 @@ mod revocation_tests {
         let evicted = evict_silent_session(&server, &mut map, except).unwrap();
         assert_eq!(evicted.connection_id, other_id);
         assert!(evict_silent_session(&server, &mut map, except).is_none());
+    }
+
+    #[test]
+    fn the_server_reads_a_repeated_revoked_name_once() {
+        let list = FileRevocationCheck::parse(
+            Path::new("revoked.json"),
+            br#"{"revoked":[{"name":"alice","revoked_through_generation":0},
+                {"name":"alice","revoked_through_generation":3}]}"#,
+        )
+        .unwrap();
+        assert_eq!(list.revoked.len(), 1);
+        assert_eq!(list.revoked[0].revoked_through_generation, 3);
     }
 
     #[tokio::test]
