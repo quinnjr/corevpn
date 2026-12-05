@@ -653,6 +653,21 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
         }
     });
 
+    // The OAuth listener (possibly on a privileged port such as 443) and its
+    // TLS key are set up while still privileged too
+    let oauth_listener = match config.oauth.as_ref().filter(|o| o.enabled) {
+        Some(oauth) => {
+            match bind_oauth_server(oauth.oauth_port, Path::new(&config.server.data_dir)).await {
+                Ok(bound) => Some(bound),
+                Err(e) => {
+                    error!("OAuth HTTPS server error: {}", e);
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
     // Drop privileges after binding and TUN creation (if running as root)
     drop_privileges(&server.config)?;
 
@@ -706,14 +721,12 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
         tokio::sync::mpsc::channel::<AuthCompleted>(32);
 
     // Start OAuth HTTP server if OAuth is enabled
-    let oauth_enabled = config.oauth.as_ref().map(|o| o.enabled).unwrap_or(false);
-    if oauth_enabled {
-        let oauth_config = config.oauth.clone().unwrap();
+    if let (Some(oauth_config), Some((listener, tls_acceptor))) =
+        (config.oauth.clone(), oauth_listener)
+    {
         let pending_oauths = server.pending_oauths.clone();
         let auth_tx = auth_completed_tx.clone();
         let oauth_base_url = build_oauth_base_url(&oauth_config, &config.server.public_host);
-        let listen_port = oauth_config.oauth_port;
-        let oauth_data_dir = std::path::PathBuf::from(&config.server.data_dir);
 
         tokio::spawn(async move {
             if let Err(e) = run_oauth_server(
@@ -721,8 +734,8 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
                 pending_oauths,
                 auth_tx,
                 oauth_base_url,
-                listen_port,
-                oauth_data_dir,
+                listener,
+                tls_acceptor,
             )
             .await
             {
@@ -1561,10 +1574,19 @@ async fn handle_control_packet(
                         let mut buf = vec![0u8; 65536];
                         match tls.read_plaintext(&mut buf) {
                             Err(e) => {
-                                warn!(
-                                    "Failed to read TLS plaintext (key_method_v2) from {}: {}",
-                                    peer_addr, e
-                                );
+                                // Held-back TLS bytes failed to process:
+                                // refuse like any TLS failure, sending
+                                // rustls's alert
+                                conn.closing =
+                                    Some((Instant::now(), DisconnectReason::ProtocolError));
+                                refusal = Some(format!(
+                                    "TLS processing failed reading key_method_v2: {}",
+                                    e
+                                ));
+                                while let Ok(Some(alert)) = tls.get_outgoing() {
+                                    pending_packets
+                                        .extend(conn.protocol.create_control_packets(alert)?);
+                                }
                             }
                             Ok(0) => {
                                 debug!(
@@ -2161,11 +2183,15 @@ async fn handle_control_packet(
                                 Ok(n) => plaintext.extend_from_slice(&buf[..n]),
                                 Err(e) => {
                                     // Held-back TLS bytes failed to process:
-                                    // refuse like any TLS failure, still
-                                    // sending this batch's ACKs and alert
+                                    // refuse like any TLS failure, sending
+                                    // this batch's ACKs and rustls's alert
                                     conn.closing =
                                         Some((Instant::now(), DisconnectReason::ProtocolError));
                                     refusal = Some(format!("TLS processing failed: {}", e));
+                                    while let Ok(Some(alert)) = tls.get_outgoing() {
+                                        pending_packets
+                                            .extend(conn.protocol.create_control_packets(alert)?);
+                                    }
                                     break;
                                 }
                             }
@@ -2185,7 +2211,10 @@ async fn handle_control_packet(
                             }
                         }
 
-                        if push_requested && conn.protocol.state() == ProtocolState::Established {
+                        if push_requested
+                            && refusal.is_none()
+                            && conn.protocol.state() == ProtocolState::Established
+                        {
                             if let Some(ref reply_str) = conn.pending_push_reply {
                                 debug!(
                                     "Responding to PUSH_REQUEST from {} with stored PUSH_REPLY",
@@ -2594,7 +2623,7 @@ fn set_resource_limits() -> Result<()> {
 
 /// Drop privileges after binding privileged ports
 fn drop_privileges(config: &ServerConfig) -> Result<()> {
-    use nix::unistd::{Gid, Uid, getuid, setgid, setgroups, setuid};
+    use nix::unistd::{Gid, Uid, getuid, setgid, setuid};
     use std::os::unix::fs::MetadataExt;
 
     // Only drop if running as root
@@ -2647,7 +2676,9 @@ fn drop_privileges(config: &ServerConfig) -> Result<()> {
     if let (Some(uid), Some(gid)) = (target_uid, target_gid) {
         // Drop root's supplementary groups (e.g. 0, disk, adm), then set
         // the group, then the user
-        setgroups(&[gid])?;
+        // (nix has no setgroups on Apple platforms)
+        #[cfg(not(target_vendor = "apple"))]
+        nix::unistd::setgroups(&[gid])?;
         setgid(gid)?;
         setuid(uid)?;
         info!("Dropped privileges to UID {} GID {}", uid, gid);
@@ -2861,29 +2892,12 @@ async fn handle_auth_completed(
 ///
 /// Serves over TLS using the VPN server's certificate and key so that
 /// Google OAuth (which requires HTTPS redirect URIs) works correctly.
-async fn run_oauth_server(
-    oauth_config: corevpn_config::server::OAuthSettings,
-    pending_oauths: PendingOAuthMap,
-    auth_completed_tx: tokio::sync::mpsc::Sender<AuthCompleted>,
-    oauth_base_url: String,
+/// Bind the OAuth HTTPS listener and load its certificate (before the
+/// server drops root: the port may be privileged, the key root-only)
+async fn bind_oauth_server(
     listen_port: u16,
-    data_dir: std::path::PathBuf,
-) -> Result<()> {
-    use axum::{Router, routing::get};
-
-    let state = OAuthState {
-        config: oauth_config,
-        pending_oauths,
-        auth_completed_tx,
-        oauth_base_url,
-    };
-
-    let app = Router::new()
-        .route("/auth/start", get(oauth_start))
-        .route("/auth/callback", get(oauth_callback))
-        .route("/auth/complete", axum::routing::post(oauth_complete))
-        .with_state(state);
-
+    data_dir: &Path,
+) -> Result<(tokio::net::TcpListener, tokio_rustls::TlsAcceptor)> {
     let bind_addr = format!("0.0.0.0:{}", listen_port);
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
 
@@ -2902,9 +2916,35 @@ async fn run_oauth_server(
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| anyhow::anyhow!("Failed to build TLS config for OAuth: {}", e))?;
-    let tls_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
-
     info!("OAuth HTTPS server listening on {}", bind_addr);
+    Ok((
+        listener,
+        tokio_rustls::TlsAcceptor::from(Arc::new(tls_config)),
+    ))
+}
+
+async fn run_oauth_server(
+    oauth_config: corevpn_config::server::OAuthSettings,
+    pending_oauths: PendingOAuthMap,
+    auth_completed_tx: tokio::sync::mpsc::Sender<AuthCompleted>,
+    oauth_base_url: String,
+    listener: tokio::net::TcpListener,
+    tls_acceptor: tokio_rustls::TlsAcceptor,
+) -> Result<()> {
+    use axum::{Router, routing::get};
+
+    let state = OAuthState {
+        config: oauth_config,
+        pending_oauths,
+        auth_completed_tx,
+        oauth_base_url,
+    };
+
+    let app = Router::new()
+        .route("/auth/start", get(oauth_start))
+        .route("/auth/callback", get(oauth_callback))
+        .route("/auth/complete", axum::routing::post(oauth_complete))
+        .with_state(state);
 
     loop {
         let (tcp_stream, addr) = listener.accept().await?;

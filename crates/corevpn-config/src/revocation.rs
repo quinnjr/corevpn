@@ -129,11 +129,13 @@ impl RevocationList {
                 let mut options = std::fs::OpenOptions::new();
                 options.write(true);
                 // Never through a symlink: root (e.g. `corevpn-server revoke`)
-                // would lock and chmod whatever a planted link points to
+                // would lock and chmod whatever a planted link points to.
+                // Non-blocking, so a planted FIFO cannot hang the open (the
+                // flag does not affect flock on the regular file it must be)
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::OpenOptionsExt as _;
-                    options.custom_flags(libc::O_NOFOLLOW);
+                    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
                 }
                 options.open(&lock_path)?
             }
@@ -413,6 +415,20 @@ mod tests {
             "{err}"
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_lock_file_is_refused_without_hanging() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(path.with_extension("json.lock"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // Without O_NONBLOCK this open would block forever (no reader)
+        assert!(RevocationList::update(&path, |list| list.revoke("alice")).is_err());
     }
 
     #[cfg(unix)]

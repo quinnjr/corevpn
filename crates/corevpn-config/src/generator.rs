@@ -283,10 +283,10 @@ fn write_file_atomically(path: &Path, content: &[u8], mode: u32) -> std::io::Res
     #[cfg(not(unix))]
     let device = false;
     if device || is_stream_path(path) {
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path)?;
+        // Appending: a reopened /dev/stdout has its own offset, so writing
+        // from 0 would overwrite what the redirected file already holds
+        // (`>>`); on a device or pipe it makes no difference
+        let mut out = std::fs::OpenOptions::new().append(true).open(path)?;
         return out.write_all(content);
     }
 

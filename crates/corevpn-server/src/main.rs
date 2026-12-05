@@ -222,7 +222,9 @@ fn generate_client_config(
     use corevpn_config::generator::ConfigGenerator;
     use corevpn_crypto::CertificateAuthority;
 
-    println!("Generating client configuration for: {}", username);
+    // Status goes to stderr: the config itself may go to stdout
+    // (`--output /dev/stdout`)
+    eprintln!("Generating client configuration for: {}", username);
 
     // Load CA
     let ca_cert =
@@ -249,11 +251,11 @@ fn generate_client_config(
     corevpn_config::generator::write_private_file(&output_path, generated.ovpn_content.as_bytes())
         .context("Failed to write config file")?;
 
-    println!("Client configuration saved to: {:?}", output_path);
-    println!("\nTo connect:");
-    println!("  1. Copy this file to your device");
-    println!("  2. Import into your OpenVPN client");
-    println!("  3. Connect!");
+    eprintln!("Client configuration saved to: {:?}", output_path);
+    eprintln!("\nTo connect:");
+    eprintln!("  1. Copy this file to your device");
+    eprintln!("  2. Import into your OpenVPN client");
+    eprintln!("  3. Connect!");
 
     Ok(())
 }
