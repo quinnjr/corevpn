@@ -118,7 +118,7 @@ impl VpnClient {
         let hard_reset = session
             .create_hard_reset_client()
             .map_err(|e| anyhow::anyhow!("Failed to create hard reset: {}", e))?;
-        socket.send(&hard_reset).await?;
+        send_lossy(&socket, &hard_reset).await?;
 
         // Phase 2: Wait for server's hard reset response
         // (recv_control resends our hard reset while waiting, so one lost
@@ -151,7 +151,7 @@ impl VpnClient {
 
         // Send ACK for server's hard reset
         if let Some(ack) = session.create_ack_packet() {
-            socket.send(&ack).await?;
+            send_lossy(&socket, &ack).await?;
             debug!("Sent ACK for server hard reset");
         }
 
@@ -171,7 +171,7 @@ impl VpnClient {
             .create_control_packets(client_hello)
             .map_err(|e| anyhow::anyhow!("Failed to create control packets: {}", e))?;
         for pkt in &ctrl_packets {
-            socket.send(pkt).await?;
+            send_lossy(&socket, pkt).await?;
         }
         debug!("Sent ClientHello ({} control packets)", ctrl_packets.len());
 
@@ -226,7 +226,7 @@ impl VpnClient {
             // flight spans several send windows and waits for these ACKs.
             if session.should_send_ack() {
                 if let Some(ack) = session.create_ack_packet() {
-                    socket.send(&ack).await?;
+                    send_lossy(&socket, &ack).await?;
                 }
             }
 
@@ -265,7 +265,7 @@ impl VpnClient {
                                         anyhow::anyhow!("Failed to create control packets: {}", e)
                                     })?;
                                 for pkt in &ctrl_packets {
-                                    socket.send(pkt).await?;
+                                    send_lossy(&socket, pkt).await?;
                                 }
                             } else {
                                 break;
@@ -286,13 +286,13 @@ impl VpnClient {
                 .take_queued_control_packets()
                 .map_err(|e| anyhow::anyhow!("Failed to create control packets: {}", e))?
             {
-                socket.send(&pkt).await?;
+                send_lossy(&socket, &pkt).await?;
             }
 
             // Check retransmits
             let retransmits = session.get_retransmits();
             for pkt in retransmits {
-                socket.send(&pkt).await?;
+                send_lossy(&socket, &pkt).await?;
             }
         }
 
@@ -358,7 +358,7 @@ impl VpnClient {
             // ACK whatever the packet was (TLS data, a resent hard reset
             // response, ...): the server waits for it
             if let Some(ack) = session.create_ack_packet() {
-                socket.send(&ack).await?;
+                send_lossy(&socket, &ack).await?;
                 debug!("Sent ACK during KM exchange");
             }
 
@@ -385,13 +385,13 @@ impl VpnClient {
                 .take_queued_control_packets()
                 .map_err(|e| anyhow::anyhow!("Failed to create control packets: {}", e))?
             {
-                socket.send(&pkt).await?;
+                send_lossy(&socket, &pkt).await?;
             }
 
             // Check for retransmissions
             let retransmits = session.get_retransmits();
             for pkt in retransmits {
-                socket.send(&pkt).await?;
+                send_lossy(&socket, &pkt).await?;
                 debug!("Retransmitted control packet during KM exchange");
             }
         }
@@ -599,7 +599,7 @@ impl VpnClient {
                 .create_control_packets(tls_data)
                 .map_err(|e| anyhow::anyhow!("Failed to create control packets: {}", e))?;
             for pkt in &ctrl_packets {
-                socket.send(pkt).await?;
+                send_lossy(socket, pkt).await?;
             }
         }
         Ok(())
@@ -815,6 +815,20 @@ impl VpnClient {
     }
 }
 
+/// Send a handshake packet. ECONNREFUSED (an ICMP port unreachable from
+/// an earlier packet, reported on this connected socket, e.g. while the
+/// server restarts) is treated like a lost packet: the retransmit timers
+/// resend it until the phase deadline.
+async fn send_lossy(socket: &UdpSocket, packet: &[u8]) -> Result<()> {
+    match socket.send(packet).await {
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            debug!("Server port unreachable; retrying");
+            Ok(())
+        }
+        result => result.map(drop).context("Failed to send to server"),
+    }
+}
+
 /// Receive one datagram during the handshake. While waiting (and between
 /// datagrams), retransmit unacknowledged control packets that are due and
 /// send queued ones that now fit the send window, so a lost packet does not
@@ -841,7 +855,7 @@ async fn recv_control(
             .into_iter()
             .chain(session.get_retransmits())
         {
-            socket.send(&packet).await?;
+            send_lossy(socket, &packet).await?;
         }
         let wait = TICK.min(deadline - now);
         match tokio::time::timeout(wait, socket.recv(buf)).await {
@@ -946,6 +960,19 @@ fn offered_data_ciphers(cipher: &str, data_ciphers: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod cipher_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sends_to_an_unreachable_port_are_treated_as_lost() {
+        let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = closed.local_addr().unwrap();
+        drop(closed);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(target).await.unwrap();
+        send_lossy(&socket, b"first").await.unwrap();
+        // The ICMP port unreachable the first one drew is reported here
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        send_lossy(&socket, b"second").await.unwrap();
+    }
 
     #[tokio::test]
     async fn an_unreachable_port_is_retried_until_the_deadline() {

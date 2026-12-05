@@ -70,6 +70,8 @@ struct Connection {
     data_cipher: Option<String>,
     /// Framing of post-handshake control messages
     control_framing: ControlFraming,
+    /// The start of the client's key_method, while the rest is to come
+    partial_key_method: Vec<u8>,
     /// Negotiated cipher name (stored for deferred PUSH_REPLY)
     negotiated_cipher: Option<String>,
     /// Identity from the verified client certificate
@@ -112,6 +114,7 @@ impl Connection {
             unconfirmed_tls: Vec::new(),
             data_cipher: None,
             control_framing: ControlFraming::default(),
+            partial_key_method: Vec::new(),
             negotiated_cipher: None,
             cert_identity: None,
             closing: None,
@@ -1971,15 +1974,29 @@ async fn handle_control_packet_locked(
                             Ok(n) => {
                                 debug!("Received {} bytes of key_method_v2 from {}", n, peer_addr);
 
-                                // Parse client's key_method_v2
-                                match corevpn_protocol::KeyMethodV2::parse_prefix(&buf[..n]) {
+                                // Parse client's key_method_v2 (with any
+                                // part of it read before)
+                                let mut data = std::mem::take(&mut conn.partial_key_method);
+                                data.extend_from_slice(&buf[..n]);
+                                match corevpn_protocol::KeyMethodV2::parse_prefix(&data) {
+                                    Err(corevpn_protocol::ProtocolError::PacketTooShort {
+                                        ..
+                                    }) if data.len() < buf.len() => {
+                                        // The rest is in TLS records still to come
+                                        debug!(
+                                            "Waiting for the rest of key_method_v2 from {} ({} bytes so far)",
+                                            peer_addr,
+                                            data.len()
+                                        );
+                                        conn.partial_key_method = data;
+                                    }
                                     Ok((client_km, used)) => {
                                         conn.awaiting_key_method = false;
                                         // Control messages read along with it
                                         // are handled with the ones after it
                                         conn.control_framing
                                             .pending
-                                            .extend_from_slice(&buf[used..n]);
+                                            .extend_from_slice(&data[used..]);
                                         debug!("Client options: {}", client_km.options);
                                         if let Some(ref pi) = client_km.peer_info {
                                             let summary: Vec<&str> = pi
@@ -2664,6 +2681,7 @@ async fn handle_control_packet_locked(
                 conn.awaiting_key_method = true;
                 // Nothing of the old TLS session carries over
                 conn.control_framing = ControlFraming::default();
+                conn.partial_key_method.clear();
                 conn.unconfirmed_tls.clear();
                 pending_packets.push(conn.protocol.create_soft_reset_response()?);
             }

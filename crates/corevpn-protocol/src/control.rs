@@ -440,8 +440,11 @@ impl KeyMethodV2 {
 
     /// Like [`Self::parse`], also returning how many bytes the key method
     /// used: what follows (e.g. a control message read with it) is not part
-    /// of it. An optional field is only taken if it is a complete string
-    /// (empty, or NUL-terminated within the data).
+    /// of it. An optional field is taken if it is a complete string (empty,
+    /// or NUL-terminated); one that runs past the end of the data with no
+    /// NUL so far is incomplete ([`ProtocolError::PacketTooShort`]: wait
+    /// for the rest), while a NUL before its end means what follows is not
+    /// a key method field.
     pub fn parse_prefix(data: &[u8]) -> Result<(Self, usize)> {
         // Minimum: 4 + 1 + 48 + 32 + 32 + 2 = 119 bytes
         if data.len() < 119 {
@@ -486,11 +489,19 @@ impl KeyMethodV2 {
 
         // Username, password and peer info (optional, length-prefixed):
         // each present only if the ones before it are
-        let mut optional =
-            || Self::read_optional_string(data, &mut offset).map(|s| (!s.is_empty()).then_some(s));
-        let username = optional();
-        let password = username.as_ref().and_then(|_| optional());
-        let peer_info = password.as_ref().and_then(|_| optional());
+        let mut optional = || {
+            Self::read_optional_string(data, &mut offset)
+                .map(|field| field.map(|s| (!s.is_empty()).then_some(s)))
+        };
+        let username = optional()?;
+        let password = match username {
+            Some(_) => optional()?,
+            None => None,
+        };
+        let peer_info = match password {
+            Some(_) => optional()?,
+            None => None,
+        };
 
         Ok((
             Self {
@@ -506,19 +517,41 @@ impl KeyMethodV2 {
         ))
     }
 
-    /// An optional length-prefixed string at `offset`, if one is there: it
-    /// must fit the data and be empty or NUL-terminated (anything else is
-    /// data that follows the key method). Advances `offset` past it.
-    fn read_optional_string(data: &[u8], offset: &mut usize) -> Option<String> {
-        let len_bytes = data.get(*offset..*offset + 2)?;
-        let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
-        let bytes = data.get(*offset + 2..*offset + 2 + len)?;
-        if bytes.last().is_some_and(|&b| b != 0) {
-            return None;
+    /// An optional length-prefixed string at `offset`: `Ok(Some)` if one is
+    /// there (advancing `offset` past it), `Ok(None)` if the data ends or
+    /// what follows is not one, and an error if it is cut off (see
+    /// [`Self::parse_prefix`])
+    fn read_optional_string(data: &[u8], offset: &mut usize) -> Result<Option<String>> {
+        let rest = &data[(*offset).min(data.len())..];
+        if rest.is_empty() {
+            return Ok(None);
         }
-        let s = std::str::from_utf8(bytes).ok()?;
+        let incomplete = ProtocolError::PacketTooShort {
+            expected: *offset + 2,
+            got: data.len(),
+        };
+        let Some(len_bytes) = rest.get(..2) else {
+            // One byte: a cut-off length
+            return Err(incomplete);
+        };
+        let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+        let Some(bytes) = rest.get(2..2 + len) else {
+            // A string has a NUL only at its end: one in what is there
+            // means this is something else; none, that it is cut off
+            return if rest[2..].contains(&0) {
+                Ok(None)
+            } else {
+                Err(incomplete)
+            };
+        };
+        if bytes.last().is_some_and(|&b| b != 0) {
+            return Ok(None);
+        }
+        let Ok(s) = std::str::from_utf8(bytes) else {
+            return Ok(None);
+        };
         *offset += 2 + len;
-        Some(s.trim_end_matches('\0').to_string())
+        Ok(Some(s.trim_end_matches('\0').to_string()))
     }
 
     /// Parse key method v2 data from server (received from TLS plaintext)
@@ -698,6 +731,46 @@ mod tests {
         let (parsed, used) = KeyMethodV2::parse_prefix(&data).unwrap();
         assert_eq!(used, options_end);
         assert_eq!(parsed.username, None);
+    }
+
+    #[test]
+    fn cut_off_key_method_is_incomplete() {
+        let km = KeyMethodV2 {
+            pre_master: [1; 48],
+            random1: [2; 32],
+            random2: [3; 32],
+            options: "V4,dev-type tun".to_string(),
+            username: None,
+            password: None,
+            peer_info: Some("IV_VER=2.6.12\nIV_CIPHERS=CHACHA20-POLY1305".to_string()),
+        };
+        let encoded = km.encode(false);
+        // Cut anywhere (here: in peer_info, and in its length), the rest is
+        // awaited instead of taken as a key method without it
+        for cut in [
+            encoded.len() - 10,
+            encoded.len() - 1 - km.peer_info.as_ref().unwrap().len() - 1,
+        ] {
+            assert!(matches!(
+                KeyMethodV2::parse_prefix(&encoded[..cut]),
+                Err(ProtocolError::PacketTooShort { .. })
+            ));
+        }
+        let (parsed, used) = KeyMethodV2::parse_prefix(&encoded).unwrap();
+        assert_eq!(used, encoded.len());
+        assert_eq!(parsed.peer_info, km.peer_info);
+        // A control message split across reads waits for its NUL, then is
+        // told apart from a key method field
+        let mut data = KeyMethodV2 {
+            peer_info: None,
+            ..km
+        }
+        .encode(false);
+        let km_end = data.len();
+        data.extend_from_slice(b"PUSH_REQ");
+        assert!(KeyMethodV2::parse_prefix(&data).is_err());
+        data.extend_from_slice(b"UEST\0");
+        assert_eq!(KeyMethodV2::parse_prefix(&data).unwrap().1, km_end);
     }
 
     #[test]
