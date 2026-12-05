@@ -1,8 +1,9 @@
 #!/bin/sh
 
 # Set up directories with proper permissions
-chown -R corevpn:corevpn /var/lib/corevpn
-chown -R corevpn:corevpn /var/log/corevpn
+# (not recursive: ca.key belongs to corevpn-web; the service puts it right)
+chown corevpn:corevpn /var/lib/corevpn /var/log/corevpn
+chmod 770 /var/lib/corevpn /var/log/corevpn
 chown root:corevpn /etc/corevpn
 chmod 750 /etc/corevpn
 

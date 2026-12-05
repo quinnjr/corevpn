@@ -6,7 +6,8 @@ description="Web-based administration interface for CoreVPN"
 
 command="/usr/bin/corevpn-server"
 command_args="web --config ${COREVPN_CONFIG:-/etc/corevpn/config.toml} --listen ${COREVPN_WEB_LISTEN:-127.0.0.1:8080}"
-command_user="${COREVPN_USER:-corevpn}:${COREVPN_GROUP:-corevpn}"
+# Its own user, the only one that can read the CA private key
+command_user="${COREVPN_WEB_USER:-corevpn-web}:${COREVPN_GROUP:-corevpn}"
 command_background=true
 
 pidfile="/run/corevpn/corevpn-web.pid"
@@ -23,8 +24,9 @@ depend() {
 
 start_pre() {
     # Create necessary directories
-    checkpath -d -m 0750 -o ${command_user} /run/corevpn
-    checkpath -d -m 0750 -o ${command_user} /var/log/corevpn
+    # The server's directories (it creates them first: `need corevpn-server`)
+    checkpath -d -m 0750 -o corevpn:${COREVPN_GROUP:-corevpn} /run/corevpn
+    checkpath -d -m 0770 -o corevpn:${COREVPN_GROUP:-corevpn} /var/log/corevpn
 
     # Check for admin password
     if [ -z "${COREVPN_ADMIN_PASSWORD}" ]; then

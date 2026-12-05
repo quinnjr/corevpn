@@ -132,6 +132,17 @@ spec:
           secret:
             secretName: corevpn-pki
             defaultMode: 0400
+            # Everything but ca.key: only the web UI issues certificates, so
+            # a compromised VPN server cannot
+            items:
+              - key: ca.crt
+                path: ca.crt
+              - key: server.crt
+                path: server.crt
+              - key: server.key
+                path: server.key
+              - key: ta.key
+                path: ta.key
         - name: dev-net
           emptyDir: {}
         - name: run

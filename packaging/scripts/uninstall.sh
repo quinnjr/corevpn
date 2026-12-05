@@ -85,9 +85,11 @@ if [[ "${PURGE}" == "true" ]]; then
     rm -rf /etc/corevpn
 
     # Remove user and group
-    if getent passwd corevpn >/dev/null; then
-        userdel corevpn 2>/dev/null || true
-    fi
+    for user in corevpn-web corevpn; do
+        if getent passwd "${user}" >/dev/null; then
+            userdel "${user}" 2>/dev/null || true
+        fi
+    done
     if getent group corevpn >/dev/null; then
         groupdel corevpn 2>/dev/null || true
     fi

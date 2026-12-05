@@ -12,7 +12,7 @@ use axum::response::Html;
 use console::{Emoji, Term, style};
 use dialoguer::{Confirm, Input, Select, theme::ColorfulTheme};
 
-use corevpn_config::{ServerConfig, generator::initialize_pki};
+use corevpn_config::{ServerConfig, generator::initialize_pki_with_ca_key};
 use secrecy::SecretString;
 
 static ROCKET: Emoji<'_, '_> = Emoji("🚀 ", "");
@@ -197,14 +197,18 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(&config_dir).context("Failed to create config directory")?;
     std::fs::create_dir_all(data_dir).context("Failed to create data directory")?;
 
+    // Build config (the CA key goes where COREVPN_CA_KEY says, if set)
+    let mut config = ServerConfig::default_config(&public_host);
+    config.server.data_dir = data_dir.to_path_buf();
+    config.apply_ca_key_override(std::env::var_os("COREVPN_CA_KEY"));
+
     print!("  Generating PKI (certificates)... ");
     io::stdout().flush()?;
     let (_ca, _ta_key) =
-        initialize_pki(data_dir, &public_host, "CoreVPN").context("Failed to initialize PKI")?;
+        initialize_pki_with_ca_key(data_dir, &config.ca_key_path(), &public_host, "CoreVPN")
+            .context("Failed to initialize PKI")?;
     println!("{}", CHECK);
 
-    // Build config
-    let mut config = ServerConfig::default_config(&public_host);
     config.server.listen_addr =
         SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), port);
     config.server.protocol = protocol.to_string();

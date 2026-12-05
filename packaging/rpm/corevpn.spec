@@ -87,13 +87,18 @@ getent group corevpn >/dev/null || groupadd -r corevpn
 getent passwd corevpn >/dev/null || \
     useradd -r -g corevpn -d %{_sharedstatedir}/corevpn -s /sbin/nologin \
     -c "CoreVPN Server" corevpn
+# The web UI's own user: only it can read the CA private key
+getent passwd corevpn-web >/dev/null || \
+    useradd -r -g corevpn -d %{_sharedstatedir}/corevpn -s /sbin/nologin \
+    -c "CoreVPN Web Admin" corevpn-web
 exit 0
 
 %post server
 %systemd_post corevpn-server.service corevpn-web.service
 
 # Set up directories
-install -d -m 0750 -o corevpn -g corevpn %{_sharedstatedir}/corevpn
+install -d -m 0770 -o corevpn -g corevpn %{_sharedstatedir}/corevpn
+chmod 0770 %{_sharedstatedir}/corevpn
 install -d -m 0750 -o corevpn -g corevpn %{_localstatedir}/log/corevpn
 chown root:corevpn %{_sysconfdir}/corevpn
 chmod 0750 %{_sysconfdir}/corevpn

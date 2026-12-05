@@ -3,5 +3,7 @@
 # Create corevpn user and group
 addgroup -S corevpn 2>/dev/null || true
 adduser -S -D -H -h /var/lib/corevpn -s /sbin/nologin -G corevpn -g "CoreVPN Server" corevpn 2>/dev/null || true
+# The web UI's own user: only it can read the CA private key
+adduser -S -D -H -h /var/lib/corevpn -s /sbin/nologin -G corevpn -g "CoreVPN Web Admin" corevpn-web 2>/dev/null || true
 
 exit 0

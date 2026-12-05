@@ -64,11 +64,15 @@ services:
       - RUST_LOG=info
       - COREVPN_ADMIN_PASSWORD=${COREVPN_ADMIN_PASSWORD:-changeme}
       - COREVPN_REVOCATION_LIST=/var/lib/corevpn-revocation/revoked-clients.json
+      # The CA private key, in a volume only this container mounts, so the
+      # VPN server cannot issue certificates (it warns if it can read one)
+      - COREVPN_CA_KEY=/var/lib/corevpn-ca/ca.key
 
     volumes:
       - ./config:/etc/corevpn:ro
       - corevpn-data:/var/lib/corevpn:ro
       - corevpn-revocation:/var/lib/corevpn-revocation
+      - corevpn-ca:/var/lib/corevpn-ca
 
     command: ["web", "--config", "/etc/corevpn/config.toml", "--listen", "0.0.0.0:8080"]
 
@@ -85,6 +89,7 @@ volumes:
   corevpn-data:
   corevpn-logs:
   corevpn-revocation:
+  corevpn-ca:
 
 networks:
   default:

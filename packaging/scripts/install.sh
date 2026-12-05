@@ -74,6 +74,12 @@ if ! getent passwd corevpn >/dev/null; then
             --shell /usr/sbin/nologin --comment "CoreVPN Server" corevpn
 fi
 
+# The web UI's own user: only it can read the CA private key
+if ! getent passwd corevpn-web >/dev/null; then
+    useradd --system --gid corevpn --home "${DATA_DIR}" \
+            --shell /usr/sbin/nologin --comment "CoreVPN Web Admin" corevpn-web
+fi
+
 # Install binaries
 echo "Installing binaries..."
 install -d -m 0755 "${PREFIX}/bin"
@@ -82,7 +88,7 @@ install -m 0755 "${PROJECT_ROOT}/target/release/corevpn-cli" "${PREFIX}/bin/" 2>
 
 # Create directories
 echo "Creating directories..."
-install -d -m 0750 -o corevpn -g corevpn "${DATA_DIR}"
+install -d -m 0770 -o corevpn -g corevpn "${DATA_DIR}"
 install -d -m 0750 -o corevpn -g corevpn "${LOG_DIR}"
 install -d -m 0750 -o root -g corevpn "${CONFIG_DIR}"
 

@@ -768,6 +768,7 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
 
     // Drop privileges after binding and TUN creation (if running as root)
     drop_privileges(&server.config)?;
+    warn_if_ca_key_readable(&server.config.ca_key_path());
 
     info!("Server ready, waiting for connections...");
 
@@ -3260,6 +3261,23 @@ fn set_resource_limits() -> Result<()> {
     Ok(())
 }
 
+/// Warn if this process can read the CA's private key: the VPN server
+/// never needs it, and a server that can read it could issue client
+/// certificates if compromised. Returns whether it is readable.
+fn warn_if_ca_key_readable(ca_key: &Path) -> bool {
+    let readable = std::fs::File::open(ca_key).is_ok();
+    if readable {
+        warn!(
+            "The VPN server can read the CA private key {}: only issuing (the web UI, \
+             `corevpn-server client`) needs it. Keep it out of the server's reach: \
+             owned by the web UI's user (the packaged services do this), or set \
+             security.ca_key / COREVPN_CA_KEY to a path the server cannot access.",
+            ca_key.display()
+        );
+    }
+    readable
+}
+
 /// Drop privileges after binding privileged ports
 fn drop_privileges(config: &ServerConfig) -> Result<()> {
     use nix::unistd::{Gid, Uid, getuid, setgid, setuid};
@@ -5040,6 +5058,15 @@ mod revocation_tests {
         .unwrap();
         assert_eq!(list.revoked.len(), 1);
         assert_eq!(list.revoked[0].revoked_through_generation, 3);
+    }
+
+    #[test]
+    fn a_readable_ca_key_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("ca.key");
+        assert!(!warn_if_ca_key_readable(&key), "absent");
+        std::fs::write(&key, "key").unwrap();
+        assert!(warn_if_ca_key_readable(&key));
     }
 
     #[tokio::test]

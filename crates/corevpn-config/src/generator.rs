@@ -253,6 +253,12 @@ pub fn write_service_private_file(path: &Path, content: impl AsRef<[u8]>) -> std
     write_file_atomically(path, content.as_ref(), 0o600, true, true)
 }
 
+/// Like [`write_service_private_file`], also readable by the directory's
+/// group (the service group: the VPN server and the web UI)
+pub fn write_service_shared_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    write_file_atomically(path, content.as_ref(), 0o640, true, true)
+}
+
 /// A world-readable service file (e.g. a certificate), owned like
 /// [`write_service_private_file`]'s.
 pub fn write_service_public_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
@@ -457,9 +463,21 @@ fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
     file.sync_all()
 }
 
-/// Initialize server PKI (CA, server cert, ta.key)
+/// Initialize server PKI (CA, server cert, ta.key) in `data_dir`
 pub fn initialize_pki(
     data_dir: &Path,
+    server_cn: &str,
+    organization: &str,
+) -> Result<(CertificateAuthority, String)> {
+    initialize_pki_with_ca_key(data_dir, &data_dir.join("ca.key"), server_cn, organization)
+}
+
+/// Like [`initialize_pki`], with the CA's private key written to `ca_key`
+/// (e.g. outside the VPN server's reach; see `security.ca_key`). A new
+/// key file is given its directory's owner.
+pub fn initialize_pki_with_ca_key(
+    data_dir: &Path,
+    ca_key: &Path,
     server_cn: &str,
     organization: &str,
 ) -> Result<(CertificateAuthority, String)> {
@@ -467,6 +485,9 @@ pub fn initialize_pki(
 
     // Create data directory
     fs::create_dir_all(data_dir)?;
+    if let Some(dir) = ca_key.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
 
     // Generate CA
     let ca = CertificateAuthority::new(
@@ -478,8 +499,8 @@ pub fn initialize_pki(
 
     // Save CA cert and key
     write_service_public_file(&data_dir.join("ca.crt"), ca.certificate_pem())?;
-    // Private keys (and the tls-auth key) are readable by their owner only
-    write_service_private_file(&data_dir.join("ca.key"), ca.private_key_pem())?;
+    // Private keys are readable by their owner only
+    write_service_private_file(ca_key, ca.private_key_pem())?;
 
     // Generate server certificate
     let server_cert = ca
@@ -498,7 +519,9 @@ pub fn initialize_pki(
     // Generate tls-auth key
     let ta_key_bytes = corevpn_crypto::cert::generate_static_key();
     let ta_key = corevpn_crypto::cert::format_static_key(&ta_key_bytes);
-    write_service_private_file(&data_dir.join("ta.key"), &ta_key)?;
+    // The tls-auth key also by the service group: the web UI, running as
+    // its own user in that group, puts it in client configs
+    write_service_shared_file(&data_dir.join("ta.key"), &ta_key)?;
 
     Ok((ca, ta_key))
 }
@@ -507,6 +530,25 @@ pub fn initialize_pki(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_ca_key_can_live_apart_and_ta_key_is_group_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        let ca_key = dir.path().join("ca").join("ca.key");
+        initialize_pki_with_ca_key(&data, &ca_key, "vpn.example.com", "Test Org").unwrap();
+        assert!(ca_key.exists());
+        assert!(
+            !data.join("ca.key").exists(),
+            "not in the server's directory"
+        );
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&ca_key), 0o600);
+        assert_eq!(mode(&data.join("server.key")), 0o600);
+        assert_eq!(mode(&data.join("ta.key")), 0o640);
+    }
 
     #[test]
     fn test_initialize_pki() {
@@ -662,13 +704,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         initialize_pki(dir.path(), "vpn.example.com", "Test Org").unwrap();
-        for name in ["ca.key", "server.key", "ta.key"] {
+        // ta.key is the service group's too (the web UI's user is in it)
+        for (name, want) in [("ca.key", 0o600), ("server.key", 0o600), ("ta.key", 0o640)] {
             let mode = std::fs::metadata(dir.path().join(name))
                 .unwrap()
                 .permissions()
                 .mode()
                 & 0o777;
-            assert_eq!(mode, 0o600, "{name}");
+            assert_eq!(mode, want, "{name}");
         }
     }
 

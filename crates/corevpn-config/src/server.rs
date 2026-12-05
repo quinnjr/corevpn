@@ -151,6 +151,12 @@ pub struct SecuritySettings {
     /// server instance when they run separately (e.g. on Kubernetes).
     #[serde(default)]
     pub revocation_list: Option<PathBuf>,
+    /// The CA's private key, which only issuing (the web UI and the
+    /// `client` command) needs. Defaults to `ca.key` in the data directory;
+    /// set it outside the VPN server's reach (e.g. a volume only the web UI
+    /// mounts) so the server process cannot issue certificates.
+    #[serde(default)]
+    pub ca_key: Option<PathBuf>,
 }
 
 fn default_cipher() -> String {
@@ -774,6 +780,7 @@ impl ServerConfig {
                 reneg_sec: default_reneg_sec(),
                 pfs: true,
                 revocation_list: None,
+                ca_key: None,
             },
             oauth: None,
             logging: LoggingSettings::default(),
@@ -786,11 +793,13 @@ impl ServerConfig {
     ///
     /// `COREVPN_REVOCATION_LIST`, if set, overrides `security.revocation_list`
     /// (lets a deployment point every instance at shared storage without
-    /// editing the config file).
+    /// editing the config file), and `COREVPN_CA_KEY` overrides
+    /// `security.ca_key`.
     pub fn load(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)?;
         let mut config: Self = toml::from_str(&content)?;
         config.apply_revocation_list_override(std::env::var_os("COREVPN_REVOCATION_LIST"));
+        config.apply_ca_key_override(std::env::var_os("COREVPN_CA_KEY"));
         config.validate()?;
         Ok(config)
     }
@@ -799,6 +808,13 @@ impl ServerConfig {
     fn apply_revocation_list_override(&mut self, value: Option<std::ffi::OsString>) {
         if let Some(list) = value.filter(|v| !v.is_empty()) {
             self.security.revocation_list = Some(PathBuf::from(list));
+        }
+    }
+
+    /// Apply a `COREVPN_CA_KEY` value (ignored if unset or empty)
+    pub fn apply_ca_key_override(&mut self, value: Option<std::ffi::OsString>) {
+        if let Some(key) = value.filter(|v| !v.is_empty()) {
+            self.security.ca_key = Some(PathBuf::from(key));
         }
     }
 
@@ -1040,9 +1056,13 @@ impl ServerConfig {
         self.server.data_dir.join("ca.crt")
     }
 
-    /// Get CA key path
+    /// Get CA key path (`security.ca_key`; relative to the data directory)
     pub fn ca_key_path(&self) -> PathBuf {
-        self.server.data_dir.join("ca.key")
+        match &self.security.ca_key {
+            // (an empty value, e.g. from a template, means the default)
+            Some(path) if !path.as_os_str().is_empty() => self.server.data_dir.join(path),
+            _ => self.server.data_dir.join("ca.key"),
+        }
     }
 
     /// Get the revoked-clients list path. A relative `revocation_list` is
@@ -1109,6 +1129,24 @@ where
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn ca_key_location() {
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        assert_eq!(config.ca_key_path(), config.server.data_dir.join("ca.key"));
+        config.apply_ca_key_override(Some("".into()));
+        assert_eq!(config.ca_key_path(), config.server.data_dir.join("ca.key"));
+        config.apply_ca_key_override(Some("/var/lib/corevpn-ca/ca.key".into()));
+        assert_eq!(
+            config.ca_key_path(),
+            PathBuf::from("/var/lib/corevpn-ca/ca.key")
+        );
+        config.security.ca_key = Some(PathBuf::from("ca/ca.key"));
+        assert_eq!(
+            config.ca_key_path(),
+            config.server.data_dir.join("ca/ca.key")
+        );
+    }
 
     #[test]
     fn revocation_list_env_override() {

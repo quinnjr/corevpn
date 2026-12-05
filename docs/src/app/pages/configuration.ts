@@ -275,7 +275,11 @@ reneg_sec = 3600
 
 # Revoked-clients list (default: revoked-clients.json in the data directory).
 # Revoke with: corevpn-server revoke --user <name>
-# revocation_list = "/var/lib/corevpn-revocation/revoked-clients.json"`;
+# revocation_list = "/var/lib/corevpn-revocation/revoked-clients.json"
+
+# CA private key (default: ca.key in the data directory). Only issuing needs it;
+# keep it where the VPN server cannot read it (also COREVPN_CA_KEY).
+# ca_key = "/var/lib/corevpn-ca/ca.key"`;
 
   oauth2Config = `[auth.oauth2]
 enabled = true

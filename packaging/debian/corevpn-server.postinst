@@ -14,8 +14,16 @@ case "$1" in
                     --gecos "CoreVPN Server" corevpn
         fi
 
+        # The web UI's own user: only it can read the CA private key
+        if ! getent passwd corevpn-web >/dev/null; then
+            adduser --system --ingroup corevpn --home /var/lib/corevpn \
+                    --no-create-home --shell /usr/sbin/nologin \
+                    --gecos "CoreVPN Web Admin" corevpn-web
+        fi
+
         # Create directories
-        install -d -m 0750 -o corevpn -g corevpn /var/lib/corevpn
+        install -d -m 0770 -o corevpn -g corevpn /var/lib/corevpn
+        chmod 0770 /var/lib/corevpn
         install -d -m 0750 -o corevpn -g corevpn /var/log/corevpn
         install -d -m 0750 -o root -g corevpn /etc/corevpn
 
