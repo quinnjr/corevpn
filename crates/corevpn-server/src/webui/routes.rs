@@ -34,10 +34,12 @@ pub fn create_router(state: WebUiState) -> Router {
         .route("/admin/clients/", get(clients_list))
         .route("/admin/clients/new", get(new_client_form))
         .route("/admin/clients", post(create_client))
-        .route("/admin/clients/{id}/download", get(download_client_config))
+        // POST with a CSRF token: a download issues a certificate, so a
+        // cross-site GET (e.g. an <img> tag) must not trigger one
+        .route("/admin/clients/{id}/download", post(download_client_config))
         .route(
             "/admin/clients/{id}/download/mobile",
-            get(download_client_config_mobile),
+            post(download_client_config_mobile),
         )
         .route("/admin/clients/{id}/revoke", post(revoke_client))
         .route("/admin/clients/revoke", post(revoke_client_by_name))
@@ -242,7 +244,11 @@ async fn create_client(
 async fn download_client_config(
     State(state): State<WebUiState>,
     Path(id): Path<String>,
+    Form(form): Form<CsrfForm>,
 ) -> Response {
+    if !csrf_valid(&state, &form.csrf_token) {
+        return error_response(403, "Invalid or expired form: reload the page");
+    }
     // Validate and sanitize path parameter
     // The exact certificate name (it is never used as a path)
     let Some(id) = client_name_param(&id) else {
@@ -308,6 +314,17 @@ struct RevokeClientForm {
     csrf_token: String,
 }
 
+/// A form carrying only its CSRF token (e.g. a config download)
+#[derive(Deserialize)]
+struct CsrfForm {
+    csrf_token: String,
+}
+
+/// Whether `token` is a CSRF token issued to this web UI session
+fn csrf_valid(state: &WebUiState, token: &str) -> bool {
+    csrf::validate_token(&get_session_id_from_state(state), token)
+}
+
 async fn revoke_client(
     State(state): State<WebUiState>,
     Path(id): Path<String>,
@@ -367,7 +384,11 @@ async fn revoke(state: WebUiState, id: String, csrf_token: String) -> Redirect {
 async fn download_client_config_mobile(
     State(state): State<WebUiState>,
     Path(id): Path<String>,
+    Form(form): Form<CsrfForm>,
 ) -> Response {
+    if !csrf_valid(&state, &form.csrf_token) {
+        return error_response(403, "Invalid or expired form: reload the page");
+    }
     // Validate and sanitize path parameter
     // The exact certificate name (it is never used as a path)
     let Some(id) = client_name_param(&id) else {
@@ -850,6 +871,45 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn test_state(dir: &std::path::Path) -> WebUiState {
+        let mut config = corevpn_config::ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.to_path_buf();
+        WebUiState::new(
+            config,
+            corevpn_core::SessionManager::new(4, chrono::Duration::seconds(60)),
+        )
+    }
+
+    #[tokio::test]
+    async fn downloads_need_a_csrf_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        for mobile in [false, true] {
+            let form = Form(CsrfForm {
+                csrf_token: "forged".to_string(),
+            });
+            let path = Path("alice".to_string());
+            let response = if mobile {
+                download_client_config_mobile(State(state.clone()), path, form).await
+            } else {
+                download_client_config(State(state.clone()), path, form).await
+            };
+            assert_eq!(response.status(), 403, "mobile: {mobile}");
+        }
+        // A token from the page passes the check (and fails later, as
+        // there is no CA here)
+        let token = csrf::generate_token(&get_session_id_from_state(&state));
+        let response = download_client_config(
+            State(state),
+            Path("alice".to_string()),
+            Form(CsrfForm { csrf_token: token }),
+        )
+        .await;
+        assert_eq!(response.status(), 500);
+    }
+
     #[test]
     fn download_names_keep_non_ascii_characters() {
         assert_eq!(

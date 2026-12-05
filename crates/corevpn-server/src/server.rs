@@ -1913,7 +1913,7 @@ async fn handle_control_packet_locked(
 
         match result {
             ProcessedPacket::TlsData(records) => {
-                info!(
+                debug!(
                     "Received {} TLS record(s) from {} (total {} bytes)",
                     records.len(),
                     peer_addr,

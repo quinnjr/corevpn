@@ -140,10 +140,13 @@ async fn main() -> Result<()> {
             // Ghost mode: override config to disable all logging
             if ghost {
                 server_config.logging.connection_mode = corevpn_config::ConnectionLogMode::None;
-                warn!("🔒 Ghost mode enabled - NO connection logging");
             }
 
             setup_logging(&server_config);
+            // Once logging is set up, so the confirmation is seen
+            if ghost {
+                warn!("🔒 Ghost mode enabled - NO connection logging");
+            }
             info!("Starting CoreVPN server...");
 
             server::run_server(server_config).await?;

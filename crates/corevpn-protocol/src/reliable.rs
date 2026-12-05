@@ -145,6 +145,10 @@ impl ReliableTransport {
     /// Maximum number of out-of-order packets to buffer
     const MAX_OUT_OF_ORDER: usize = 100;
 
+    /// ACKs queued beyond which duplicates are not re-ACKed (new packets,
+    /// at most MAX_OUT_OF_ORDER + 1 ahead, always are)
+    const MAX_PENDING_ACKS: usize = 32;
+
     /// The packet ID expected next (everything before it was delivered)
     pub fn next_expected(&self) -> u32 {
         self.next_recv_id
@@ -180,7 +184,13 @@ impl ReliableTransport {
         {
             return Ok(Vec::new());
         }
-        if !self.pending_acks.contains(&packet_id) {
+        // Re-ACKs of duplicates are bounded: a peer replaying many old IDs
+        // cannot grow the queue (or delay ACKs of new packets) without end;
+        // one it lacks the ACK for resends again
+        let duplicate = packet_id < self.next_recv_id;
+        if !(duplicate && self.pending_acks.len() >= Self::MAX_PENDING_ACKS)
+            && !self.pending_acks.contains(&packet_id)
+        {
             self.pending_acks.push_back(packet_id);
         }
 
@@ -397,6 +407,22 @@ impl TlsRecordReassembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replayed_old_ids_cannot_grow_the_ack_queue() {
+        let mut transport = ReliableTransport::new(ReliableConfig::default());
+        for id in 0..80 {
+            transport.receive(id, Bytes::from_static(b"x")).unwrap();
+            while !transport.get_acks().is_empty() {}
+        }
+        for id in 0..80 {
+            transport.receive(id, Bytes::from_static(b"x")).unwrap();
+        }
+        assert!(transport.pending_acks.len() <= ReliableTransport::MAX_PENDING_ACKS);
+        // A new packet is still ACKed
+        transport.receive(80, Bytes::from_static(b"x")).unwrap();
+        assert!(transport.pending_acks.contains(&80));
+    }
 
     #[test]
     fn oversized_control_payloads_are_refused_unacked() {

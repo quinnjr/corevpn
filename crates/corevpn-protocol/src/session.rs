@@ -445,6 +445,12 @@ impl ProtocolSession {
                     // which the caller holds until confirmation, or
                     // buffered out of order) bounded. Others are dropped
                     // without an ACK; a real peer resends them.
+                    // A retransmit of a packet already received is re-ACKed
+                    // (our ACK may have been lost); it holds nothing
+                    if !self.peer_confirmed && packet_id < self.reliable.next_expected() {
+                        let _ = self.reliable.receive(packet_id, Bytes::new())?;
+                        return Ok(ProcessedPacket::None);
+                    }
                     if !self.peer_confirmed
                         && (packet_id.wrapping_sub(self.reliable.next_expected())
                             >= UNCONFIRMED_WINDOW
@@ -564,6 +570,12 @@ impl ProtocolSession {
         let key_id = packet.key_id.0 as usize;
         if let Some(channel) = &mut self.data_channels[key_id] {
             let decrypted = channel.decrypt(&packet)?;
+            // Data on the renegotiated key (authenticated by decrypting)
+            // proves the peer has it, even if its ACK of our key_method
+            // was lost: send with it too
+            if self.pending_data_key == Some(packet.key_id) {
+                self.promote_pending_key();
+            }
             Ok(ProcessedPacket::Data(decrypted))
         } else {
             Err(ProtocolError::KeyNotAvailable(packet.key_id.0))
@@ -823,12 +835,18 @@ impl ProtocolSession {
     /// could not decrypt it. The replaced key decrypts for
     /// [`LAME_DUCK_WINDOW`] more; an older replaced key is retired now.
     fn activate_pending_key(&mut self) {
+        if self.pending_data_key.is_none() || self.has_unacked_control_data() {
+            return;
+        }
+        self.promote_pending_key();
+    }
+
+    /// Send with the pending key from now on (see
+    /// [`Self::activate_pending_key`])
+    fn promote_pending_key(&mut self) {
         let Some(key_id) = self.pending_data_key else {
             return;
         };
-        if self.has_unacked_control_data() {
-            return;
-        }
         if let Some((older, _)) = self.lame_duck.take() {
             if older != key_id {
                 self.data_channels[older.0 as usize] = None;
@@ -1212,6 +1230,34 @@ mod tests {
     }
 
     #[test]
+    fn data_on_a_pending_key_activates_it() {
+        let (mut client, mut server) = established_pair();
+        // Renegotiation to key 1: the server installs it but still has
+        // control data unacknowledged (its key_method's ACK was lost)
+        let km = KeyMaterial::from_openvpn_key2_block(&[5u8; 256]);
+        server.current_key_id = KeyId(1);
+        server.install_keys(&km, true);
+        server
+            .create_control_packets(Bytes::from_static(b"key method"))
+            .unwrap();
+        assert_eq!(server.pending_data_key, Some(KeyId(1)));
+        // The client has it and sends on it
+        client.current_key_id = KeyId(1);
+        client.install_keys(&km, false);
+        client.data_key_id = KeyId(1);
+        client.pending_data_key = None;
+        let packet = client.encrypt_data(b"tunnel").unwrap();
+        assert!(matches!(
+            server.process_packet(&packet).unwrap(),
+            ProcessedPacket::Data(_)
+        ));
+        assert_eq!(server.data_key_id, KeyId(1), "sends with it");
+        assert_eq!(server.pending_data_key, None);
+        // So a renegotiation starting now does not wipe it
+        assert!(server.data_channels[1].is_some());
+    }
+
+    #[test]
     fn late_control_packets_on_the_old_key_are_acked_with_that_key() {
         let (mut client, mut server) = established_pair();
         // Sent on key 0 just before the renegotiation (and still pending)
@@ -1325,6 +1371,24 @@ mod tests {
         // Within the window it is buffered (a reordered first flight)
         server.process_packet(&control(ahead - 1)).unwrap();
         assert_eq!(server.reliable.buffered_bytes(), 1000);
+    }
+
+    #[test]
+    fn unconfirmed_peers_retransmits_are_reacked() {
+        let mut client = ProtocolSession::new_client(CipherSuite::default());
+        let mut server = ProtocolSession::new_server(CipherSuite::default());
+        server
+            .process_packet(&client.create_hard_reset_client().unwrap())
+            .unwrap();
+        assert!(!server.peer_confirmed());
+        let first = server.reliable.next_expected();
+        let packet = control_packet(&client, first, 100);
+        server.process_packet(&packet).unwrap();
+        while !server.reliable.get_acks().is_empty() {}
+        // Our ACK was lost: its retransmit is ACKed again
+        server.process_packet(&packet).unwrap();
+        assert!(server.reliable.get_acks().contains(&first));
+        assert!(!server.peer_confirmed());
     }
 
     #[test]

@@ -699,11 +699,10 @@ impl VpnClient {
         let mut udp_buf = vec![0u8; 4096];
         let mut tun_buf = vec![0u8; 2048];
 
-        // Ping timer
-        let ping_interval = std::time::Duration::from_secs(push_reply.ping as u64);
-        let ping_restart = std::time::Duration::from_secs(push_reply.ping_restart as u64);
+        // Ping timer (`ping 0` / `ping-restart 0` disable them)
+        let keepalive = Keepalive::new(push_reply.ping, push_reply.ping_restart);
         let mut last_recv = tokio::time::Instant::now();
-        let mut ping_timer = tokio::time::interval(ping_interval);
+        let mut ping_timer = tokio::time::interval(keepalive.tick);
         ping_timer.tick().await; // First tick is immediate
 
         info!(
@@ -789,9 +788,14 @@ impl VpnClient {
                 // Send OpenVPN ping (keepalive)
                 _ = ping_timer.tick() => {
                     // Check if we've timed out
-                    if last_recv.elapsed() > ping_restart {
-                        error!("Connection timed out (no data for {}s)", ping_restart.as_secs());
-                        break;
+                    if let Some(ping_restart) = keepalive.restart {
+                        if last_recv.elapsed() > ping_restart {
+                            error!("Connection timed out (no data for {}s)", ping_restart.as_secs());
+                            break;
+                        }
+                    }
+                    if !keepalive.send_pings {
+                        continue;
                     }
 
                     // The OpenVPN keepalive ping
@@ -956,9 +960,44 @@ fn offered_data_ciphers(cipher: &str, data_ciphers: &[String]) -> Vec<String> {
     offered
 }
 
+/// The client's keepalive schedule from the pushed `ping` and
+/// `ping-restart` (0 disables each, as in OpenVPN)
+struct Keepalive {
+    /// How often the timer fires (a zero period would panic)
+    tick: std::time::Duration,
+    /// Whether a ping is sent at each tick
+    send_pings: bool,
+    /// Silence after which the connection is given up
+    restart: Option<std::time::Duration>,
+}
+
+impl Keepalive {
+    fn new(ping: u32, ping_restart: u32) -> Self {
+        Self {
+            tick: std::time::Duration::from_secs(u64::from(ping.max(1))),
+            send_pings: ping > 0,
+            restart: (ping_restart > 0)
+                .then(|| std::time::Duration::from_secs(u64::from(ping_restart))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod cipher_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn zero_keepalive_values_disable_rather_than_panic() {
+        let off = Keepalive::new(0, 0);
+        assert!(!off.send_pings);
+        assert!(off.restart.is_none());
+        // tokio::time::interval panics on a zero period
+        let _ = tokio::time::interval(off.tick);
+        let on = Keepalive::new(10, 60);
+        assert!(on.send_pings);
+        assert_eq!(on.tick.as_secs(), 10);
+        assert_eq!(on.restart.map(|d| d.as_secs()), Some(60));
+    }
 
     #[tokio::test]
     async fn sends_to_an_unreachable_port_are_treated_as_lost() {
