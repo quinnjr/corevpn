@@ -61,13 +61,7 @@ pub fn about_view(ui: &mut egui::Ui, state: &mut AppState) {
 
         ui.add_space(20.0);
 
-        if ui
-            .hyperlink_to(
-                "GitHub Repository",
-                "https://github.com/quinnjr/corevpn",
-            )
-            .clicked()
-        {}
+        ui.hyperlink_to("GitHub Repository", "https://github.com/quinnjr/corevpn");
 
         ui.add_space(24.0);
 

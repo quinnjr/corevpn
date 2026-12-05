@@ -20,12 +20,10 @@ path = "src/main.rs"
 corevpn-crypto = { workspace = true }
 corevpn-core = { workspace = true }
 corevpn-protocol = { workspace = true }
-corevpn-auth = { workspace = true }
 corevpn-config = { workspace = true }
 
 # Async
 tokio = { workspace = true }
-futures = { workspace = true }
 async-trait = "0.1"
 
 # TUN device

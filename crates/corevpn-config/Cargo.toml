@@ -14,7 +14,6 @@ readme = "README.md"
 
 [dependencies]
 corevpn-crypto = { workspace = true }
-corevpn-core = { workspace = true }
 
 # Serialization
 serde = { workspace = true }
@@ -23,7 +22,6 @@ toml = { workspace = true }
 
 # Error handling
 thiserror = { workspace = true }
-anyhow = { workspace = true }
 
 # Networking
 ipnet = { workspace = true }

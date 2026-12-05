@@ -10,9 +10,10 @@ use zeroize::Zeroizing;
 use crate::types::{AuthMethod, ConnectionStats, VpnConnectionStatus};
 
 /// Authentication state.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub enum AuthState {
     /// Not authenticated
+    #[default]
     NotAuthenticated,
     /// Authenticating via OAuth2/SAML (browser opened)
     AwaitingSso {
@@ -52,12 +53,6 @@ impl std::fmt::Debug for AuthState {
                 .finish(),
             Self::Failed { error } => f.debug_struct("Failed").field("error", error).finish(),
         }
-    }
-}
-
-impl Default for AuthState {
-    fn default() -> Self {
-        Self::NotAuthenticated
     }
 }
 
