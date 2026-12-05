@@ -269,9 +269,10 @@ fn is_stream_path(path: &Path) -> bool {
 ///
 /// The content goes to a new temporary file in the same directory, which is
 /// fsynced and renamed over `path`: a symlink planted at `path` is replaced,
-/// never followed. The new file keeps the owner of the regular file it
-/// replaces, or else (with `dir_owner`) takes the directory's owner. Only
-/// root can give a file away; for anyone else it simply stays theirs.
+/// never followed. With `dir_owner` (the service's own files), the new file
+/// takes the owner of the regular file it replaces, or else the directory's;
+/// otherwise it is the writer's. Only root can give a file away; for anyone
+/// else it simply stays theirs.
 ///
 /// Where the directory is not writable but an existing regular file at
 /// `path` is, that file is rewritten in place (never through a symlink).
@@ -341,11 +342,19 @@ fn write_file_atomically(
         {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
             file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-            let replaced = std::fs::symlink_metadata(path)
-                .ok()
-                .filter(|m| m.file_type().is_file());
-            let directory = dir_owner.then(|| std::fs::metadata(dir).ok()).flatten();
-            if let Some(owner) = replaced.or(directory) {
+            // Only the service's own files take another owner (the file they
+            // replace, else the directory's); anything else stays the
+            // writer's, so a file planted at the name (or the directory's
+            // owner) never gets a client's key
+            let replaced = || {
+                std::fs::symlink_metadata(path)
+                    .ok()
+                    .filter(|m| m.file_type().is_file())
+            };
+            let owner = dir_owner
+                .then(|| replaced().or_else(|| std::fs::metadata(dir).ok()))
+                .flatten();
+            if let Some(owner) = owner {
                 // Not permitted (or a no-op) unless root, which is fine
                 let _ = std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()));
             }

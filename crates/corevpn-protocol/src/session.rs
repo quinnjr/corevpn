@@ -457,11 +457,16 @@ impl ProtocolSession {
                     || self
                         .lame_duck
                         .is_some_and(|(key, _)| key == ctrl.header.key_id);
-                if !self.carries_data() || ctrl.header.key_id != next || in_use {
+                if !self.carries_data() {
                     return Err(ProtocolError::Refused(format!(
                         "soft reset for key {} in state {:?}",
                         ctrl.header.key_id.0, self.state
                     )));
+                }
+                if ctrl.header.key_id != next || in_use {
+                    // A delayed retransmit of an older renegotiation's soft
+                    // reset: harmless, ignored
+                    return Ok(ProcessedPacket::None);
                 }
                 // A key whose key_method the peer already ACKed is in use
                 // by the peer (we only start sending with it lazily):
@@ -595,7 +600,9 @@ impl ProtocolSession {
     pub fn create_control_packets(&mut self, tls_data: Bytes) -> Result<Vec<Bytes>> {
         let chunks = tls_data.len().div_ceil(Self::MAX_CONTROL_PAYLOAD).max(1);
         if self.send_queue.len() + chunks > Self::MAX_SEND_QUEUE {
-            return Err(ProtocolError::Refused("control send queue full".into()));
+            return Err(ProtocolError::ControlChannelFull(
+                "control send queue full".into(),
+            ));
         }
         let mut offset = 0;
         loop {
@@ -1224,9 +1231,14 @@ mod tests {
         assert_eq!(server.data_key_id, KeyId(2));
         assert!(server.rekeying_for().is_none());
 
-        // A delayed retransmit of an older soft reset does not restart it
-        assert!(server.process_packet(&first).is_err());
+        // A delayed retransmit of an older soft reset does not restart it,
+        // and is ignored rather than an error (which would end the session)
+        assert!(matches!(
+            server.process_packet(&first).unwrap(),
+            ProcessedPacket::None
+        ));
         assert_eq!(server.state(), ProtocolState::Established);
+        assert_eq!(server.current_key_id, KeyId(2));
 
         // Two renegotiations within the lame-duck window: the key replaced
         // first is retired, not left decrypting

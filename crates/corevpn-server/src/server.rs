@@ -197,7 +197,8 @@ impl FileRevocationCheck {
                 path.display()
             );
         }
-        let bytes = Self::read(&path)?;
+        let bytes = Self::read(&path)
+            .with_context(|| format!("Failed to read the revocation list {}", path.display()))?;
         let list = Self::parse(&path, &bytes)
             .map_err(|e| anyhow::anyhow!("Failed to load revocation list: {}", e))?;
         Ok(Self {
@@ -1113,6 +1114,22 @@ async fn promote_successor(server: &VpnServer, peer_addr: SocketAddr, successor_
     log_disconnect(server, &old, DisconnectReason::ConnectionReset).await;
 }
 
+/// Whether an IP packet's source address is one assigned to the client
+fn source_is_client_address(packet: &[u8], address: Option<&corevpn_core::VpnAddress>) -> bool {
+    let Some(address) = address else {
+        return false;
+    };
+    match packet.first().map(|b| b >> 4) {
+        Some(4) => packet
+            .get(12..16)
+            .is_some_and(|src| address.ipv4.is_some_and(|ip| ip.octets().as_slice() == src)),
+        Some(6) => packet
+            .get(8..24)
+            .is_some_and(|src| address.ipv6.is_some_and(|ip| ip.octets().as_slice() == src)),
+        _ => false,
+    }
+}
+
 /// Session ID of a control packet (it follows the opcode in every control
 /// packet format, with or without tls-auth)
 fn control_session_id(data: &[u8]) -> Option<[u8; 8]> {
@@ -1357,7 +1374,7 @@ async fn handle_control_packet(
     if let Err(e) = &result {
         if matches!(
             e.downcast_ref::<corevpn_protocol::ProtocolError>(),
-            Some(corevpn_protocol::ProtocolError::Refused(_))
+            Some(corevpn_protocol::ProtocolError::ControlChannelFull(_))
         ) {
             let mut connections = server.connections.write();
             if let Some(c) = connections.get_mut(&peer_addr) {
@@ -2432,6 +2449,15 @@ async fn handle_data_packet(
                         warn!("Failed to encrypt ping response for {}: {}", peer_addr, e);
                     }
                 }
+            } else if ip_packet.len() >= 20
+                && !source_is_client_address(&ip_packet, conn.vpn_address.as_ref())
+            {
+                // A client may only send from its own VPN address: anything
+                // else would let it pose as another client
+                debug!(
+                    "Dropping tunnel packet from {} with a source address not assigned to it",
+                    peer_addr
+                );
             } else if ip_packet.len() >= 20 {
                 // Real IP packet - forward to TUN device
                 trace!(
@@ -3671,6 +3697,25 @@ mod revocation_tests {
         )
         .unwrap();
         assert_eq!(server.address_pool.available_v4(), free);
+    }
+
+    #[test]
+    fn clients_may_only_send_from_their_own_address() {
+        let ours = corevpn_core::VpnAddress {
+            ipv4: Some(Ipv4Addr::new(10, 8, 0, 2)),
+            ipv6: None,
+        };
+        let mut packet = vec![0u8; 20];
+        packet[0] = 0x45;
+        packet[12..16].copy_from_slice(&[10, 8, 0, 2]);
+        assert!(source_is_client_address(&packet, Some(&ours)));
+        packet[12..16].copy_from_slice(&[10, 8, 0, 3]);
+        assert!(!source_is_client_address(&packet, Some(&ours)));
+        assert!(!source_is_client_address(&packet, None));
+        // IPv6 without an assigned IPv6 address
+        let mut v6 = vec![0u8; 40];
+        v6[0] = 0x60;
+        assert!(!source_is_client_address(&v6, Some(&ours)));
     }
 
     #[test]
