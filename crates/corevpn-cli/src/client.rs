@@ -655,6 +655,12 @@ impl VpnClient {
                         .map_err(|e| anyhow::anyhow!("Failed to parse PUSH_REPLY: {}", e))?,
                 );
                 info!("Received PUSH_REPLY");
+            } else if let Some(reason) = msg_str.strip_prefix("AUTH_FAILED") {
+                let reason = reason.trim_start_matches(',').trim();
+                if reason.is_empty() {
+                    bail!("Server refused the connection (AUTH_FAILED)");
+                }
+                bail!("Server refused the connection: {}", reason);
             } else if msg_str.contains("AUTH_PENDING") {
                 info!("Server requires authentication (pending)");
                 total_plaintext.clear();

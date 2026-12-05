@@ -712,6 +712,23 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
     Ok(())
 }
 
+/// The server's key_method_v2 message (fresh randoms; the server sends no
+/// pre-master secret)
+fn server_key_method(cipher: &str) -> corevpn_protocol::KeyMethodV2 {
+    corevpn_protocol::KeyMethodV2 {
+        pre_master: [0u8; 48], // not sent on wire (is_server=true)
+        random1: corevpn_crypto::random_bytes(),
+        random2: corevpn_crypto::random_bytes(),
+        options: format!(
+            "V4,dev-type tun,link-mtu 1560,tun-mtu 1500,proto UDPv4,cipher {},auth [null-digest],keysize 256,key-method 2,tls-server",
+            cipher
+        ),
+        username: None,
+        password: None,
+        peer_info: None,
+    }
+}
+
 /// How often control-channel retransmit timers are checked
 const CONTROL_TIMER_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -757,47 +774,38 @@ async fn send_control_timers(server: &VpnServer, socket: &UdpSocket) {
 
 /// Drop connected sessions whose client certificate has been revoked
 async fn disconnect_revoked_sessions(server: &VpnServer) {
-    let revoked: Vec<_> = {
-        let map = server.connections.read();
-        map.iter()
-            .filter(|(_, conn)| {
-                conn.cert_identity
-                    .as_ref()
-                    .is_some_and(|id| server.revocation.is_identity_revoked(id))
-            })
-            .map(|(addr, conn)| {
-                (
-                    *addr,
-                    conn.connection_id,
-                    conn.username.clone(),
-                    conn.duration(),
-                    conn.stats.clone(),
-                )
-            })
-            .collect()
-    };
-
-    for (addr, connection_id, username, duration, stats) in &revoked {
+    let removed = remove_connections_where(server, |conn| {
+        conn.cert_identity
+            .as_ref()
+            .is_some_and(|id| server.revocation.is_identity_revoked(id))
+    });
+    for conn in &removed {
         warn!(
-            "Disconnecting {} ({:?}): client certificate revoked",
-            addr, username
+            "Disconnected {} ({:?}): client certificate revoked",
+            conn.peer_addr, conn.username
         );
-        let event = ConnectionEventBuilder::with_id(*connection_id).disconnected(
-            *addr,
-            username.clone(),
-            DisconnectReason::AdminTerminated,
-            *duration,
-            Some(stats.clone()),
-        );
-        server.log_event(event).await;
+        log_disconnect(server, conn, DisconnectReason::AdminTerminated).await;
     }
+}
 
-    if !revoked.is_empty() {
-        let mut map = server.connections.write();
-        for (addr, connection_id, ..) in &revoked {
-            remove_connection_if(server, &mut map, addr, *connection_id);
-        }
-    }
+/// Remove (under one write lock) every connection matching `selected`,
+/// returning them so their disconnection can be logged afterwards. Removing
+/// before logging means a connection is logged once, by whichever path
+/// actually removed it.
+fn remove_connections_where(
+    server: &VpnServer,
+    selected: impl Fn(&Connection) -> bool,
+) -> Vec<Connection> {
+    let mut map = server.connections.write();
+    let addrs: Vec<_> = map
+        .iter()
+        .filter(|(_, conn)| selected(conn))
+        .map(|(addr, conn)| (*addr, conn.connection_id))
+        .collect();
+    addrs
+        .into_iter()
+        .filter_map(|(addr, id)| remove_connection_if(server, &mut map, &addr, id))
+        .collect()
 }
 
 /// Remove the connection at `addr` if it is still the one identified by
@@ -853,45 +861,14 @@ async fn log_disconnect(server: &VpnServer, conn: &Connection, reason: Disconnec
 
 /// Cleanup stale connections
 async fn cleanup_stale_connections(server: &VpnServer, timeout: Duration) {
-    let stale_connections: Vec<_> = {
-        let map = server.connections.read();
-        map.iter()
-            .filter(|(_, conn)| conn.is_stale(timeout))
-            .map(|(addr, conn)| {
-                (
-                    *addr,
-                    conn.connection_id,
-                    conn.username.clone(),
-                    conn.duration(),
-                    conn.stats.clone(),
-                )
-            })
-            .collect()
-    };
-
-    if stale_connections.is_empty() {
+    let removed = remove_connections_where(server, |conn| conn.is_stale(timeout));
+    if removed.is_empty() {
         return;
     }
-
-    // Log disconnections for stale connections
-    for (addr, connection_id, username, duration, stats) in &stale_connections {
-        let event = ConnectionEventBuilder::with_id(*connection_id).disconnected(
-            *addr,
-            username.clone(),
-            DisconnectReason::IdleTimeout,
-            *duration,
-            Some(stats.clone()),
-        );
-        server.log_event(event).await;
+    for conn in &removed {
+        log_disconnect(server, conn, DisconnectReason::IdleTimeout).await;
     }
-
-    // Remove stale connections
-    let mut map = server.connections.write();
-    for (addr, connection_id, ..) in &stale_connections {
-        remove_connection_if(server, &mut map, addr, *connection_id);
-    }
-
-    info!("Cleaned up {} stale connections", stale_connections.len());
+    info!("Cleaned up {} stale connections", removed.len());
 }
 
 async fn handle_packet(
@@ -1022,8 +999,10 @@ async fn handle_hard_reset(
 
     // Store connection (a new hard reset from the same address replaces a
     // stale session)
-    if let Some(old) = server.connections.write().insert(peer_addr, conn) {
+    let replaced = server.connections.write().insert(peer_addr, conn);
+    if let Some(old) = replaced {
         server.release_connection(&old);
+        log_disconnect(server, &old, DisconnectReason::ConnectionReset).await;
     }
 
     Ok(())
@@ -1251,6 +1230,13 @@ async fn handle_control_packet(
                                                 peer_addr,
                                                 client_ciphers.join(":")
                                             );
+                                            // OpenVPN reads the first plaintext as
+                                            // key_method_v2, so send ours first, then
+                                            // AUTH_FAILED (as a refused PUSH_REQUEST
+                                            // would get), which makes clients stop
+                                            // instead of reconnecting
+                                            let km = server_key_method(&server_cipher);
+                                            let _ = tls.write_plaintext(&km.encode(true));
                                             let _ = tls.write_plaintext(
                                                 b"AUTH_FAILED,no supported 256-bit data cipher\0",
                                             );
@@ -1287,23 +1273,9 @@ async fn handle_control_packet(
                                         // Generate server's key_method_v2
                                         // Note: server does NOT send pre_master (encode(true) skips it).
                                         // Only random1 and random2 are sent and used.
-                                        let server_random1: [u8; 32] =
-                                            corevpn_crypto::random_bytes();
-                                        let server_random2: [u8; 32] =
-                                            corevpn_crypto::random_bytes();
-
-                                        let server_km = corevpn_protocol::KeyMethodV2 {
-                                            pre_master: [0u8; 48], // not sent on wire (is_server=true)
-                                            random1: server_random1,
-                                            random2: server_random2,
-                                            options: format!(
-                                                "V4,dev-type tun,link-mtu 1560,tun-mtu 1500,proto UDPv4,cipher {},auth [null-digest],keysize 256,key-method 2,tls-server",
-                                                negotiated_cipher
-                                            ),
-                                            username: None,
-                                            password: None,
-                                            peer_info: None,
-                                        };
+                                        let server_km = server_key_method(&negotiated_cipher);
+                                        let (server_random1, server_random2) =
+                                            (server_km.random1, server_km.random2);
 
                                         // Send server's key_method_v2 via TLS
                                         // is_server=true: omit pre_master from key source

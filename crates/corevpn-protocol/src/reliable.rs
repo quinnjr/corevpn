@@ -89,6 +89,11 @@ impl ReliableTransport {
         }
     }
 
+    /// Whether `packet_id` was sent and is still awaiting its ACK
+    pub fn is_pending(&self, packet_id: u32) -> bool {
+        self.pending.contains_key(&packet_id)
+    }
+
     /// Whether another packet fits in the send window
     pub fn has_send_room(&self) -> bool {
         self.pending.len() < self.config.window_size as usize

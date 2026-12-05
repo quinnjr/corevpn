@@ -143,9 +143,10 @@ pub struct ProtocolSession {
     /// Opcode of reliable packets that are not P_CONTROL_V1 (hard resets),
     /// so a retransmit resends the same packet type
     reliable_opcodes: std::collections::HashMap<u32, OpCode>,
-    /// Whether the peer has sent anything beyond its first hard reset,
-    /// i.e. shown that it receives our packets (see
-    /// [`Self::get_timer_retransmits`])
+    /// Whether the peer has acknowledged one of our packets with our
+    /// session ID, i.e. shown that it receives what we send. Until then no
+    /// TLS data is sent and nothing is retransmitted on a timer, so a
+    /// spoofed source address cannot be flooded (reflection).
     peer_confirmed: bool,
 }
 
@@ -278,18 +279,18 @@ impl ProtocolSession {
             }
         }
 
-        // Process ACKs
-        if !ctrl.acks.is_empty() {
+        // Process ACKs. They must echo our session ID: otherwise anyone
+        // could cancel our retransmits by forging ACKs. An ACK of one of our
+        // pending packets with our session ID also proves the peer receives
+        // what we send (an off-path spoofer cannot know the session ID).
+        if !ctrl.acks.is_empty() && ctrl.remote_session_id == Some(self.local_session_id) {
+            if ctrl.acks.iter().any(|id| self.reliable.is_pending(*id)) {
+                self.peer_confirmed = true;
+            }
             self.reliable.process_acks(&ctrl.acks);
             for id in &ctrl.acks {
                 self.reliable_opcodes.remove(id);
             }
-        }
-        if !matches!(
-            ctrl.header.opcode,
-            OpCode::HardResetClientV2 | OpCode::HardResetClientV3
-        ) {
-            self.peer_confirmed = true;
         }
 
         // Handle different opcodes
@@ -480,7 +481,7 @@ impl ProtocolSession {
     /// (call after processing incoming packets, which may carry ACKs)
     pub fn take_queued_control_packets(&mut self) -> Result<Vec<Bytes>> {
         let mut packets = Vec::new();
-        while self.reliable.has_send_room() {
+        while self.peer_confirmed && self.reliable.has_send_room() {
             let Some(chunk) = self.send_queue.pop_front() else {
                 break;
             };
@@ -767,14 +768,27 @@ mod tests {
         let response = server.create_hard_reset_response().unwrap();
         assert!(server.get_timer_retransmits().is_empty(), "reflection");
 
-        // Once the client answers (here: ACKs the response), the server
-        // retransmits on its timer
+        // A spoofed follow-up that cannot echo our session ID confirms
+        // nothing: the server's TLS output stays queued
+        let mut spoofer = ProtocolSession::new_client(CipherSuite::default());
+        spoofer.set_remote_session_id([7; 8]);
+        spoofer.reliable.receive(0, Bytes::new()).unwrap(); // "ACK" packet 0
+        let forged = spoofer
+            .create_control_packets(Bytes::from_static(b"forged hello"))
+            .unwrap();
+        server.process_packet(&forged[0]).unwrap();
+        let flight = server
+            .create_control_packets(Bytes::from_static(b"server flight"))
+            .unwrap();
+        assert!(flight.is_empty(), "TLS data sent to an unconfirmed peer");
+        assert!(server.get_timer_retransmits().is_empty(), "reflection");
+
+        // Once the real client ACKs the response with our session ID, the
+        // queued flight is released and retransmitted on the timer
         client.process_packet(&response).unwrap();
         let ack = client.create_ack_packet().unwrap();
         server.process_packet(&ack).unwrap();
-        server
-            .create_control_packets(Bytes::from_static(b"tls"))
-            .unwrap();
+        assert_eq!(server.take_queued_control_packets().unwrap().len(), 1);
         assert_eq!(server.get_timer_retransmits().len(), 1);
     }
 
