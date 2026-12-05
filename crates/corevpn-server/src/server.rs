@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use bytes::Bytes;
 use parking_lot::RwLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -657,13 +657,13 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
     // TLS key are set up while still privileged too
     let oauth_listener = match config.oauth.as_ref().filter(|o| o.enabled) {
         Some(oauth) => {
-            match bind_oauth_server(oauth.oauth_port, Path::new(&config.server.data_dir)).await {
-                Ok(bound) => Some(bound),
-                Err(e) => {
-                    error!("OAuth HTTPS server error: {}", e);
-                    None
-                }
-            }
+            // Fatal: without it every client would be sent a login URL
+            // nothing serves, and wait until its setup deadline
+            Some(
+                bind_oauth_server(oauth.oauth_port, Path::new(&config.server.data_dir))
+                    .await
+                    .context("OAuth is enabled but its HTTPS server cannot start")?,
+            )
         }
         None => None,
     };
@@ -2631,11 +2631,12 @@ fn drop_privileges(config: &ServerConfig) -> Result<()> {
         return Ok(());
     }
 
-    // Unless COREVPN_USER/COREVPN_GROUP say otherwise, become the (non-root)
-    // owner of the revocation list's directory or of the data directory
-    // (e.g. `corevpn` in the Docker image), so the server can still re-read
-    // the revocation list; "nobody" only if both belong to root
-    let service_owner = [
+    // Unless COREVPN_USER/COREVPN_GROUP say otherwise, take the non-root
+    // owner and the non-root group of the revocation list's directory or of
+    // the data directory (e.g. `corevpn` in the Docker image, or a
+    // Kubernetes fsGroup on a root-owned volume), so the server can still
+    // re-read the revocation list; "nobody" only where both are root's
+    let owners: Vec<std::fs::Metadata> = [
         config
             .revocation_list_path()
             .parent()
@@ -2645,13 +2646,15 @@ fn drop_privileges(config: &ServerConfig) -> Result<()> {
     .into_iter()
     .flatten()
     .filter_map(|dir| std::fs::metadata(dir).ok())
-    .find(|m| m.uid() != 0);
+    .collect();
+    let owner_uid = owners.iter().map(|m| m.uid()).find(|&uid| uid != 0);
+    let owner_gid = owners.iter().map(|m| m.gid()).find(|&gid| gid != 0);
 
     let target_uid = std::env::var("COREVPN_USER")
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
         .map(Uid::from_raw)
-        .or_else(|| service_owner.as_ref().map(|m| Uid::from_raw(m.uid())))
+        .or_else(|| owner_uid.map(Uid::from_raw))
         .or_else(|| {
             // Try to resolve "nobody" user
             nix::unistd::User::from_name("nobody")
@@ -2664,7 +2667,7 @@ fn drop_privileges(config: &ServerConfig) -> Result<()> {
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
         .map(Gid::from_raw)
-        .or_else(|| service_owner.as_ref().map(|m| Gid::from_raw(m.gid())))
+        .or_else(|| owner_gid.map(Gid::from_raw))
         .or_else(|| {
             // Try to resolve "nobody" group
             nix::unistd::Group::from_name("nobody")
@@ -2676,9 +2679,17 @@ fn drop_privileges(config: &ServerConfig) -> Result<()> {
     if let (Some(uid), Some(gid)) = (target_uid, target_gid) {
         // Drop root's supplementary groups (e.g. 0, disk, adm), then set
         // the group, then the user
-        // (nix has no setgroups on Apple platforms)
         #[cfg(not(target_vendor = "apple"))]
         nix::unistd::setgroups(&[gid])?;
+        // nix has no setgroups on Apple platforms
+        #[cfg(target_vendor = "apple")]
+        {
+            let raw = gid.as_raw();
+            // SAFETY: one valid gid_t, as the count says
+            if unsafe { nix::libc::setgroups(1, &raw) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
         setgid(gid)?;
         setuid(uid)?;
         info!("Dropped privileges to UID {} GID {}", uid, gid);
@@ -2888,10 +2899,6 @@ async fn handle_auth_completed(
     Ok(())
 }
 
-/// Run the OAuth HTTPS server for handling SSO callbacks.
-///
-/// Serves over TLS using the VPN server's certificate and key so that
-/// Google OAuth (which requires HTTPS redirect URIs) works correctly.
 /// Bind the OAuth HTTPS listener and load its certificate (before the
 /// server drops root: the port may be privileged, the key root-only)
 async fn bind_oauth_server(
@@ -2923,6 +2930,9 @@ async fn bind_oauth_server(
     ))
 }
 
+/// Run the OAuth HTTPS server for handling SSO callbacks, over TLS with
+/// `oauth.crt`/`oauth.key` from the data directory, since identity
+/// providers require HTTPS redirect URIs.
 async fn run_oauth_server(
     oauth_config: corevpn_config::server::OAuthSettings,
     pending_oauths: PendingOAuthMap,

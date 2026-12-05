@@ -188,7 +188,11 @@ impl RevocationList {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let tmp = path.with_extension(format!("json.{}.{nanos}.tmp", std::process::id()));
-        let written = std::fs::File::create(&tmp).and_then(|mut file| {
+        // A new file, never through a symlink planted at its name (root
+        // would truncate, chmod and chown the link's target)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let written = options.open(&tmp).and_then(|mut file| {
             #[cfg(unix)]
             share_like_existing(&file, path)?;
             file.write_all(text.as_bytes())?;

@@ -156,6 +156,7 @@ async fn main() -> Result<()> {
             let server_config = ServerConfig::load(&config)
                 .with_context(|| format!("Failed to load config from {:?}", config))?;
 
+            setup_cli_logging();
             generate_client_config(&server_config, &user, output.as_deref())?;
         }
         Commands::Revoke { config, user } => {
@@ -168,6 +169,7 @@ async fn main() -> Result<()> {
                     user
                 );
             }
+            setup_cli_logging();
             let path = server_config.revocation_list_path();
             corevpn_config::RevocationList::update(&path, |list| list.revoke(&user))
                 .with_context(|| format!("Failed to update {:?}", path))?;
@@ -197,6 +199,18 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Warnings for one-off commands (e.g. a revocation whose directory could
+/// not be synced), on stderr: stdout may carry a generated config
+fn setup_cli_logging() {
+    use tracing_subscriber::{EnvFilter, fmt};
+    fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
 }
 
 fn setup_logging(config: &ServerConfig) {
