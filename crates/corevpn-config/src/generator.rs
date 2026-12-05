@@ -233,7 +233,7 @@ impl GeneratedConfig {
 
 /// Write a file only its owner can read (it holds a private key), e.g. a
 /// client config; a new file stays the writer's. See
-/// [`write_file_atomically`].
+/// `write_file_atomically`.
 pub fn write_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     write_file_atomically(path, content.as_ref(), 0o600, false, true)
 }

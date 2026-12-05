@@ -186,10 +186,12 @@ impl ClientConfig {
             "persist-key".to_string(),
             "persist-tun".to_string(),
             "remote-cert-tls server".to_string(),
-            // ML-DSA server keys only sign (keyUsage digitalSignature, RFC
-            // 9881): without this, OpenVPN 3 clients expect the RSA-era
-            // digitalSignature+keyEncipherment (a0) or keyAgreement (88)
-            "remote-cert-ku 80".to_string(),
+            // ML-DSA server keys only sign (keyUsage digitalSignature 80,
+            // RFC 9881): without this, OpenVPN 3 clients expect the RSA-era
+            // digitalSignature+keyEncipherment (a0) or +keyAgreement (88).
+            // Those stay listed (this replaces the default list) for server
+            // certificates issued before the migration.
+            "remote-cert-ku 80 a0 88".to_string(),
             format!("cipher {}", self.cipher),
             format!("auth {}", self.auth),
             "verb 3".to_string(),
@@ -427,7 +429,7 @@ mod tests {
         assert!(ovpn.contains(&format!("tls-ciphersuites {PQ_TLS_CIPHERSUITES}")));
         assert!(ovpn.contains("data-ciphers AES-256-GCM:CHACHA20-POLY1305"));
         // ML-DSA server certificates have keyUsage digitalSignature only
-        assert!(ovpn.contains("remote-cert-tls server\nremote-cert-ku 80\n"));
+        assert!(ovpn.contains("remote-cert-tls server\nremote-cert-ku 80 a0 88\n"));
     }
 
     #[test]

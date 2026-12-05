@@ -253,7 +253,7 @@ const LEGACY_RELOADED_CA_CN: &str = "CoreVPN CA";
 /// Besides the CA itself, this includes a compatibility anchor: the CA's own
 /// public key under the subject `CN=CoreVPN CA`. Client certificates issued
 /// before the post-quantum release by a CA reloaded from disk name that
-/// subject as issuer (see [`LEGACY_RELOADED_CA_CN`]). They are still signed
+/// subject as issuer (see `LEGACY_RELOADED_CA_CN`). They are still signed
 /// by the real CA key, so only the CA can have produced them.
 pub fn client_trust_anchors(
     ca_der: &rustls_pki_types::CertificateDer<'_>,
