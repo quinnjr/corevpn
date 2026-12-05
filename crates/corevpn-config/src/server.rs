@@ -1108,23 +1108,53 @@ impl ServerConfig {
         }
     }
 
-    /// `security.ca_key` of the config file at `path`, if it exists, sets
-    /// one, and is for `data_dir`: a relative key (under the data
-    /// directory), or a config whose `server.data_dir` is `data_dir` (so a
-    /// new PKI elsewhere never replaces that config's CA key). Read
-    /// leniently: e.g. an example config `setup` replaces.
-    pub fn configured_ca_key(path: &Path, data_dir: &Path) -> Option<PathBuf> {
-        let content = std::fs::read_to_string(path).ok()?;
-        let value: toml::Value = toml::from_str(&content).ok()?;
-        let key = PathBuf::from(value.get("security")?.get("ca_key")?.as_str()?);
-        if key.as_os_str().is_empty() {
-            return None;
-        }
+    /// Where `setup` should put the CA key of a new PKI in `data_dir`,
+    /// given the config file at `path` it replaces: that config's
+    /// `security.ca_key` if it is relative (under the data directory) or the
+    /// config is for `data_dir` (its `server.data_dir`, default included),
+    /// else `None` (the default, `data_dir/ca.key`). An absolute key kept
+    /// apart for another data directory is an error: replacing it would lose
+    /// that CA, and the default would put the new key in the server's reach,
+    /// so the caller must say where it goes (`COREVPN_CA_KEY`). An unreadable
+    /// or invalid config (e.g. an example) counts as none.
+    pub fn ca_key_for_new_pki(
+        path: &Path,
+        data_dir: &Path,
+    ) -> std::result::Result<Option<PathBuf>, String> {
+        let Some(value) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|content| toml::from_str::<toml::Value>(&content).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(key) = value
+            .get("security")
+            .and_then(|s| s.get("ca_key"))
+            .and_then(|k| k.as_str())
+            .filter(|k| !k.is_empty())
+            .map(PathBuf::from)
+        else {
+            return Ok(None);
+        };
         let configured_dir = value
             .get("server")
             .and_then(|s| s.get("data_dir"))
-            .and_then(|d| d.as_str());
-        (key.is_relative() || configured_dir.map(Path::new) == Some(data_dir)).then_some(key)
+            .and_then(|d| d.as_str())
+            .map_or_else(default_data_dir, PathBuf::from);
+        if key.is_relative() || configured_dir == data_dir {
+            return Ok(Some(key));
+        }
+        Err(format!(
+            "{} keeps its CA key apart, in {}, for the data directory {}. Set \
+             COREVPN_CA_KEY to where the new CA's key for {} goes (e.g. \
+             /var/lib/corevpn-ca/<name>.key, out of the VPN server's reach; \
+             or {}/ca.key to keep it with the data)",
+            path.display(),
+            key.display(),
+            configured_dir.display(),
+            data_dir.display(),
+            data_dir.display()
+        ))
     }
 
     /// Get DH parameters path (for compatibility)
@@ -1157,34 +1187,40 @@ where
 mod tests {
 
     #[test]
-    fn an_existing_config_names_its_ca_key() {
+    fn a_new_pki_reuses_only_its_own_ca_key_location() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let data = Path::new("/var/lib/corevpn");
-        let read = |content: &str| {
+        let read = |content: &str, data_dir: &Path| {
             std::fs::write(&path, content).unwrap();
-            ServerConfig::configured_ca_key(&path, data)
+            ServerConfig::ca_key_for_new_pki(&path, data_dir)
         };
-        assert_eq!(ServerConfig::configured_ca_key(&path, data), None, "absent");
-        assert_eq!(read("[server]\npublic_host = \"x\"\n"), None, "unset");
-        assert_eq!(read("[security]\nca_key = \"\"\n"), None, "empty");
+        assert_eq!(
+            ServerConfig::ca_key_for_new_pki(&path, data),
+            Ok(None),
+            "absent"
+        );
+        assert_eq!(read("not toml [", data), Ok(None), "invalid");
+        assert_eq!(
+            read("[server]\npublic_host = \"x\"\n", data),
+            Ok(None),
+            "unset"
+        );
+        assert_eq!(read("[security]\nca_key = \"\"\n", data), Ok(None), "empty");
         let key = PathBuf::from("/var/lib/corevpn-ca/ca.key");
         let same = "[server]\ndata_dir = \"/var/lib/corevpn\"\n\
                     [security]\nca_key = \"/var/lib/corevpn-ca/ca.key\"\n";
-        assert_eq!(read(same), Some(key.clone()));
-        // A new PKI in another directory never takes over this CA's key
-        let other = "[server]\ndata_dir = \"/srv/old\"\n\
-                     [security]\nca_key = \"/var/lib/corevpn-ca/ca.key\"\n";
-        assert_eq!(read(other), None);
-        assert_eq!(
-            read("[security]\nca_key = \"/var/lib/corevpn-ca/ca.key\"\n"),
-            None
-        );
+        assert_eq!(read(same, data), Ok(Some(key.clone())));
+        // Without data_dir, the config is for the default one
+        let default = "[security]\nca_key = \"/var/lib/corevpn-ca/ca.key\"\n";
+        assert_eq!(read(default, &default_data_dir()), Ok(Some(key.clone())));
+        // A new PKI elsewhere neither takes over this CA's key nor silently
+        // puts its own in the server's reach
+        assert!(read(same, Path::new("/srv/new")).is_err());
+        assert!(read(default, Path::new("/srv/new")).is_err());
         // A relative key is under whichever data directory
-        assert_eq!(
-            read("[server]\ndata_dir = \"/srv/old\"\n[security]\nca_key = \"ca/ca.key\"\n"),
-            Some(PathBuf::from("ca/ca.key"))
-        );
+        let relative = "[server]\ndata_dir = \"/srv/old\"\n[security]\nca_key = \"ca/ca.key\"\n";
+        assert_eq!(read(relative, data), Ok(Some(PathBuf::from("ca/ca.key"))));
     }
 
     #[test]

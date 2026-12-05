@@ -107,9 +107,10 @@ if [[ ! -f "${CONFIG_DIR}/environment" ]]; then
 fi
 
 # Keep the CA private key where only the web UI's user can open it, out of
-# the VPN server's reach (moves a key from an older install; idempotent)
+# the VPN server's reach, for the main config and each instance (moves a
+# key from an older install; idempotent)
 install -D -m 0755 "${PROJECT_ROOT}/packaging/scripts/isolate-ca-key.sh" "${PREFIX}/lib/corevpn/isolate-ca-key"
-"${PREFIX}/lib/corevpn/isolate-ca-key" "${CONFIG_DIR}/config.toml" || true
+"${PREFIX}/lib/corevpn/isolate-ca-key" || true
 
 # Install systemd units
 if [[ "${INSTALL_SYSTEMD}" == "true" ]]; then

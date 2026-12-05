@@ -24,6 +24,9 @@ spec:
         checksum/config: "{{ include (print $.Template.BasePath \"/configmap.yaml\") . | sha256sum }}"
     spec:
       serviceAccountName: corevpn
+      # CoreVPN never calls the Kubernetes API: no token for a compromised
+      # process to use (e.g. to read the PKI Secret's CA key)
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: false  # Required for TUN device access
         fsGroup: 1000
@@ -133,9 +136,7 @@ spec:
             secretName: corevpn-pki
             defaultMode: 0400
             # Everything but ca.key: only the web UI issues certificates, so
-            # a compromised VPN server cannot. Optional: a listed key the
-            # Secret lacks (e.g. ta.key) is skipped instead of failing the mount.
-            optional: true
+            # a compromised VPN server cannot (ta.key is required: tls_auth)
             items:
               - key: ca.crt
                 path: ca.crt
@@ -178,6 +179,9 @@ spec:
         app.kubernetes.io/component: web
     spec:
       serviceAccountName: corevpn
+      # CoreVPN never calls the Kubernetes API: no token for a compromised
+      # process to use (e.g. to read the PKI Secret's CA key)
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

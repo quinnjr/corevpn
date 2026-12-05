@@ -1,22 +1,27 @@
 #!/bin/sh
 # Keep the CoreVPN CA private key where only the web UI's user (corevpn-web)
-# can open it: /var/lib/corevpn-ca, a directory the VPN server (which never
-# needs the key) cannot write. Run as root by the packages on install and
-# upgrade (installed as /usr/lib/corevpn/isolate-ca-key).
+# can open it: under /var/lib/corevpn-ca, a directory the VPN server (which
+# never needs the key) cannot reach. Run as root by the packages on install
+# and upgrade (installed as /usr/lib/corevpn/isolate-ca-key).
 #
-# Unless the config already names a CA key (security.ca_key), a key in the
-# config's data directory is moved there (renamed first, never following a
+# For each config: unless it already names a CA key (security.ca_key), a
+# key in its data directory is moved out (renamed first, never following a
 # link, then checked where the server can no longer change it) and the
 # config is pointed at it. With no key yet, the config is pointed there so
-# `corevpn-server setup` writes it there. Idempotent.
+# `corevpn-server setup` writes it there. The data directory's ta.key is
+# made readable by the corevpn group, for the web UI. Idempotent.
 #
-# Usage: isolate-ca-key [CONFIG]   (default /etc/corevpn/config.toml)
+# Usage: isolate-ca-key                     /etc/corevpn/config.toml into
+#                                           /var/lib/corevpn-ca, and each
+#                                           /etc/corevpn/NAME/config.toml
+#                                           (corevpn-server@NAME) into
+#                                           /var/lib/corevpn-ca/NAME
+#        isolate-ca-key CONFIG [CA_DIR]     one config
 
 set -u
 
-CONFIG="${1:-/etc/corevpn/config.toml}"
-CA_DIR=/var/lib/corevpn-ca
-NEW_KEY="${CA_DIR}/ca.key"
+CA_ROOT=/var/lib/corevpn-ca
+SERVER_USER=corevpn
 WEB_USER=corevpn-web
 GROUP=corevpn
 
@@ -24,18 +29,10 @@ warn() {
     echo "corevpn: $*" >&2
 }
 
-install -d -m 0700 -o "${WEB_USER}" -g "${GROUP}" "${CA_DIR}" || exit 1
-chown "${WEB_USER}:${GROUP}" "${CA_DIR}"
-chmod 0700 "${CA_DIR}"
-
-if [ ! -f "${CONFIG}" ]; then
-    exit 0
-fi
-
-# The value of KEY in TOML table SECTION (a basic or literal string), or
-# nothing. Tolerates spacing, comments and CRLF line ends.
+# The value of KEY in TOML table SECTION of file CONFIG (a basic or literal
+# string), or nothing. Tolerates spacing, comments and CRLF line ends.
 toml_value() {
-    awk -v sec="$1" -v key="$2" '
+    awk -v sec="$2" -v key="$3" '
         { sub(/\r$/, "") }
         /^[[:space:]]*\[/ {
             h = $0
@@ -53,14 +50,15 @@ toml_value() {
             print v
             exit
         }
-    ' "${CONFIG}"
+    ' "$1"
 }
 
-# Point security.ca_key at NEW_KEY: replace an existing (empty) ca_key in
-# [security], else add it after the [security] header, else add the table.
+# Point security.ca_key of CONFIG at KEY: replace an existing (empty)
+# ca_key in [security], else add it after the [security] header, else add
+# the table.
 set_ca_key() {
-    tmp="${CONFIG}.corevpn-tmp"
-    awk -v line="ca_key = \"${NEW_KEY}\"" '
+    tmp="$1.corevpn-tmp"
+    awk -v line="ca_key = \"$2\"" '
         {
             raw[NR] = $0
             l = $0
@@ -83,36 +81,79 @@ set_ca_key() {
             }
             if (!keyline && !header) { print ""; print "[security]"; print line }
         }
-    ' "${CONFIG}" > "${tmp}" || { rm -f "${tmp}"; return 1; }
+    ' "$1" > "${tmp}" || { rm -f "${tmp}"; return 1; }
     # Rewrite in place, keeping the config's owner and mode
-    cat "${tmp}" > "${CONFIG}"
+    cat "${tmp}" > "$1"
     rm -f "${tmp}"
 }
 
-if [ -n "$(toml_value security ca_key)" ]; then
-    # Already named (by this script or the admin)
-    exit 0
+# isolate CONFIG CA_DIR
+isolate() {
+    config="$1"
+    ca_dir="$2"
+    new_key="${ca_dir}/ca.key"
+
+    if [ ! -f "${config}" ]; then
+        return 0
+    fi
+
+    data_dir="$(toml_value "${config}" server data_dir)"
+    data_dir="${data_dir:-/var/lib/corevpn}"
+
+    # The web UI reads ta.key through the group. chmod runs as the server's
+    # user, who owns the file: a link planted in its directory can only
+    # lead to that user's own files.
+    if [ -f "${data_dir}/ta.key" ] && [ ! -L "${data_dir}/ta.key" ]; then
+        su -s /bin/sh -c 'chmod g+r "$0"' "${SERVER_USER}" "${data_dir}/ta.key" \
+            || warn "could not make ${data_dir}/ta.key readable by the ${GROUP} group"
+    fi
+
+    if [ -n "$(toml_value "${config}" security ca_key)" ]; then
+        # Already named (by this script or the admin)
+        return 0
+    fi
+
+    install -d -m 0700 -o "${WEB_USER}" -g "${GROUP}" "${ca_dir}" || return 1
+    chown "${WEB_USER}:${GROUP}" "${ca_dir}"
+    chmod 0700 "${ca_dir}"
+
+    old_key="${data_dir}/ca.key"
+    if [ -e "${old_key}" ] || [ -L "${old_key}" ]; then
+        if [ -e "${new_key}" ] || [ -L "${new_key}" ]; then
+            warn "both ${old_key} and ${new_key} exist: keep the one matching" \
+                 "${data_dir}/ca.crt in ${new_key}, remove the other and run $0 again"
+            return 0
+        fi
+        mv -f "${old_key}" "${new_key}" || return 1
+        if [ -L "${new_key}" ] || [ ! -f "${new_key}" ] \
+            || [ "$(stat -c %h "${new_key}")" != 1 ]; then
+            mv -f "${new_key}" "${new_key}.rejected"
+            warn "${old_key} was not a plain file; kept as ${new_key}.rejected" \
+                 "(nothing can issue until a CA key is in place)"
+            return 0
+        fi
+        chown "${WEB_USER}:${GROUP}" "${new_key}"
+        chmod 0600 "${new_key}"
+    fi
+
+    set_ca_key "${config}" "${new_key}"
+}
+
+if [ "$#" -gt 0 ]; then
+    isolate "$1" "${2:-${CA_ROOT}}"
+    exit $?
 fi
 
-DATA_DIR="$(toml_value server data_dir)"
-OLD_KEY="${DATA_DIR:-/var/lib/corevpn}/ca.key"
+install -d -m 0700 -o "${WEB_USER}" -g "${GROUP}" "${CA_ROOT}" || exit 1
+chown "${WEB_USER}:${GROUP}" "${CA_ROOT}"
+chmod 0700 "${CA_ROOT}"
 
-if [ -e "${OLD_KEY}" ] || [ -L "${OLD_KEY}" ]; then
-    if [ -e "${NEW_KEY}" ] || [ -L "${NEW_KEY}" ]; then
-        warn "both ${OLD_KEY} and ${NEW_KEY} exist: keep the one matching" \
-             "the CA certificate in ${NEW_KEY}, remove the other and run $0 again"
-        exit 0
+status=0
+isolate /etc/corevpn/config.toml "${CA_ROOT}" || status=1
+for config in /etc/corevpn/*/config.toml; do
+    if [ -f "${config}" ]; then
+        name="$(basename "$(dirname "${config}")")"
+        isolate "${config}" "${CA_ROOT}/${name}" || status=1
     fi
-    mv -f "${OLD_KEY}" "${NEW_KEY}" || exit 1
-    if [ -L "${NEW_KEY}" ] || [ ! -f "${NEW_KEY}" ] \
-        || [ "$(stat -c %h "${NEW_KEY}")" != 1 ]; then
-        mv -f "${NEW_KEY}" "${NEW_KEY}.rejected"
-        warn "${OLD_KEY} was not a plain file; kept as ${NEW_KEY}.rejected" \
-             "(the web UI cannot issue until a CA key is in place)"
-        exit 0
-    fi
-    chown "${WEB_USER}:${GROUP}" "${NEW_KEY}"
-    chmod 0600 "${NEW_KEY}"
-fi
-
-set_ca_key
+done
+exit "${status}"

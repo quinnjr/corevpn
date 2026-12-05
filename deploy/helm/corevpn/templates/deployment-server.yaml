@@ -29,6 +29,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "corevpn.serviceAccountName" . }}
+      # CoreVPN never calls the Kubernetes API: no token for a compromised
+      # process to use (e.g. to read the PKI Secret's CA key)
+      automountServiceAccountToken: false
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
 
@@ -126,9 +129,8 @@ spec:
             secretName: {{ include "corevpn.pkiSecretName" . }}
             defaultMode: 0400
             # Everything but ca.key: only the web UI issues certificates, so
-            # a compromised VPN server cannot. Optional: a listed key the
-            # Secret lacks (e.g. ta.key) is skipped instead of failing the mount.
-            optional: true
+            # a compromised VPN server cannot. ta.key is required while
+            # security.tlsAuth or security.tlsCrypt is on.
             items:
               - key: ca.crt
                 path: ca.crt

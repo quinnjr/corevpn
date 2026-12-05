@@ -515,22 +515,60 @@ pub fn initialize_pki_with_ca_key(
         )
         .map_err(|e| ConfigError::ValidationError(e.to_string()))?;
 
-    // Save the CA key first: it may live elsewhere (and fail there), and
-    // nothing in the data directory is replaced until it is in place.
-    // Private keys are readable by their owner only.
-    write_service_private_file(ca_key, ca.private_key_pem())?;
-    write_service_public_file(&data_dir.join("ca.crt"), ca.certificate_pem())?;
-
-    // Save server cert and key
-    write_service_public_file(&data_dir.join("server.crt"), &server_cert.cert_pem)?;
-    write_service_private_file(&data_dir.join("server.key"), &server_cert.key_pem)?;
-
     // Generate tls-auth key
     let ta_key_bytes = corevpn_crypto::cert::generate_static_key();
     let ta_key = corevpn_crypto::cert::format_static_key(&ta_key_bytes);
-    // The tls-auth key also by the service group: the web UI, running as
-    // its own user in that group, puts it in client configs
-    write_service_shared_file(&data_dir.join("ta.key"), &ta_key)?;
+
+    // Write every file under a staging name first (the CA key, which may
+    // live elsewhere, first of all), and rename them into place only once
+    // all are written: a failure leaves the old PKI whole, never a CA key
+    // that does not match its certificate. Private keys are readable by
+    // their owner only; the tls-auth key also by the service group (the web
+    // UI, running as its own user in that group, puts it in client configs).
+    let ca_key_pem = ca.private_key_pem();
+    type Writer = fn(&Path, &[u8]) -> std::io::Result<()>;
+    let files: [(std::path::PathBuf, &[u8], Writer); 5] = [
+        (ca_key.to_path_buf(), ca_key_pem.as_bytes(), |p, c| {
+            write_service_private_file(p, c)
+        }),
+        (
+            data_dir.join("ca.crt"),
+            ca.certificate_pem().as_bytes(),
+            |p, c| write_service_public_file(p, c),
+        ),
+        (
+            data_dir.join("server.crt"),
+            server_cert.cert_pem.as_bytes(),
+            |p, c| write_service_public_file(p, c),
+        ),
+        (
+            data_dir.join("server.key"),
+            server_cert.key_pem.as_bytes(),
+            |p, c| write_service_private_file(p, c),
+        ),
+        (data_dir.join("ta.key"), ta_key.as_bytes(), |p, c| {
+            write_service_shared_file(p, c)
+        }),
+    ];
+    let staged = |path: &Path| {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".new");
+        path.with_file_name(name)
+    };
+    let mut written = Vec::new();
+    for (path, content, write) in &files {
+        let stage = staged(path);
+        if let Err(e) = write(&stage, content) {
+            for stage in written {
+                let _ = fs::remove_file(stage);
+            }
+            return Err(e.into());
+        }
+        written.push(stage);
+    }
+    for (path, _, _) in &files {
+        fs::rename(staged(path), path)?;
+    }
 
     Ok((ca, ta_key))
 }
@@ -561,6 +599,29 @@ mod tests {
         assert_eq!(mode(&ca_key), 0o600);
         assert_eq!(mode(&data.join("server.key")), 0o600);
         assert_eq!(mode(&data.join("ta.key")), 0o640);
+    }
+
+    #[test]
+    fn a_failed_pki_write_keeps_the_old_pki_whole() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        let ca_dir = dir.path().join("ca");
+        std::fs::create_dir(&ca_dir).unwrap();
+        let ca_key = ca_dir.join("ca.key");
+        initialize_pki_with_ca_key(&data, &ca_key, "vpn.example.com", "Org").unwrap();
+        let read = |p: &Path| std::fs::read(p).unwrap();
+        let (old_key, old_cert) = (read(&ca_key), read(&data.join("ca.crt")));
+
+        // The last file cannot be staged: nothing is replaced
+        std::fs::create_dir(data.join("ta.key.new")).unwrap();
+        assert!(initialize_pki_with_ca_key(&data, &ca_key, "vpn.example.com", "Org").is_err());
+        assert_eq!(read(&ca_key), old_key);
+        assert_eq!(read(&data.join("ca.crt")), old_cert);
+        assert!(
+            !ca_dir.join("ca.key.new").exists(),
+            "staged files are removed"
+        );
+        assert!(!data.join("ca.crt.new").exists());
     }
 
     #[cfg(unix)]

@@ -6,6 +6,8 @@
 # User to run as: its own, the only one that can read the CA private key
 # (/var/lib/corevpn-ca). Its group is the server's, to read the server's
 # certificates and ta.key and update the revocation list.
+# (COREVPN_USER, the former setting, still applies when set: unset it to
+# move to corevpn-web)
 #COREVPN_WEB_USER="corevpn-web"
 #COREVPN_GROUP="corevpn"
 

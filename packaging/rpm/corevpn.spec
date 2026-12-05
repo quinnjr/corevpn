@@ -114,8 +114,9 @@ if [ ! -f %{_sysconfdir}/corevpn/config.toml ]; then
 fi
 
 # Keep the CA private key where only the web UI's user can open it, out of
-# the VPN server's reach (moves a key from an older install; idempotent)
-/usr/lib/corevpn/isolate-ca-key /etc/corevpn/config.toml || true
+# the VPN server's reach, for the main config and each instance (moves a
+# key from an older install; idempotent)
+/usr/lib/corevpn/isolate-ca-key || true
 
 # Create environment file if missing
 if [ ! -f %{_sysconfdir}/corevpn/environment ]; then

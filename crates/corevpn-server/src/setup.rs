@@ -198,13 +198,17 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(data_dir).context("Failed to create data directory")?;
 
     // Build config. The CA key goes where COREVPN_CA_KEY says, else where
-    // the config being replaced put it (e.g. the packaged
-    // /var/lib/corevpn-ca, which only the web UI's user can read).
+    // the config being replaced put it for this data directory (e.g. the
+    // packaged /var/lib/corevpn-ca, which only the web UI's user can read).
     let config_path = config_dir.join("config.toml");
     let mut config = ServerConfig::default_config(&public_host);
     config.server.data_dir = data_dir.to_path_buf();
-    config.security.ca_key = ServerConfig::configured_ca_key(&config_path, data_dir);
-    config.apply_ca_key_override(std::env::var_os("COREVPN_CA_KEY"));
+    let ca_key_env = std::env::var_os("COREVPN_CA_KEY").filter(|v| !v.is_empty());
+    if ca_key_env.is_none() {
+        config.security.ca_key =
+            ServerConfig::ca_key_for_new_pki(&config_path, data_dir).map_err(anyhow::Error::msg)?;
+    }
+    config.apply_ca_key_override(ca_key_env);
 
     print!("  Generating PKI (certificates)... ");
     io::stdout().flush()?;

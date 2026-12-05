@@ -7,7 +7,8 @@ description="Web-based administration interface for CoreVPN"
 command="/usr/bin/corevpn-server"
 command_args="web --config ${COREVPN_CONFIG:-/etc/corevpn/config.toml} --listen ${COREVPN_WEB_LISTEN:-127.0.0.1:8080}"
 # Its own user, the only one that can read the CA private key
-command_user="${COREVPN_WEB_USER:-corevpn-web}:${COREVPN_GROUP:-corevpn}"
+# (COREVPN_USER, its former setting, still applies when set)
+command_user="${COREVPN_WEB_USER:-${COREVPN_USER:-corevpn-web}}:${COREVPN_GROUP:-corevpn}"
 command_background=true
 
 # Its own directories, writable by its user

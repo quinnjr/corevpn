@@ -3,7 +3,9 @@
 # Set up directories with proper permissions
 # (not recursive: ca.key belongs to corevpn-web; the service puts it right)
 chown corevpn:corevpn /var/lib/corevpn /var/log/corevpn
-chmod 770 /var/lib/corevpn /var/log/corevpn
+# The data directory group-writable: the web UI updates the revocation list
+chmod 770 /var/lib/corevpn
+chmod 750 /var/log/corevpn
 chown root:corevpn /etc/corevpn
 chmod 750 /etc/corevpn
 
@@ -15,8 +17,9 @@ if [ ! -f /etc/corevpn/config.toml ]; then
 fi
 
 # Keep the CA private key where only the web UI's user can open it, out of
-# the VPN server's reach (moves a key from an older install; idempotent)
-/usr/lib/corevpn/isolate-ca-key /etc/corevpn/config.toml || true
+# the VPN server's reach, for the main config and each instance (moves a
+# key from an older install; idempotent)
+/usr/lib/corevpn/isolate-ca-key || true
 
 # Load TUN module
 modprobe tun 2>/dev/null || true
