@@ -49,7 +49,8 @@ impl RevocationList {
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(text) if text.trim().is_empty() => Ok(Self::default()),
-            Ok(text) => serde_json::from_str(&text)
+            Ok(text) => serde_json::from_str::<Self>(&text)
+                .map(Self::collapsed)
                 .map_err(|e| ConfigError::SerializationError(format!("{}: {e}", path.display()))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e.into()),
@@ -218,12 +219,23 @@ impl RevocationList {
         Ok(())
     }
 
-    /// The generation a certificate issued to `name` now gets
+    /// The list with one entry per name (the highest generation), as the
+    /// tools write it: a hand-edited or hand-merged file may repeat a name
+    fn collapsed(self) -> Self {
+        let mut list = Self::default();
+        list.merge(&self);
+        list
+    }
+
+    /// The generation a certificate issued to `name` now gets (above every
+    /// entry for the name)
     pub fn current_generation(&self, name: &str) -> u64 {
         self.revoked
             .iter()
-            .find(|r| r.name == name)
-            .map_or(0, |r| r.revoked_through_generation.saturating_add(1))
+            .filter(|r| r.name == name)
+            .map(|r| r.revoked_through_generation.saturating_add(1))
+            .max()
+            .unwrap_or(0)
     }
 
     /// Revoke every certificate issued to `name` so far
@@ -320,6 +332,25 @@ fn in_process_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repeated_name_counts_at_its_highest_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked.json");
+        std::fs::write(
+            &path,
+            r#"{"revoked":[{"name":"alice","revoked_through_generation":0},
+                {"name":"alice","revoked_through_generation":3}]}"#,
+        )
+        .unwrap();
+        let list = RevocationList::load(&path).unwrap();
+        assert_eq!(list.revoked.len(), 1);
+        assert_eq!(list.current_generation("alice"), 4);
+        let list = RevocationList::update(&path, |l| l.revoke("alice")).unwrap();
+        assert_eq!(list.revoked.len(), 1);
+        assert!(list.is_revoked("alice", 4));
+        assert!(!list.is_revoked("alice", 5));
+    }
 
     #[test]
     fn merge_never_unrevokes() {

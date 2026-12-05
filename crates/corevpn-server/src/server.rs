@@ -1938,8 +1938,10 @@ async fn handle_control_packet_locked(
                     // Full: the session may take the place of a silent one
                     // (e.g. of a client that restarted from another port),
                     // now that its packet was validated and its peer
-                    // confirmed
-                    if !replaces_counted && server.admitted_sessions.load(Ordering::Relaxed) >= max
+                    // confirmed. Only when one eviction makes room: above
+                    // the limit (a successor exempted, see below) it would
+                    // drop a session and still refuse this one.
+                    if !replaces_counted && server.admitted_sessions.load(Ordering::Relaxed) == max
                     {
                         *evicted_for_room =
                             evict_silent_session(server, &mut connections, peer_addr);
@@ -4744,6 +4746,17 @@ mod revocation_tests {
             .get_mut(&first)
             .unwrap()
             .last_activity = Instant::now() - SILENT_SESSION_LIMIT - Duration::from_secs(1);
+        // ...unless the count is above the limit (an exempted successor
+        // elsewhere): one eviction would not make room
+        server.admitted_sessions.store(2, Ordering::Relaxed);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = socket.local_addr().unwrap();
+        assert!(hello_refused(&server, &ca, &socket, peer).await);
+        assert!(
+            server.connections.read().contains_key(&first),
+            "not evicted"
+        );
+        server.admitted_sessions.store(1, Ordering::Relaxed);
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer = socket.local_addr().unwrap();
         assert!(
