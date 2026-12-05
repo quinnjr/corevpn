@@ -448,6 +448,7 @@ pub fn clients_list(clients: &[ClientInfo], csrf_token: &str, notice: Option<&No
                 last_seen = html_escape(client.last_seen.as_deref().unwrap_or("Never")),
                 // (a path segment: client names may contain '/', '?', '#')
                 id = html_escape(&urlencoding::encode(&client.id)),
+                csrf_token = html_escape(csrf_token),
             ));
         }
     }
@@ -537,6 +538,8 @@ impl Notice {
 
 /// New client form
 pub fn new_client(csrf_token: &str) -> String {
+    // Escaped once for every form below (format! captures it by name)
+    let csrf_token = &html_escape(csrf_token);
     let content = format!(
         r##"
         {nav}
@@ -602,6 +605,8 @@ pub fn new_client(csrf_token: &str) -> String {
 
 /// Sessions list page
 pub fn sessions_list(sessions: &[SessionInfo], csrf_token: &str) -> String {
+    // Escaped once for every form below (format! captures it by name)
+    let csrf_token = &html_escape(csrf_token);
     let mut rows = String::new();
 
     if sessions.is_empty() {
@@ -954,6 +959,8 @@ fn html_escape(s: &str) -> String {
 
 /// Quick generate page - simple form for fast config generation
 pub fn quick_generate(csrf_token: &str) -> String {
+    // Escaped once for every form below (format! captures it by name)
+    let csrf_token = &html_escape(csrf_token);
     let content = format!(
         r##"
         {nav}
@@ -1110,5 +1117,41 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.2} KB", bytes as f64 / KB as f64)
     } else {
         format!("{} B", bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csrf_tokens_are_escaped_in_every_form() {
+        let token = "a\"b<c";
+        let client = ClientInfo {
+            id: "alice".to_string(),
+            name: "alice".to_string(),
+            email: String::new(),
+            connected: false,
+            vpn_ip: None,
+            last_seen: None,
+        };
+        let session = SessionInfo {
+            id: "s1".to_string(),
+            client_name: "alice".to_string(),
+            vpn_ip: "10.8.0.2".to_string(),
+            real_ip: "192.0.2.1".to_string(),
+            connected_at: "now".to_string(),
+            data_usage: "0 B".to_string(),
+        };
+        let pages = [
+            clients_list(&[client], token, None),
+            new_client(token),
+            sessions_list(&[session], token),
+            quick_generate(token),
+        ];
+        for page in &pages {
+            assert!(!page.contains(token), "unescaped token in a form");
+            assert!(page.contains("csrf_token"));
+        }
     }
 }

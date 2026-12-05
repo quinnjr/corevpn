@@ -742,9 +742,15 @@ impl VpnClient {
                 result = socket.recv(&mut udp_buf) => {
                     match result {
                         Ok(n) => {
-                            last_recv = tokio::time::Instant::now();
+                            let processed = session.process_packet(&udp_buf[..n]);
+                            // Only packets the session accepts (decrypted,
+                            // or for this session) show the server is
+                            // alive: garbage must not hold off ping-restart
+                            if processed.is_ok() {
+                                last_recv = tokio::time::Instant::now();
+                            }
 
-                            match session.process_packet(&udp_buf[..n]) {
+                            match processed {
                                 Ok(ProcessedPacket::Data(decrypted)) => {
                                     // A keepalive ping is not an IP packet:
                                     // receiving it was enough
@@ -777,6 +783,11 @@ impl VpnClient {
                                     debug!("Failed to process packet: {}", e);
                                 }
                             }
+                        }
+                        Err(e) if recv_error_is_loss(&e) => {
+                            // E.g. ICMP port unreachable while the server
+                            // restarts: ping-restart decides if it is gone
+                            debug!("UDP recv error (treated as loss): {}", e);
                         }
                         Err(e) => {
                             error!("UDP recv error: {}", e);
@@ -960,6 +971,12 @@ fn offered_data_ciphers(cipher: &str, data_ciphers: &[String]) -> Vec<String> {
     offered
 }
 
+/// Whether a receive error on the connected socket only reports a lost
+/// datagram (ICMP port unreachable), as during the handshake
+fn recv_error_is_loss(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::ConnectionRefused
+}
+
 /// The client's keepalive schedule from the pushed `ping` and
 /// `ping-restart` (0 disables each, as in OpenVPN)
 struct Keepalive {
@@ -985,6 +1002,26 @@ impl Keepalive {
 #[cfg(test)]
 mod cipher_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_refused_datagram_does_not_end_the_data_plane() {
+        // What a connected socket reports after an ICMP port unreachable
+        let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = closed.local_addr().unwrap();
+        drop(closed);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(target).await.unwrap();
+        socket.send(b"ping").await.unwrap();
+        let mut buf = [0u8; 16];
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), socket.recv(&mut buf))
+            .await
+            .expect("an error is reported")
+            .unwrap_err();
+        assert!(recv_error_is_loss(&err), "{err:?}");
+        assert!(!recv_error_is_loss(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+    }
 
     #[tokio::test]
     async fn zero_keepalive_values_disable_rather_than_panic() {
