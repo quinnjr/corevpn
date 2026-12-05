@@ -98,9 +98,25 @@ fn kx_group_name(group: Option<&'static dyn rustls::crypto::SupportedKxGroup>) -
 /// batch would leave the rest of a large record (an ML-DSA certificate is
 /// over 5 KB) stuck in `incoming`. Returns whether the handshake is done.
 fn feed_tls<D>(conn: &mut rustls::ConnectionCommon<D>, incoming: &mut BytesMut) -> Result<bool> {
+    // Bytes are only held back while received plaintext waits to be read:
+    // far more means the peer keeps sending what is never consumed
+    if incoming.len() > MAX_HELD_TLS {
+        incoming.clear();
+        return Err(ProtocolError::TlsError(
+            "too much TLS data held back".to_string(),
+        ));
+    }
     while !incoming.is_empty() {
         let mut reader = &incoming[..];
         let n = match conn.read_tls(&mut reader) {
+            // After the peer's close_notify rustls takes nothing more:
+            // the connection is over (what follows would pile up)
+            Ok(0) => {
+                incoming.clear();
+                return Err(ProtocolError::TlsError(
+                    "TLS data after the peer closed the connection".to_string(),
+                ));
+            }
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::WouldBlock => 0,
             // Backpressure, not an error: rustls's received-plaintext buffer
@@ -120,6 +136,9 @@ fn feed_tls<D>(conn: &mut rustls::ConnectionCommon<D>, incoming: &mut BytesMut) 
         .map_err(|e| ProtocolError::TlsError(e.to_string()))?;
     Ok(!conn.is_handshaking())
 }
+
+/// Most TLS bytes held back (unread by rustls) before the peer is refused
+const MAX_HELD_TLS: usize = 256 * 1024;
 
 /// Read received plaintext (0 if none is buffered)
 fn read_available<D>(conn: &mut rustls::ConnectionCommon<D>, buf: &mut [u8]) -> Result<usize> {
@@ -867,6 +886,42 @@ mod tests {
 
     /// More plaintext than rustls buffers (16 KB) arriving before the
     /// server reads it is held back, not a TLS failure
+    #[test]
+    fn tls_data_after_close_notify_is_refused_not_kept() {
+        let pki = new_pki();
+        let name = ServerName::try_from("corevpn").unwrap();
+        let mut client = ClientConnection::new(client_config(&pki), name).unwrap();
+        let mut server = TlsHandler::new(server_config(&pki)).unwrap();
+        for _ in 0..20 {
+            let mut buf = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut buf).unwrap();
+            }
+            server.process_incoming(&buf).unwrap();
+            while let Some(out) = server.get_outgoing().unwrap() {
+                let mut rd = &out[..];
+                while !rd.is_empty() {
+                    client.read_tls(&mut rd).unwrap();
+                }
+                client.process_new_packets().unwrap();
+            }
+            if !client.is_handshaking() && server.is_handshake_complete() {
+                break;
+            }
+        }
+        assert!(server.is_handshake_complete());
+        client.send_close_notify();
+        let mut buf = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut buf).unwrap();
+        }
+        server.process_incoming(&buf).unwrap();
+        // Anything after it is refused and dropped
+        let record = [0x17, 0x03, 0x03, 0x00, 0x05, 1, 2, 3, 4, 5];
+        assert!(server.process_incoming(&record).is_err());
+        assert!(server.incoming.is_empty());
+    }
+
     #[test]
     fn unread_plaintext_applies_backpressure() {
         let pki = new_pki();

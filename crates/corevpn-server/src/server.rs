@@ -1260,7 +1260,16 @@ async fn log_disconnect(server: &VpnServer, conn: &Connection, reason: Disconnec
 
 /// Cleanup stale connections
 async fn cleanup_stale_connections(server: &VpnServer, timeout: Duration) {
-    let removed = remove_connections_where(server, |conn| conn.is_stale(timeout));
+    // A session waiting for its user's OAuth login is silent (its client
+    // waits too): it is given the setup window, as its setup deadline does
+    let removed = remove_connections_where(server, |conn| {
+        let allowed = if conn.oauth_state.is_some() {
+            timeout.max(SETUP_WINDOW)
+        } else {
+            timeout
+        };
+        conn.is_stale(allowed)
+    });
     if removed.is_empty() {
         return;
     }
@@ -4417,6 +4426,28 @@ mod revocation_tests {
         let conn = &connections[&peer];
         assert!(conn.closing.is_some(), "revoked client refused");
         assert!(conn.cert_identity.is_none());
+    }
+
+    #[tokio::test]
+    async fn idle_cleanup_spares_sessions_waiting_for_oauth() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path()).await;
+        let idle = Instant::now() - Duration::from_secs(400);
+        let add = |port: u16, oauth: bool| {
+            let addr: SocketAddr = ([192, 0, 2, 8], port).into();
+            let mut conn = Connection::new(addr, CipherSuite::default(), ConnectionId::new());
+            conn.last_activity = idle;
+            if oauth {
+                conn.oauth_state = Some(format!("state-{port}"));
+            }
+            server.connections.write().insert(addr, conn);
+            addr
+        };
+        let waiting = add(1, true);
+        let silent = add(2, false);
+        cleanup_stale_connections(&server, Duration::from_secs(300)).await;
+        assert!(server.connections.read().contains_key(&waiting));
+        assert!(!server.connections.read().contains_key(&silent));
     }
 
     #[tokio::test]

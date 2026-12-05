@@ -240,6 +240,19 @@ fn generate_client_config(
     // (`--output /dev/stdout`)
     eprintln!("Generating client configuration for: {}", username);
 
+    let output_path = output.map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(corevpn_config::generator::client_config_filename(username))
+    });
+    // Different names can share a default file name (e.g. "a.b" and "a_b"):
+    // never silently replace another client's config. Checked before a
+    // certificate is issued, so none is issued only to be discarded.
+    if output.is_none() && std::fs::symlink_metadata(&output_path).is_ok() {
+        anyhow::bail!(
+            "{:?} already exists (possibly another client's config); remove it or pass --output",
+            output_path
+        );
+    }
+
     // Load CA
     let ca_cert =
         std::fs::read_to_string(config.ca_cert_path()).context("Failed to read CA certificate")?;
@@ -257,19 +270,6 @@ fn generate_client_config(
         .context("Failed to generate client config")?;
 
     // Write output
-    let output_path = output
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(generated.filename()));
-
-    // Different names can share a default file name (e.g. "a.b" and "a_b"):
-    // never silently replace another client's config
-    if output.is_none() && std::fs::symlink_metadata(&output_path).is_ok() {
-        anyhow::bail!(
-            "{:?} already exists (possibly another client's config); remove it or pass --output",
-            output_path
-        );
-    }
-
     // Owner-only: the file holds the client's private key
     corevpn_config::generator::write_private_file(&output_path, generated.ovpn_content.as_bytes())
         .context("Failed to write config file")?;

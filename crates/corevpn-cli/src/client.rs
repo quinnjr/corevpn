@@ -307,7 +307,7 @@ impl VpnClient {
         let mut total_plaintext = Vec::new();
         let mut server_km: Option<KeyMethodV2> = None;
         let mut push_reply: Option<PushReply> = None;
-        // Long enough for an OAuth login (the server allows 10 minutes)
+        // Long enough for an OAuth login (the server's setup window: 600 s)
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
 
         while push_reply.is_none() {

@@ -145,6 +145,12 @@ impl ConfigGenerator {
     }
 }
 
+/// The default file name of a client's config (path separators and other
+/// awkward characters replaced; different names can share one)
+pub fn client_config_filename(username: &str) -> String {
+    format!("{}.ovpn", username.replace(['@', '.', ' ', '/', '\\'], "_"))
+}
+
 /// Generated client configuration
 #[derive(Debug, Clone)]
 pub struct GeneratedConfig {
@@ -162,10 +168,7 @@ impl GeneratedConfig {
     /// Client names are kept exactly (they are the certificate name), so
     /// path separators are replaced here: the name never becomes a path.
     pub fn filename(&self) -> String {
-        format!(
-            "{}.ovpn",
-            self.username.replace(['@', '.', ' ', '/', '\\'], "_")
-        )
+        client_config_filename(&self.username)
     }
 
     /// Save to file
