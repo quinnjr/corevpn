@@ -779,6 +779,9 @@ fn server_key_method(cipher: &str) -> corevpn_protocol::KeyMethodV2 {
     }
 }
 
+/// Longest a key renegotiation may take (OpenVPN's default hand-window)
+const RENEGOTIATION_WINDOW: Duration = Duration::from_secs(60);
+
 /// Longest a refused session is kept to deliver its refusal
 const REFUSAL_LINGER: Duration = Duration::from_secs(10);
 
@@ -805,6 +808,14 @@ async fn send_control_timers(server: &VpnServer, socket: &UdpSocket) {
             if conn.protocol.has_failed() {
                 warn!("Dropping {}: control packets went unacknowledged", addr);
                 return Some(DisconnectReason::ConnectionReset);
+            }
+            if conn
+                .protocol
+                .rekeying_for()
+                .is_some_and(|elapsed| elapsed > RENEGOTIATION_WINDOW)
+            {
+                warn!("Dropping {}: key renegotiation did not complete", addr);
+                return Some(DisconnectReason::RenegotiationFailure);
             }
             None
         };
@@ -1079,7 +1090,9 @@ async fn handle_hard_reset(
     let action = {
         let mut connections = server.connections.write();
         match connections.get_mut(&peer_addr) {
-            Some(existing) if !existing.is_stale(Duration::from_secs(30)) => {
+            // However long it has been idle: an unauthenticated hard reset
+            // must not end it (idle sessions expire through cleanup)
+            Some(existing) => {
                 let target = existing.route(session_id.as_ref());
                 match target.protocol.process_packet(data) {
                     Ok(ProcessedPacket::RepeatedHardReset) => Action::Reply(
@@ -1096,7 +1109,7 @@ async fn handle_hard_reset(
                     }
                 }
             }
-            _ => Action::Replace,
+            None => Action::Replace,
         }
     };
     let as_successor = match action {
@@ -1326,10 +1339,13 @@ async fn handle_control_packet(
                                 | ProtocolState::Rekeying
                         );
                     if should_try_km {
+                        let mut key_exchange_done = false;
                         if conn.protocol.state() == ProtocolState::Rekeying {
                             // A renegotiation must authenticate the same
                             // client (its certificate was verified, and
-                            // checked for revocation, by the new handshake)
+                            // checked for revocation, by the new handshake).
+                            // Compared by certificate name: after OAuth the
+                            // username is the OAuth identity.
                             let identity = tls
                                 .peer_certificates()
                                 .and_then(|certs| certs.into_iter().next())
@@ -1338,7 +1354,10 @@ async fn handle_control_packet(
                                 });
                             let same_client =
                                 identity.as_ref().and_then(|id| id.common_name.as_ref())
-                                    == conn.username.as_ref();
+                                    == conn
+                                        .cert_identity
+                                        .as_ref()
+                                        .and_then(|id| id.common_name.as_ref());
                             if !same_client {
                                 conn.closing =
                                     Some((Instant::now(), DisconnectReason::AuthFailure));
@@ -1604,6 +1623,7 @@ async fn handle_control_packet(
                                             let km = corevpn_crypto::KeyMaterial::from_openvpn_key2_block(&key_block);
 
                                             conn.protocol.install_keys(&km, true);
+                                            key_exchange_done = true;
                                             info!(
                                                 "Installed PRF data channel keys for {}",
                                                 peer_addr
@@ -1918,8 +1938,10 @@ async fn handle_control_packet(
                             }
                         }
 
-                        // Log successful authentication if configured
-                        if server.config.logging.connection_events.auth_events {
+                        // Log successful authentication (once per key
+                        // exchange) if configured
+                        if key_exchange_done && server.config.logging.connection_events.auth_events
+                        {
                             log_events.push(
                                 ConnectionEventBuilder::with_id(conn.connection_id).authentication(
                                     peer_addr,
@@ -2093,11 +2115,9 @@ async fn handle_data_packet(
         };
 
         // Only process data if established
-        // (Renegotiation keeps the current key working)
-        if !matches!(
-            conn.protocol.state(),
-            ProtocolState::Established | ProtocolState::Rekeying
-        ) {
+        // (Renegotiation keeps the current key working; a refused session
+        // carries no more data)
+        if !conn.protocol.carries_data() || conn.closing.is_some() {
             debug!("Data packet before established from {}", peer_addr);
             return Ok(());
         }
@@ -2215,7 +2235,8 @@ async fn handle_tun_packet(server: &VpnServer, socket: &UdpSocket, ip_packet: &[
         let mut connections = server.connections.write();
         let conn = connections.values_mut().find(|c| {
             c.vpn_address.and_then(|a| a.ipv4) == Some(dest_ip)
-                && c.protocol.state() == ProtocolState::Established
+                && c.protocol.carries_data()
+                && c.closing.is_none()
         });
 
         match conn {
@@ -2251,7 +2272,7 @@ async fn send_keepalive_pings(server: &VpnServer, socket: &UdpSocket) {
         let mut connections = server.connections.write();
         connections
             .values_mut()
-            .filter(|c| c.protocol.state() == ProtocolState::Established)
+            .filter(|c| c.protocol.carries_data() && c.closing.is_none())
             .filter_map(
                 |conn| match conn.protocol.encrypt_data(&OPENVPN_PING_PAYLOAD) {
                     Ok(encrypted) => {
@@ -2340,7 +2361,7 @@ impl ServerStats {
         let connections = server.connections.read();
         let active = connections
             .values()
-            .filter(|c| c.protocol.is_established())
+            .filter(|c| c.protocol.carries_data())
             .count();
 
         Self {

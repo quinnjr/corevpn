@@ -114,6 +114,12 @@ pub struct ProtocolSession {
     /// Key ID data is encrypted with (changes once a renegotiated key is
     /// installed)
     data_key_id: KeyId,
+    /// A renegotiated key that decrypts already but is not yet used for
+    /// sending: the peer may not have it until it has ACKed our
+    /// key_method (see [`Self::activate_pending_key`])
+    pending_data_key: Option<KeyId>,
+    /// When the current renegotiation started
+    rekey_started: Option<Instant>,
     /// The key replaced by a renegotiation and when: it still decrypts for
     /// [`LAME_DUCK_WINDOW`] (packets in flight), then it is dropped
     lame_duck: Option<(KeyId, Instant)>,
@@ -168,6 +174,8 @@ impl ProtocolSession {
             state: ProtocolState::Initial,
             current_key_id: KeyId::default(),
             data_key_id: KeyId::default(),
+            pending_data_key: None,
+            rekey_started: None,
             lame_duck: None,
             reliable: ReliableTransport::new(config.clone()),
             reliable_config: config,
@@ -412,7 +420,9 @@ impl ProtocolSession {
                 // Key renegotiation: a new TLS session and key exchange for
                 // the new key ID, on a new reliable sequence. The current
                 // key keeps carrying data until the new one is installed.
-                if self.state != ProtocolState::Established
+                // (Also while renegotiating: a client whose renegotiation
+                // failed retries with the next key ID)
+                if !self.carries_data()
                     || ctrl.header.key_id == KeyId::default()
                     || ctrl.header.key_id == self.data_key_id
                 {
@@ -429,6 +439,8 @@ impl ProtocolSession {
                 if let Some(packet_id) = ctrl.message_packet_id {
                     let _ = self.reliable.receive(packet_id, Bytes::new())?;
                 }
+                self.pending_data_key = None;
+                self.rekey_started = Some(Instant::now());
                 self.state = ProtocolState::Rekeying;
                 Ok(ProcessedPacket::SoftReset)
             }
@@ -635,9 +647,11 @@ impl ProtocolSession {
         let key_id = self.current_key_id;
         let idx = key_id.0 as usize;
         if key_id != self.data_key_id && self.data_channels[self.data_key_id.0 as usize].is_some() {
-            self.lame_duck = Some((self.data_key_id, Instant::now()));
+            // Renegotiation: send with it once the peer has it
+            self.pending_data_key = Some(key_id);
+        } else {
+            self.data_key_id = key_id;
         }
-        self.data_key_id = key_id;
 
         let (encrypt_key, decrypt_key) = if is_server {
             (
@@ -666,6 +680,7 @@ impl ProtocolSession {
 
     /// Encrypt data for transmission
     pub fn encrypt_data(&mut self, data: &[u8]) -> Result<Bytes> {
+        self.activate_pending_key();
         let idx = self.data_key_id.0 as usize;
         if let Some(channel) = &mut self.data_channels[idx] {
             let packet = channel.encrypt(data)?;
@@ -673,6 +688,43 @@ impl ProtocolSession {
         } else {
             Err(ProtocolError::KeyNotAvailable(self.data_key_id.0))
         }
+    }
+
+    /// Start sending with a renegotiated key once the peer has ACKed
+    /// everything we sent for it (our key_method included): before that it
+    /// could not decrypt it. The replaced key decrypts for
+    /// [`LAME_DUCK_WINDOW`] more; an older replaced key is retired now.
+    fn activate_pending_key(&mut self) {
+        let Some(key_id) = self.pending_data_key else {
+            return;
+        };
+        if self.has_unacked_control_data() {
+            return;
+        }
+        if let Some((older, _)) = self.lame_duck.take() {
+            if older != key_id {
+                self.data_channels[older.0 as usize] = None;
+            }
+        }
+        self.lame_duck = Some((self.data_key_id, Instant::now()));
+        self.data_key_id = key_id;
+        self.pending_data_key = None;
+    }
+
+    /// Whether data flows (established, or renegotiating on the current key)
+    pub fn carries_data(&self) -> bool {
+        matches!(
+            self.state,
+            ProtocolState::Established | ProtocolState::Rekeying
+        )
+    }
+
+    /// How long the current renegotiation has been running, if one is
+    pub fn rekeying_for(&self) -> Option<Duration> {
+        if self.state != ProtocolState::Rekeying {
+            return None;
+        }
+        self.rekey_started.map(|since| since.elapsed())
     }
 
     /// Answer a renegotiation's soft reset (sent reliably, for the new key)
@@ -1052,15 +1104,55 @@ mod tests {
             ProcessedPacket::Data(_)
         ));
 
-        // Once the new keys are installed the server sends with key 1, and
-        // key 0 still decrypts packets in flight
+        // Once the new keys are installed the server keeps sending with key 0
+        // until the client has ACKed what it sent for key 1 (its
+        // key_method), then switches; key 0 still decrypts packets in flight
         server.install_keys(&KeyMaterial::from_openvpn_key2_block(&[5u8; 256]), true);
+        assert_eq!(server.encrypt_data(b"old").unwrap()[0] & 0x07, 0);
+        server.reliable.process_acks(&[0]); // the client ACKs our soft reset
         assert_eq!(server.encrypt_data(b"new").unwrap()[0] & 0x07, 1);
         let late = client.encrypt_data(b"late").unwrap();
         assert!(matches!(
             server.process_packet(&late).unwrap(),
             ProcessedPacket::Data(_)
         ));
+    }
+
+    #[test]
+    fn renegotiation_can_restart_and_retires_older_keys() {
+        let (mut client, mut server) = established_pair();
+        let mut soft_reset = |key: u8| {
+            client.current_key_id = KeyId(key);
+            client.reliable = ReliableTransport::new(ReliableConfig::default());
+            client.create_soft_reset_response().unwrap()
+        };
+        let mut rekey = |server: &mut ProtocolSession, packet: Bytes, seed: u8| {
+            assert!(matches!(
+                server.process_packet(&packet).unwrap(),
+                ProcessedPacket::SoftReset
+            ));
+            server.create_soft_reset_response().unwrap();
+            server.install_keys(&KeyMaterial::from_openvpn_key2_block(&[seed; 256]), true);
+            server.set_state(ProtocolState::Established);
+            server.reliable.process_acks(&[0]);
+            server.encrypt_data(b"switch").unwrap();
+        };
+
+        // A renegotiation that stalls can be restarted with the next key ID
+        let first = soft_reset(1);
+        server.process_packet(&first).unwrap();
+        assert_eq!(server.state(), ProtocolState::Rekeying);
+        assert!(server.rekeying_for().is_some());
+        rekey(&mut server, soft_reset(2), 5);
+        assert_eq!(server.data_key_id, KeyId(2));
+        assert!(server.rekeying_for().is_none());
+
+        // Two renegotiations within the lame-duck window: the key replaced
+        // first is retired, not left decrypting
+        rekey(&mut server, soft_reset(3), 6);
+        assert_eq!(server.data_key_id, KeyId(3));
+        assert!(server.data_channels[0].is_none(), "key 0 retired");
+        assert!(server.data_channels[2].is_some(), "key 2 is the lame duck");
     }
 
     #[test]

@@ -462,13 +462,9 @@ impl ReplayWindow {
         }
     }
 
-    /// Check if packet ID is valid (not replayed) and update window
-    ///
-    /// Returns true if the packet should be processed, false if it's a replay
-    /// or too old.
-    #[inline]
     /// Whether `packet_id` is new (not a replay, not too old), without
     /// recording it
+    #[inline]
     fn check(&self, packet_id: u64) -> bool {
         if packet_id == 0 {
             return false;
@@ -480,6 +476,11 @@ impl ReplayWindow {
         diff < Self::WINDOW_SIZE && self.bitmap & (1u128 << diff) == 0
     }
 
+    /// Check if packet ID is valid (not replayed) and update window
+    ///
+    /// Returns true if the packet should be processed, false if it's a replay
+    /// or too old.
+    #[inline]
     fn check_and_update(&mut self, packet_id: u64) -> bool {
         // Packet ID 0 is invalid (counter starts at 1)
         if packet_id == 0 {
