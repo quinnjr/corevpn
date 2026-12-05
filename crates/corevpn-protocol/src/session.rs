@@ -440,6 +440,10 @@ impl ProtocolSession {
                         ctrl.header.key_id.0, self.state
                     )));
                 }
+                // A key whose key_method the peer already ACKed is in use
+                // by the peer (we only start sending with it lazily):
+                // activate it before this key's reliable state is replaced
+                self.activate_pending_key();
                 self.current_key_id = ctrl.header.key_id;
                 self.reliable = ReliableTransport::new(self.reliable_config.clone());
                 self.reliable_opcodes.clear();
@@ -448,8 +452,8 @@ impl ProtocolSession {
                 if let Some(packet_id) = ctrl.message_packet_id {
                     let _ = self.reliable.receive(packet_id, Bytes::new())?;
                 }
-                // A key installed by a renegotiation this one replaces was
-                // never used for sending; it must not keep decrypting
+                // A pending key still not activated (see above) was never
+                // completed and must not keep decrypting
                 if let Some(abandoned) = self.pending_data_key.take() {
                     self.data_channels[abandoned.0 as usize] = None;
                 }
@@ -1171,15 +1175,33 @@ mod tests {
         assert!(server.data_channels[0].is_none(), "key 0 retired");
         assert!(server.data_channels[2].is_some(), "key 2 is the lame duck");
 
-        // A key installed but never activated (the client never ACKed our
-        // key_method) is cleared when the client restarts with the next key
+        // A completed key not yet used for sending (no data sent since the
+        // client ACKed our key_method) is activated, not discarded, when the
+        // next renegotiation starts
         server.process_packet(&soft_reset(4)).unwrap();
         server.create_soft_reset_response().unwrap();
-        server.install_keys(&KeyMaterial::from_openvpn_key2_block(&[7; 256]), true);
-        assert!(server.data_channels[4].is_some());
+        server.install_keys(&KeyMaterial::from_openvpn_key2_block(&[8; 256]), true);
+        server.set_state(ProtocolState::Established);
+        server.reliable.process_acks(&[0]);
         server.process_packet(&soft_reset(5)).unwrap();
-        assert!(server.data_channels[4].is_none(), "abandoned key 4 cleared");
-        assert_eq!(server.data_key_id, KeyId(3));
+        assert_eq!(server.data_key_id, KeyId(4));
+        assert!(server.data_channels[4].is_some(), "completed key 4 kept");
+        server.create_soft_reset_response().unwrap();
+        server.install_keys(&KeyMaterial::from_openvpn_key2_block(&[9; 256]), true);
+        server.set_state(ProtocolState::Established);
+        server.reliable.process_acks(&[0]);
+        server.encrypt_data(b"switch").unwrap();
+        assert_eq!(server.data_key_id, KeyId(5));
+
+        // A key installed but never activated (the client never ACKed our
+        // key_method) is cleared when the client restarts with the next key
+        server.process_packet(&soft_reset(6)).unwrap();
+        server.create_soft_reset_response().unwrap();
+        server.install_keys(&KeyMaterial::from_openvpn_key2_block(&[7; 256]), true);
+        assert!(server.data_channels[6].is_some());
+        server.process_packet(&soft_reset(7)).unwrap();
+        assert!(server.data_channels[6].is_none(), "abandoned key 6 cleared");
+        assert_eq!(server.data_key_id, KeyId(5));
     }
 
     #[test]

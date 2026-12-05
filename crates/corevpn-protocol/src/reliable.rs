@@ -162,7 +162,9 @@ impl ReliableTransport {
         {
             return Ok(Vec::new());
         }
-        self.pending_acks.push_back(packet_id);
+        if !self.pending_acks.contains(&packet_id) {
+            self.pending_acks.push_back(packet_id);
+        }
 
         if packet_id == self.next_recv_id {
             // In order - deliver it and everything buffered right after it
@@ -199,9 +201,16 @@ impl ReliableTransport {
     }
 
     /// Get ACKs to send
+    ///
+    /// At most [`Self::MAX_ACKS_PER_PACKET`]; the rest stay queued for the
+    /// next packet (OpenVPN rejects packets carrying more).
     pub fn get_acks(&mut self) -> Vec<u32> {
-        self.pending_acks.drain(..).collect()
+        let n = self.pending_acks.len().min(Self::MAX_ACKS_PER_PACKET);
+        self.pending_acks.drain(..n).collect()
     }
+
+    /// Most ACKs one packet carries (OpenVPN's RELIABLE_ACK_SIZE)
+    pub const MAX_ACKS_PER_PACKET: usize = 8;
 
     /// Check if we should send a standalone ACK: whenever any are pending.
     /// ACKs are not delayed, because nothing sends a held ACK later, and a
@@ -434,6 +443,18 @@ mod tests {
         assert!(!transport.has_send_room());
         transport.process_acks(&[0]);
         assert!(transport.has_send_room());
+    }
+
+    #[test]
+    fn acks_are_deduplicated_and_capped_per_packet() {
+        let mut transport = ReliableTransport::new(ReliableConfig::default());
+        for id in 0..10 {
+            transport.receive(id, Bytes::new()).unwrap();
+        }
+        transport.receive(3, Bytes::new()).unwrap(); // duplicate, still queued
+        assert_eq!(transport.get_acks(), (0..8).collect::<Vec<_>>());
+        assert_eq!(transport.get_acks(), vec![8, 9]);
+        assert!(transport.get_acks().is_empty());
     }
 
     #[test]

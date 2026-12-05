@@ -233,7 +233,10 @@ impl FileRevocationCheck {
         let file = match Self::parse(&self.path, &bytes) {
             Ok(list) => list,
             Err(e) => {
+                // Remember these contents so this is reported once per
+                // change of the file, not on every refresh
                 warn!("Keeping previous revocation list: {}", e);
+                self.state.write().0 = bytes;
                 return;
             }
         };

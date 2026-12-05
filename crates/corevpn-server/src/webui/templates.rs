@@ -443,7 +443,8 @@ pub fn clients_list(clients: &[ClientInfo], csrf_token: &str) -> String {
                 status_text = status_text,
                 vpn_ip = html_escape(client.vpn_ip.as_deref().unwrap_or("-")),
                 last_seen = html_escape(client.last_seen.as_deref().unwrap_or("Never")),
-                id = html_escape(&client.id),
+                // (a path segment: client names may contain '/', '?', '#')
+                id = html_escape(&urlencoding::encode(&client.id)),
             ));
         }
     }

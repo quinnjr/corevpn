@@ -133,9 +133,18 @@ impl VpnClient {
             )
             .await
             .context("Waiting for server hard reset response")?;
-            let result = session
-                .process_packet(&buf[..n])
-                .map_err(|e| anyhow::anyhow!("Failed to process packet: {}", e))?;
+            // A packet the session rejects (a duplicate under tls-auth, a
+            // stray packet) is skipped: only a timeout ends the attempt
+            let result = match session.process_packet(&buf[..n]) {
+                Ok(result) => result,
+                Err(e) => {
+                    debug!(
+                        "Ignoring packet while waiting for hard reset response: {}",
+                        e
+                    );
+                    continue;
+                }
+            };
             if matches!(result, ProcessedPacket::HardResetAck) {
                 break;
             }
@@ -214,9 +223,15 @@ impl VpnClient {
             .await
             .context("TLS handshake")?;
 
-            let result = session
-                .process_packet(&buf[..n])
-                .map_err(|e| anyhow::anyhow!("Failed to process packet during handshake: {}", e))?;
+            // Skip packets the session rejects (duplicates under tls-auth,
+            // stray packets); a timeout or exhausted retransmits end it
+            let result = match session.process_packet(&buf[..n]) {
+                Ok(result) => result,
+                Err(e) => {
+                    debug!("Ignoring packet during handshake: {}", e);
+                    continue;
+                }
+            };
 
             // ACK every control packet right away: the server's handshake
             // flight spans several send windows and waits for these ACKs.
@@ -352,9 +367,14 @@ impl VpnClient {
                 recv_result
             );
 
-            let result = session.process_packet(&buf[..recv_result]).map_err(|e| {
-                anyhow::anyhow!("Failed to process packet during key exchange: {}", e)
-            })?;
+            // Skip packets the session rejects, as in the handshake loop
+            let result = match session.process_packet(&buf[..recv_result]) {
+                Ok(result) => result,
+                Err(e) => {
+                    debug!("Ignoring packet during key exchange: {}", e);
+                    continue;
+                }
+            };
 
             // ACK whatever the packet was (TLS data, a resent hard reset
             // response, ...): the server waits for it
