@@ -1761,7 +1761,11 @@ async fn handle_control_packet(
                                             let km = corevpn_crypto::KeyMaterial::from_openvpn_key2_block(&key_block);
 
                                             conn.protocol.install_keys(&km, true);
-                                            key_exchange_done = true;
+                                            // An authentication event for the
+                                            // initial key exchange only (a
+                                            // renegotiation logs its own event)
+                                            key_exchange_done =
+                                                conn.protocol.state() != ProtocolState::Rekeying;
                                             info!(
                                                 "Installed PRF data channel keys for {}",
                                                 peer_addr

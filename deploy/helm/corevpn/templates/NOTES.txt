@@ -82,10 +82,19 @@ CoreVPN accepts only ML-KEM key exchange. Clients need OpenSSL 3.5+, and every
 client needs a certificate from this CA; expired client certificates must be
 reissued (corevpn-server client --user <name>).
 {{- if .Values.revocation.persistence.enabled }}
+{{- if .Values.web.enabled }}
 
 Revoke a client from the web UI (Clients page) or the web pod (it has the writable list):
    kubectl exec -it deploy/{{ include "corevpn.fullname" . }}-web -n {{ .Release.Namespace }} -- \
      corevpn-server revoke --user user@example.com
+{{- else }}
+
+Revoke a client from a one-off pod with the list's claim mounted read-write
+(the server pods mount it read-only):
+   kubectl run corevpn-revoke -n {{ .Release.Namespace }} --rm -it --restart=Never \
+     --image={{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }} \
+     --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":1000,"runAsGroup":1000,"fsGroup":1000},"volumes":[{"name":"config","configMap":{"name":"{{ include "corevpn.fullname" . }}-config"}},{"name":"revocation","persistentVolumeClaim":{"claimName":"{{ include "corevpn.revocationClaimName" . }}"}}],"containers":[{"name":"corevpn-revoke","image":"{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}","args":["revoke","--user","user@example.com"],"volumeMounts":[{"name":"config","mountPath":"/etc/corevpn"},{"name":"revocation","mountPath":"/var/lib/corevpn-revocation"}]}]}}'
+{{- end }}
 Servers drop the client's sessions within a few seconds.
 {{- else }}
 

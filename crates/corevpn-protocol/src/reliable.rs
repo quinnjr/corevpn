@@ -119,7 +119,7 @@ impl ReliableTransport {
     pub fn send(&mut self, data: Bytes) -> Result<(u32, Bytes)> {
         // Check window
         if !self.has_send_room() {
-            return Err(ProtocolError::InvalidPacket("send window full".into()));
+            return Err(ProtocolError::Refused("send window full".into()));
         }
 
         let packet_id = self.next_send_id;

@@ -18,26 +18,21 @@ corevpn-core = { workspace = true }
 
 # Async
 tokio = { workspace = true }
-futures = { workspace = true }
 
 # TLS
 rustls = { workspace = true }
-tokio-rustls = { workspace = true }
 rustls-pemfile = "2"
 rustls-webpki = { workspace = true }
 
 # Networking
-socket2 = { workspace = true }
 
 # Serialization
 serde = { workspace = true }
 
 # Error handling
 thiserror = { workspace = true }
-anyhow = { workspace = true }
 
 # Logging
-tracing = { workspace = true }
 
 # Utilities
 bytes = "1"

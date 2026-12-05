@@ -438,7 +438,7 @@ impl ProtocolSession {
                         .lame_duck
                         .is_some_and(|(key, _)| key == ctrl.header.key_id);
                 if !self.carries_data() || ctrl.header.key_id != next || in_use {
-                    return Err(ProtocolError::InvalidPacket(format!(
+                    return Err(ProtocolError::Refused(format!(
                         "soft reset for key {} in state {:?}",
                         ctrl.header.key_id.0, self.state
                     )));
@@ -575,9 +575,7 @@ impl ProtocolSession {
     pub fn create_control_packets(&mut self, tls_data: Bytes) -> Result<Vec<Bytes>> {
         let chunks = tls_data.len().div_ceil(Self::MAX_CONTROL_PAYLOAD).max(1);
         if self.send_queue.len() + chunks > Self::MAX_SEND_QUEUE {
-            return Err(ProtocolError::InvalidPacket(
-                "control send queue full".into(),
-            ));
+            return Err(ProtocolError::Refused("control send queue full".into()));
         }
         let mut offset = 0;
         loop {

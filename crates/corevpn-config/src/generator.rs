@@ -229,7 +229,10 @@ impl GeneratedConfig {
 }
 
 /// Write a file only its owner can read (it holds a private key): created
-/// with mode 0600, and an existing file is restricted before it is written
+/// with mode 0600, and an existing file is restricted before it is written.
+/// The owner is the owner of the directory it is written to (e.g. the
+/// service user for the data directory, when `setup` runs as root), so the
+/// service can still read its keys; for a non-root caller that is a no-op.
 pub fn write_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
@@ -242,8 +245,17 @@ pub fn write_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Re
     let mut file = options.open(path)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Ok(owner) = std::fs::metadata(dir) {
+            // Only root can give a file away; otherwise not permitted
+            // (or a no-op), which is fine
+            let _ = std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()));
+        }
     }
     file.write_all(content.as_ref())?;
     file.sync_all()

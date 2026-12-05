@@ -80,6 +80,24 @@ impl CertificateAuthority {
     /// Fails if the CA certificate is expired.
     pub fn from_pem(cert_pem: &str, key_pem: &str) -> Result<Self> {
         let key = CaSigningKey::from_pem(key_pem)?;
+
+        // The key must be the certificate's: a mismatched pair (e.g. restored
+        // from different backups) would issue certificates nothing verifies
+        let der = pem::parse(cert_pem).map_err(|e| {
+            CryptoError::InvalidPem(format!("Failed to parse CA certificate PEM: {}", e))
+        })?;
+        let parsed = X509Certificate::from_der(der.contents()).map_err(cert_err)?;
+        let cert_key = parsed
+            .tbs_certificate
+            .subject_public_key_info
+            .subject_public_key
+            .raw_bytes();
+        if cert_key != rcgen::PublicKeyData::der_bytes(&key) {
+            return Err(CryptoError::CertificateError(
+                "the CA private key does not belong to the CA certificate".into(),
+            ));
+        }
+
         let issuer = Issuer::from_ca_cert_pem(cert_pem, key).map_err(cert_err)?;
 
         Certificate {
@@ -629,6 +647,18 @@ mod tests {
             .oid
             .to_string()
             == "2.16.840.1.101.3.4.3.18"
+    }
+
+    #[test]
+    fn test_ca_rejects_a_key_from_another_ca() {
+        let ca = CertificateAuthority::new("CoreVPN CA", "CoreVPN", 365).unwrap();
+        let other = CertificateAuthority::new("CoreVPN CA", "CoreVPN", 365).unwrap();
+        assert!(
+            CertificateAuthority::from_pem(ca.certificate_pem(), &ca.private_key_pem()).is_ok()
+        );
+        assert!(
+            CertificateAuthority::from_pem(ca.certificate_pem(), &other.private_key_pem()).is_err()
+        );
     }
 
     #[test]
