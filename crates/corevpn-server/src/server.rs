@@ -1699,14 +1699,17 @@ async fn handle_control_packet_locked(
         // A successor may take over its predecessor's VPN address if the
         // pool is full (the predecessor is replaced once it authenticates)
         let mut predecessor_address = None;
-        let mut is_successor = false;
+        // A successor replacing a session that counts against max_clients
+        // (admitted, not refused) takes its place in the count
+        let mut replaces_counted = false;
         let conn = match connections.get_mut(&peer_addr) {
             Some(c) => {
                 let (main_id, main_address) = (c.connection_id, c.vpn_address);
+                let main_counted = c.tls_admitted && c.closing.is_none();
                 let routed = c.route(session_id.as_ref());
                 if routed.connection_id != main_id {
                     predecessor_address = main_address;
-                    is_successor = true;
+                    replaces_counted = main_counted;
                 }
                 routed
             }
@@ -1818,11 +1821,13 @@ async fn handle_control_packet_locked(
                 }
 
                 // A session's TLS handshake starts only if the server has
-                // room (max_clients); a successor replaces a session, so it
-                // is not counted against the limit
+                // room (max_clients); a successor replacing a counted
+                // session (e.g. a restarted client) may go one over, as it
+                // takes that session's place
                 if !conn.tls_admitted {
                     let max = server.config.server.max_clients as usize;
-                    if !is_successor && server.admitted_sessions.load(Ordering::Relaxed) >= max {
+                    if !replaces_counted && server.admitted_sessions.load(Ordering::Relaxed) >= max
+                    {
                         conn.closing = Some((Instant::now(), DisconnectReason::ServerDisconnect));
                         refusal = Some(format!(
                             "{} refused: the server is full (max_clients {})",
@@ -2112,6 +2117,10 @@ async fn handle_control_packet_locked(
                                             cipher
                                         } else if client_ciphers.is_empty() {
                                             // No NCP list (legacy `cipher` option): use ours.
+                                            server_cipher
+                                        } else if client_ciphers.contains(&server_cipher) {
+                                            // Ours, if the client offers it (as
+                                            // OpenVPN servers prefer their own)
                                             server_cipher
                                         } else if let Some(c) = client_ciphers.iter().find(|c| {
                                             matches!(
@@ -4450,6 +4459,73 @@ mod revocation_tests {
         )
         .await;
         assert!(tls3.is_handshake_complete());
+    }
+
+    #[tokio::test]
+    async fn the_servers_cipher_is_preferred_when_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        // Configured: chacha20-poly1305 (the default)
+        let (server, ca) = pq_test_server(dir.path()).await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = socket.local_addr().unwrap();
+        let (mut client, mut tls) = start_client(&server, &socket, peer, &ca, None).await;
+        pump_handshake(&server, &socket, peer, &mut client, &mut tls, false).await;
+        // A stock OpenVPN 2.6 list, AES first
+        let km = corevpn_protocol::KeyMethodV2 {
+            pre_master: [1; 48],
+            random1: [2; 32],
+            random2: [3; 32],
+            options: "V4,dev-type tun".to_string(),
+            username: None,
+            password: None,
+            peer_info: Some(
+                "IV_VER=2.6.12\nIV_CIPHERS=AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305\n".to_string(),
+            ),
+        };
+        tls.write_plaintext(&km.encode(false)).unwrap();
+        pump_handshake(&server, &socket, peer, &mut client, &mut tls, false).await;
+        assert_eq!(
+            server.connections.read()[&peer].data_cipher.as_deref(),
+            Some("CHACHA20-POLY1305")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successor_of_an_uncounted_session_respects_max_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut server, ca) = pq_test_server(dir.path()).await;
+        server.config.server.max_clients = 1;
+        let first_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first = first_socket.local_addr().unwrap();
+        let (mut client, mut tls) = start_client(&server, &first_socket, first, &ca, None).await;
+        pump_handshake(&server, &first_socket, first, &mut client, &mut tls, false).await;
+        assert_eq!(server.admitted_sessions.load(Ordering::Relaxed), 1);
+
+        // Another client: a session it never confirms, then a second one
+        // (a successor of the first) that it does
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = socket.local_addr().unwrap();
+        let _ = start_client(&server, &socket, peer, &ca, None).await;
+        while next_datagram(&socket).await.is_some() {}
+        let (mut client2, mut tls2) = start_client(&server, &socket, peer, &ca, None).await;
+        assert!(server.connections.read()[&peer].successor.is_some());
+        let response = next_datagram(&socket).await.unwrap();
+        client2.process_packet(&response).unwrap();
+        let mut packets: Vec<Bytes> = client2.create_ack_packet().into_iter().collect();
+        while let Some(out) = tls2.get_outgoing().unwrap() {
+            packets.extend(client2.create_control_packets(out).unwrap());
+        }
+        let mut results = Vec::new();
+        for packet in &packets {
+            results.push(handle_control_packet(&server, &socket, peer, packet).await);
+        }
+        assert!(
+            results.iter().any(|r| r
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("server is full"))),
+            "{results:?}"
+        );
+        assert_eq!(server.admitted_sessions.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
