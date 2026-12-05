@@ -240,14 +240,16 @@ impl GeneratedConfig {
 /// it simply stays theirs.
 pub fn write_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
-    // A device, FIFO or socket (e.g. `--output /dev/stdout`) is written
-    // through, not replaced: there is no file to keep private
-    if let Ok(target) = std::fs::metadata(path) {
-        let kind = target.file_type();
-        if !kind.is_file() && !kind.is_dir() {
-            let mut out = std::fs::OpenOptions::new().write(true).open(path)?;
-            return out.write_all(content.as_ref());
-        }
+    // A device, FIFO or socket, or anything under /dev or /proc (e.g.
+    // `--output /dev/stdout`, whatever stdout is redirected to), is written
+    // through, not replaced: the path is not a file of ours to keep private
+    let special = path.starts_with("/dev") || path.starts_with("/proc");
+    let not_a_file = std::fs::metadata(path)
+        .map(|m| !m.file_type().is_file() && !m.file_type().is_dir())
+        .unwrap_or(false);
+    if special || not_a_file {
+        let mut out = std::fs::OpenOptions::new().write(true).open(path)?;
+        return out.write_all(content.as_ref());
     }
     let dir = path
         .parent()
@@ -403,6 +405,17 @@ mod tests {
                 .file_type()
                 .is_file()
         );
+
+        // /dev/fd/N resolves to a regular file when the descriptor is one
+        // (e.g. stdout redirected to a file): still written through it
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("out.ovpn");
+        let file = std::fs::File::create(&target).unwrap();
+        use std::os::fd::AsRawFd;
+        let fd_path = format!("/dev/fd/{}", file.as_raw_fd());
+        write_private_file(Path::new(&fd_path), "key").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "key");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[cfg(unix)]

@@ -654,7 +654,7 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
     });
 
     // Drop privileges after binding and TUN creation (if running as root)
-    drop_privileges()?;
+    drop_privileges(&server.config)?;
 
     info!("Server ready, waiting for connections...");
 
@@ -1256,7 +1256,8 @@ async fn handle_hard_reset(
     };
 
     if as_successor {
-        info!(
+        // debug: without tls-auth anyone can send these (spoofed address)
+        debug!(
             "New session from {} (replaces the current one once authenticated)",
             peer_addr
         );
@@ -2586,20 +2587,36 @@ fn set_resource_limits() -> Result<()> {
 }
 
 /// Drop privileges after binding privileged ports
-fn drop_privileges() -> Result<()> {
+fn drop_privileges(config: &ServerConfig) -> Result<()> {
     use nix::unistd::{Gid, Uid, getuid, setgid, setuid};
+    use std::os::unix::fs::MetadataExt;
 
     // Only drop if running as root
     if !getuid().is_root() {
         return Ok(());
     }
 
-    // Try to get target user/group from environment or config
-    // Default to "nobody" user/group if available
+    // Unless COREVPN_USER/COREVPN_GROUP say otherwise, become the (non-root)
+    // owner of the revocation list's directory or of the data directory
+    // (e.g. `corevpn` in the Docker image), so the server can still re-read
+    // the revocation list; "nobody" only if both belong to root
+    let service_owner = [
+        config
+            .revocation_list_path()
+            .parent()
+            .map(Path::to_path_buf),
+        Some(config.server.data_dir.clone()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|dir| std::fs::metadata(dir).ok())
+    .find(|m| m.uid() != 0);
+
     let target_uid = std::env::var("COREVPN_USER")
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
         .map(Uid::from_raw)
+        .or_else(|| service_owner.as_ref().map(|m| Uid::from_raw(m.uid())))
         .or_else(|| {
             // Try to resolve "nobody" user
             nix::unistd::User::from_name("nobody")
@@ -2612,6 +2629,7 @@ fn drop_privileges() -> Result<()> {
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
         .map(Gid::from_raw)
+        .or_else(|| service_owner.as_ref().map(|m| Gid::from_raw(m.gid())))
         .or_else(|| {
             // Try to resolve "nobody" group
             nix::unistd::Group::from_name("nobody")

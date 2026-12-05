@@ -479,7 +479,7 @@ pub fn clients_list(clients: &[ClientInfo], csrf_token: &str, notice: Option<&No
                 <input type="hidden" name="csrf_token" value="{csrf_token}">
                 <label class="flex-1">
                     <span class="block text-sm font-medium text-void-300 mb-2">Revoke a client (exact certificate name)</span>
-                    <input type="text" name="name" required maxlength="64" class="w-full px-4 py-2 rounded-lg bg-void-900/50 border border-void-700/50 text-void-100" placeholder="alice@example.com">
+                    <input type="text" name="name" required class="w-full px-4 py-2 rounded-lg bg-void-900/50 border border-void-700/50 text-void-100" placeholder="alice@example.com">
                 </label>
                 <button type="submit" class="px-4 py-2 rounded-lg bg-neon-pink/10 text-neon-pink font-medium hover:bg-neon-pink/20 transition-colors">Revoke</button>
             </form>
