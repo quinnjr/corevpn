@@ -1697,10 +1697,11 @@ async fn handle_control_packet_locked(
         };
 
         // A refused session starts no renegotiation: that would reset the
-        // reliable layer and discard the refusal still being delivered
-        if conn.closing.is_some() && matches!(OpCode::from_byte(data[0]), Ok(OpCode::SoftResetV1)) {
-            debug!("Ignoring soft reset from refused session {}", peer_addr);
-            return Ok(());
+        // reliable layer and discard the refusal still being delivered. Its
+        // soft resets are acknowledged and ignored, the ACKs they carry
+        // still processed (so the refusal is seen as delivered).
+        if conn.closing.is_some() {
+            conn.protocol.refuse_renegotiation();
         }
 
         // Process control packet

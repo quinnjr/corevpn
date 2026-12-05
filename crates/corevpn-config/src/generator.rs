@@ -257,6 +257,29 @@ pub fn write_service_public_file(path: &Path, content: impl AsRef<[u8]>) -> std:
     write_file_atomically(path, content.as_ref(), 0o644, true, true)
 }
 
+/// Create `path` (never an existing file, nor through a symlink) with
+/// `content` and `mode`; a partly written file is removed
+fn create_new_file(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    // create_new: O_CREAT|O_EXCL, which also refuses a symlink at the name
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let mut file = options.open(path)?;
+    let written = file.write_all(content).and_then(|()| file.sync_all());
+    if written.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    written
+}
+
 /// Standard output or error, or an inherited descriptor, named as a path
 /// (`/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/proc/self/fd/N`)
 fn is_stream_path(path: &Path) -> bool {
@@ -381,7 +404,13 @@ fn write_file_atomically(
             std::fs::rename(&temp, path)
         } else {
             // A hard link fails if the name exists (unlike a rename)
-            std::fs::hard_link(&temp, path)
+            match std::fs::hard_link(&temp, path) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                    // No hard links here (e.g. vfat, exFAT, some CIFS)
+                    create_new_file(path, content, mode)
+                }
+                linked => linked,
+            }
         }
     })();
     if written.is_err() || !replace {
@@ -562,6 +591,29 @@ mod tests {
         // a file we create is owned by our effective uid
         let probe = tempdir().unwrap();
         std::fs::metadata(probe.path()).unwrap().uid() == 0
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_new_file_fallback_creates_private_files_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("a_b.ovpn");
+        create_new_file(&target, b"key", 0o600).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "key");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            create_new_file(&target, b"other", 0o600)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        // Not through a symlink either
+        let link = dir.path().join("link.ovpn");
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), &link).unwrap();
+        assert!(create_new_file(&link, b"key", 0o600).is_err());
+        assert!(!dir.path().join("elsewhere").exists());
     }
 
     #[test]

@@ -162,6 +162,9 @@ pub struct ProtocolSession {
     /// TLS data is sent and nothing is retransmitted on a timer, so a
     /// spoofed source address cannot be flooded (reflection).
     peer_confirmed: bool,
+    /// No renegotiation may start (e.g. the session was refused): soft
+    /// resets are only acknowledged, their ACKs still processed
+    renegotiation_refused: bool,
     /// Control payload bytes delivered in order before the peer was
     /// confirmed (bounded with what is buffered: see `process_packet`)
     unconfirmed_received: usize,
@@ -200,6 +203,7 @@ impl ProtocolSession {
             send_queue: std::collections::VecDeque::new(),
             reliable_opcodes: std::collections::HashMap::new(),
             peer_confirmed: false,
+            renegotiation_refused: false,
             unconfirmed_received: 0,
         }
     }
@@ -486,7 +490,11 @@ impl ProtocolSession {
                     || self
                         .lame_duck
                         .is_some_and(|(key, _)| key == ctrl.header.key_id);
-                if !self.carries_data() || ctrl.header.key_id != next || in_use {
+                if !self.carries_data()
+                    || ctrl.header.key_id != next
+                    || in_use
+                    || self.renegotiation_refused
+                {
                     // Before the session carries data (e.g. during an OAuth
                     // login) a renegotiation cannot start, and a delayed
                     // retransmit of an older renegotiation's soft reset is
@@ -919,6 +927,13 @@ impl ProtocolSession {
         self.reliable.has_failed()
     }
 
+    /// Start no more renegotiations (e.g. for a refused session, which must
+    /// keep its reliable layer to deliver the refusal): a soft reset is then
+    /// acknowledged and ignored, while the ACKs it carries are processed
+    pub fn refuse_renegotiation(&mut self) {
+        self.renegotiation_refused = true;
+    }
+
     /// Check if we should send an ACK
     pub fn should_send_ack(&self) -> bool {
         self.reliable.should_send_ack() || !self.stale_acks.is_empty()
@@ -1317,6 +1332,50 @@ mod tests {
         ));
         assert_eq!(client.state(), ProtocolState::Established);
         assert!(client.create_ack_packet().is_some(), "re-ACKed");
+    }
+
+    #[test]
+    fn refused_sessions_ack_soft_resets_without_renegotiating() {
+        let (mut client, mut server) = established_pair();
+        // The client renegotiates key 1; the server answers on key 1, then
+        // refuses (e.g. another certificate name), its refusal in flight
+        client.current_key_id = KeyId(1);
+        client.reliable = ReliableTransport::new(ReliableConfig::default());
+        let soft_reset = client.create_soft_reset_response().unwrap();
+        server.process_packet(&soft_reset).unwrap();
+        assert_eq!(server.current_key_id, KeyId(1));
+        let refusal = server
+            .create_control_packets(Bytes::from_static(b"AUTH_FAILED"))
+            .unwrap();
+        server.refuse_renegotiation();
+        for packet in &refusal {
+            client.process_packet(packet).unwrap();
+        }
+        assert!(server.reliable.has_pending());
+
+        // The client's soft reset retransmit carries its ACK of the refusal
+        let mut retransmit = match Packet::parse(&soft_reset, false).unwrap() {
+            Packet::Control(ctrl) => ctrl,
+            _ => unreachable!(),
+        };
+        retransmit.acks = client.reliable.get_acks();
+        retransmit.remote_session_id = Some(*server.local_session_id());
+        let retransmit = Packet::Control(retransmit).serialize().freeze();
+        assert!(matches!(
+            server.process_packet(&retransmit).unwrap(),
+            ProcessedPacket::None
+        ));
+        assert!(!server.reliable.has_pending(), "refusal delivered");
+
+        // A soft reset for the next key starts nothing
+        client.current_key_id = KeyId(2);
+        client.reliable = ReliableTransport::new(ReliableConfig::default());
+        let next = client.create_soft_reset_response().unwrap();
+        assert!(matches!(
+            server.process_packet(&next).unwrap(),
+            ProcessedPacket::None
+        ));
+        assert_eq!(server.current_key_id, KeyId(1));
     }
 
     #[test]
