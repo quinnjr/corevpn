@@ -228,16 +228,24 @@ impl GeneratedConfig {
     }
 }
 
-/// Write a file only its owner can read (it holds a private key); see
+/// Write a file only its owner can read (it holds a private key), e.g. a
+/// client config; a new file stays the writer's. See
 /// [`write_file_atomically`].
 pub fn write_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o600)
+    write_file_atomically(path, content.as_ref(), 0o600, false)
 }
 
-/// Write a world-readable file (e.g. a certificate); see
-/// [`write_file_atomically`].
-pub fn write_public_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o644)
+/// Like [`write_private_file`], for the service's own files in its data
+/// directory: a new file is given the directory's owner (the service user,
+/// also when `setup` runs as root), so the service can read its keys.
+pub fn write_service_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    write_file_atomically(path, content.as_ref(), 0o600, true)
+}
+
+/// A world-readable service file (e.g. a certificate), owned like
+/// [`write_service_private_file`]'s.
+pub fn write_service_public_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    write_file_atomically(path, content.as_ref(), 0o644, true)
 }
 
 /// Standard output or error, or an inherited descriptor, named as a path
@@ -262,15 +270,21 @@ fn is_stream_path(path: &Path) -> bool {
 /// The content goes to a new temporary file in the same directory, which is
 /// fsynced and renamed over `path`: a symlink planted at `path` is replaced,
 /// never followed. The new file keeps the owner of the regular file it
-/// replaces, or else takes the directory's owner (e.g. the service user's
-/// data directory when `setup` runs as root), so the service can still read
-/// its keys. Only root can give a file away; for anyone else it simply stays
-/// theirs.
+/// replaces, or else (with `dir_owner`) takes the directory's owner. Only
+/// root can give a file away; for anyone else it simply stays theirs.
+///
+/// Where the directory is not writable but an existing regular file at
+/// `path` is, that file is rewritten in place (never through a symlink).
 ///
 /// Only a path that is itself a device, FIFO or socket (not a symlink to
 /// one), or names standard output/error or an inherited descriptor (e.g.
 /// `--output /dev/stdout`), is written through instead.
-fn write_file_atomically(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+fn write_file_atomically(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    dir_owner: bool,
+) -> std::io::Result<()> {
     use std::io::Write;
     #[cfg(unix)]
     let device = {
@@ -315,7 +329,13 @@ fn write_file_atomically(path: &Path, content: &[u8], mode: u32) -> std::io::Res
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(mode);
     }
-    let mut file = options.open(&temp)?;
+    let mut file = match options.open(&temp) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return rewrite_in_place(path, content, mode).map_err(|_| e);
+        }
+        Err(e) => return Err(e),
+    };
     let written = (|| -> std::io::Result<()> {
         #[cfg(unix)]
         {
@@ -324,7 +344,8 @@ fn write_file_atomically(path: &Path, content: &[u8], mode: u32) -> std::io::Res
             let replaced = std::fs::symlink_metadata(path)
                 .ok()
                 .filter(|m| m.file_type().is_file());
-            if let Some(owner) = replaced.or_else(|| std::fs::metadata(dir).ok()) {
+            let directory = dir_owner.then(|| std::fs::metadata(dir).ok()).flatten();
+            if let Some(owner) = replaced.or(directory) {
                 // Not permitted (or a no-op) unless root, which is fine
                 let _ = std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()));
             }
@@ -347,6 +368,34 @@ fn write_file_atomically(path: &Path, content: &[u8], mode: u32) -> std::io::Res
     Ok(())
 }
 
+/// Rewrite an existing regular file in place (its directory is not
+/// writable), never through a symlink, restricting its mode first
+fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    file.set_len(0)?;
+    file.write_all(content)?;
+    file.sync_all()
+}
+
 /// Initialize server PKI (CA, server cert, ta.key)
 pub fn initialize_pki(
     data_dir: &Path,
@@ -367,9 +416,9 @@ pub fn initialize_pki(
     .map_err(|e| ConfigError::ValidationError(e.to_string()))?;
 
     // Save CA cert and key
-    write_public_file(&data_dir.join("ca.crt"), ca.certificate_pem())?;
+    write_service_public_file(&data_dir.join("ca.crt"), ca.certificate_pem())?;
     // Private keys (and the tls-auth key) are readable by their owner only
-    write_private_file(&data_dir.join("ca.key"), ca.private_key_pem())?;
+    write_service_private_file(&data_dir.join("ca.key"), ca.private_key_pem())?;
 
     // Generate server certificate
     let server_cert = ca
@@ -382,13 +431,13 @@ pub fn initialize_pki(
         .map_err(|e| ConfigError::ValidationError(e.to_string()))?;
 
     // Save server cert and key
-    write_public_file(&data_dir.join("server.crt"), &server_cert.cert_pem)?;
-    write_private_file(&data_dir.join("server.key"), &server_cert.key_pem)?;
+    write_service_public_file(&data_dir.join("server.crt"), &server_cert.cert_pem)?;
+    write_service_private_file(&data_dir.join("server.key"), &server_cert.key_pem)?;
 
     // Generate tls-auth key
     let ta_key_bytes = corevpn_crypto::cert::generate_static_key();
     let ta_key = corevpn_crypto::cert::format_static_key(&ta_key_bytes);
-    write_private_file(&data_dir.join("ta.key"), &ta_key)?;
+    write_service_private_file(&data_dir.join("ta.key"), &ta_key)?;
 
     Ok((ca, ta_key))
 }
@@ -455,6 +504,34 @@ mod tests {
         write_private_file(Path::new(&fd_path), "key").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "key");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_existing_files_in_read_only_directories_are_rewritten_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("alice.ovpn");
+        std::fs::write(&target, "a much longer old config").unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = write_private_file(&target, "key");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if nix_is_root() {
+            // root can write the directory anyway: nothing to check
+            return;
+        }
+        result.unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "key");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    fn nix_is_root() -> bool {
+        use std::os::unix::fs::MetadataExt;
+        // a file we create is owned by our effective uid
+        let probe = tempdir().unwrap();
+        std::fs::metadata(probe.path()).unwrap().uid() == 0
     }
 
     #[cfg(unix)]

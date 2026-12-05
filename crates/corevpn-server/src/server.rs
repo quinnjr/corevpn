@@ -1349,6 +1349,34 @@ async fn handle_control_packet(
     peer_addr: SocketAddr,
     data: &[u8],
 ) -> Result<()> {
+    let result = handle_control_packet_locked(server, socket, peer_addr, data).await;
+    // A session whose control channel is full (its peer stopped ACKing)
+    // cannot finish what it was doing: rather than leave it half set up
+    // (keys or an address but no PUSH_REPLY) until its setup deadline, it is
+    // closed, and the control timer removes it and releases its address
+    if let Err(e) = &result {
+        if matches!(
+            e.downcast_ref::<corevpn_protocol::ProtocolError>(),
+            Some(corevpn_protocol::ProtocolError::Refused(_))
+        ) {
+            let mut connections = server.connections.write();
+            if let Some(c) = connections.get_mut(&peer_addr) {
+                let conn = c.route(control_session_id(data).as_ref());
+                if conn.closing.is_none() {
+                    conn.closing = Some((Instant::now(), DisconnectReason::ProtocolError));
+                }
+            }
+        }
+    }
+    result
+}
+
+async fn handle_control_packet_locked(
+    server: &VpnServer,
+    socket: &UdpSocket,
+    peer_addr: SocketAddr,
+    data: &[u8],
+) -> Result<()> {
     // Collect data we need to send while holding the lock
     let packets_to_send: Vec<Bytes>;
     let mut log_events: Vec<ConnectionEvent> = Vec::new();

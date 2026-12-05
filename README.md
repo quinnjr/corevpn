@@ -75,7 +75,7 @@ Requirements and migration:
 - **Revocation:** `corevpn-server revoke --user <name>` (or the revoke form on the web UI's Clients page) refuses every certificate issued to that name so far and disconnects that client's connected sessions within a few seconds; a config generated afterwards is valid. TLS session resumption is disabled, so every connection re-checks the certificate. The list's location is `security.revocation_list` (or the `COREVPN_REVOCATION_LIST` environment variable); on Kubernetes, enable `revocation.persistence` in the Helm chart or the `components/revocation` kustomize component, since the PKI volume is read-only.
 - **Existing Ed25519 PKI** keeps working: existing unexpired client configs still connect, and a pre-migration CA still issues new certificates (ML-DSA keys, Ed25519 CA signature). To become fully post-quantum, run `corevpn-server setup` into a new data directory and reissue client configs. Ed25519 acceptance will be removed in a future release.
 - **OAuth sign-in** needs a browser with `X25519MLKEM768` support (Chrome 131+, Firefox 132+, Safari 26+).
-- ML-KEM and ML-DSA come from [AWS-LC](https://github.com/aws/aws-lc) via `aws-lc-rs`; AWS-LC's ML-KEM is FIPS 140-3 validated. Outbound HTTPS to identity providers prefers ML-KEM but falls back to classical key exchange, so providers without post-quantum support still work.
+- ML-KEM and ML-DSA come from [AWS-LC](https://github.com/aws/aws-lc) via `aws-lc-rs`; AWS-LC also has a FIPS 140-3 validated build, which CoreVPN does not use (the `fips` features of `aws-lc-rs` and `rustls` are off). Outbound HTTPS to identity providers prefers ML-KEM but falls back to classical key exchange, so providers without post-quantum support still work.
 
 ## Quick Start
 

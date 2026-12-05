@@ -193,6 +193,11 @@ impl CertificateAuthority {
         validity_days: u32,
         generation: u64,
     ) -> Result<Certificate> {
+        if generation > MAX_GENERATION {
+            return Err(CryptoError::CertificateError(format!(
+                "revocation generation {generation} is out of range"
+            )));
+        }
         self.issue(
             common_name,
             email_san(email),
@@ -284,8 +289,17 @@ pub fn client_trust_anchors(
 /// First byte of a serial number that carries a revocation generation
 const GENERATION_SERIAL_MARKER: u8 = 0x43;
 /// Length of such a serial: marker, 8 random bytes, 8-byte generation.
-/// Default serials are 20 bytes, so they never match.
+///
+/// Older certificates have rcgen's default serial (20 hash bytes, top bit
+/// cleared, leading zero bytes dropped), which can have this length and
+/// marker too (about 2^-31 per certificate). Read as a generation, such a
+/// hash is almost surely above [`MAX_GENERATION`], so it is taken for a
+/// legacy serial (generation 0, revocable) instead.
 const GENERATION_SERIAL_LEN: usize = 17;
+
+/// Largest generation a serial is trusted to carry. Generations count the
+/// revocations of one name, so they never get anywhere near it.
+const MAX_GENERATION: u64 = u32::MAX as u64;
 
 /// A unique serial number that carries `generation`
 fn generation_serial(generation: u64) -> SerialNumber {
@@ -303,7 +317,12 @@ fn serial_generation(serial: &[u8]) -> u64 {
     }
     let mut generation = [0; 8];
     generation.copy_from_slice(&serial[GENERATION_SERIAL_LEN - 8..]);
-    u64::from_be_bytes(generation)
+    let generation = u64::from_be_bytes(generation);
+    if generation > MAX_GENERATION {
+        // A legacy hash serial that happens to look like ours
+        return 0;
+    }
+    generation
 }
 
 /// Identity fields of a certificate, for authorization decisions
@@ -660,6 +679,17 @@ mod tests {
     }
 
     #[test]
+    fn legacy_serials_resembling_generation_serials_read_as_generation_0() {
+        let mut serial = vec![GENERATION_SERIAL_MARKER];
+        serial.extend_from_slice(&[0x5a; 8]);
+        serial.extend_from_slice(&[0x9a, 0x3f, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        assert_eq!(serial_generation(&serial), 0);
+        // Real generation serials keep their generation
+        let real = generation_serial(7);
+        assert_eq!(serial_generation(real.as_ref()), 7);
+    }
+
+    #[test]
     fn test_ca_rejects_a_key_from_another_ca() {
         let ca = CertificateAuthority::new("CoreVPN CA", "CoreVPN", 365).unwrap();
         let other = CertificateAuthority::new("CoreVPN CA", "CoreVPN", 365).unwrap();
@@ -808,13 +838,18 @@ mod tests {
         assert_eq!(id.common_name.as_deref(), Some("alice"));
         assert_eq!(id.revocation_generation, 0);
 
-        for generation in [1, 0x80, u64::MAX] {
+        for generation in [1, 0x80, MAX_GENERATION] {
             let cert = ca
                 .issue_client_certificate_for_generation("alice", None, 30, generation)
                 .unwrap();
             let id = CertificateIdentity::from_der(&pem_der(&cert.cert_pem, "c").unwrap()).unwrap();
             assert_eq!(id.revocation_generation, generation);
         }
+
+        assert!(
+            ca.issue_client_certificate_for_generation("alice", None, 30, MAX_GENERATION + 1)
+                .is_err()
+        );
 
         // Server certificates (default 20-byte serials) carry no generation
         let server = ca
