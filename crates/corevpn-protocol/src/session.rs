@@ -364,9 +364,14 @@ impl ProtocolSession {
                 if self.state != ProtocolState::Initial =>
             {
                 // The client retrying the hard reset of this session (its
-                // first one, or our response, was lost). Re-ACK it: our response may have carried the only ACK
+                // first one, or our response, was lost). Re-ACK it: our
+                // response may have carried the only ACK. Only an ID already
+                // received: any other would take the place of the control
+                // packet due there.
                 if let Some(packet_id) = ctrl.message_packet_id {
-                    let _ = self.reliable.receive(packet_id, Bytes::new())?;
+                    if packet_id < self.reliable.next_expected() {
+                        let _ = self.reliable.receive(packet_id, Bytes::new())?;
+                    }
                 }
                 Ok(ProcessedPacket::RepeatedHardReset)
             }
@@ -397,9 +402,14 @@ impl ProtocolSession {
             }
             OpCode::HardResetServerV2 => {
                 // ACK the server's hard reset via reliable transport (again,
-                // for a resent one: our ACK was lost)
+                // for a resent one: our ACK was lost; only an ID already
+                // received, so it cannot take a control packet's place)
                 if let Some(packet_id) = ctrl.message_packet_id {
-                    let _ = self.reliable.receive(packet_id, Bytes::new())?;
+                    if self.state == ProtocolState::Initial
+                        || packet_id < self.reliable.next_expected()
+                    {
+                        let _ = self.reliable.receive(packet_id, Bytes::new())?;
+                    }
                 }
                 if self.state != ProtocolState::Initial {
                     // A resent response: the session is already past it
@@ -1392,6 +1402,46 @@ mod tests {
             + 4 // message packet ID
             + 40 + 8; // IPv6, UDP
         assert!(ProtocolSession::MAX_CONTROL_PAYLOAD + overhead <= 1280);
+    }
+
+    /// A packet `opcode` forged from `data` (the sender's next control
+    /// packet, so with its message ID), without payload
+    fn forged_as(data: &Bytes, opcode: OpCode) -> Bytes {
+        let mut forged = match Packet::parse(data, false).unwrap() {
+            Packet::Control(ctrl) => ctrl,
+            _ => unreachable!(),
+        };
+        forged.header.opcode = opcode;
+        forged.payload = Bytes::new();
+        Packet::Control(forged).serialize().freeze()
+    }
+
+    #[test]
+    fn a_repeated_hard_reset_cannot_take_a_control_packets_place() {
+        let (mut client, mut server) = established_pair();
+        let record = Bytes::from_static(&[0x17, 3, 3, 0, 2, 1, 2]);
+        // From the client, to the server
+        let next = server.reliable.next_expected();
+        let data = client.create_control_packets(record.clone()).unwrap();
+        server
+            .process_packet(&forged_as(&data[0], OpCode::HardResetClientV2))
+            .unwrap();
+        assert_eq!(server.reliable.next_expected(), next);
+        assert!(matches!(
+            server.process_packet(&data[0]).unwrap(),
+            ProcessedPacket::TlsData(_)
+        ));
+        // From the server, to the client
+        let next = client.reliable.next_expected();
+        let data = server.create_control_packets(record).unwrap();
+        client
+            .process_packet(&forged_as(&data[0], OpCode::HardResetServerV2))
+            .unwrap();
+        assert_eq!(client.reliable.next_expected(), next);
+        assert!(matches!(
+            client.process_packet(&data[0]).unwrap(),
+            ProcessedPacket::TlsData(_)
+        ));
     }
 
     #[test]

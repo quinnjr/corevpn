@@ -408,9 +408,25 @@ impl VpnServer {
         if let Some(successor) = &conn.successor {
             self.release_connection(successor);
         }
-        // Under the `connections` lock, as admissions are: no race
-        if conn.tls_admitted && self.admitted_sessions.load(Ordering::Relaxed) > 0 {
-            self.admitted_sessions.fetch_sub(1, Ordering::Relaxed);
+        // Callers hold the `connections` lock, as admissions do; the
+        // decrement saturates at 0 regardless
+        if conn.tls_admitted {
+            let mut current = self.admitted_sessions.load(Ordering::Relaxed);
+            while current > 0 {
+                match self.admitted_sessions.compare_exchange_weak(
+                    current,
+                    current - 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        break;
+                    }
+                    Err(actual) => {
+                        current = actual;
+                    }
+                }
+            }
         }
     }
 
@@ -1139,6 +1155,10 @@ fn take_connection(
     Some(conn)
 }
 
+/// TLS record: a fatal handshake_failure alert, sent to a client refused
+/// because the server is full (max_clients)
+const FULL_SERVER_ALERT: &[u8] = &[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
+
 /// Replace the session at `peer_addr` with its successor `successor_id`
 /// once the successor's TLS handshake has completed (a verified, unrevoked
 /// client certificate)
@@ -1536,13 +1556,16 @@ async fn handle_hard_reset(
             }
             _ => connections.insert(peer_addr, conn),
         };
+        // Released under the lock, as every session is
+        if let Some(old) = &replaced {
+            server.release_connection(old);
+        }
         (replaced, evicted)
     };
     if let Some(conn) = evicted {
         log_disconnect(server, &conn, DisconnectReason::SessionTimeout).await;
     }
     if let Some(mut old) = replaced {
-        server.release_connection(&old);
         let successor = old.successor.take();
         log_disconnect(server, &old, DisconnectReason::ConnectionReset).await;
         if let Some(successor) = successor {
@@ -1833,6 +1856,14 @@ async fn handle_control_packet_locked(
                             "{} refused: the server is full (max_clients {})",
                             peer_addr, max
                         ));
+                        // A fatal handshake_failure alert (plaintext, as no
+                        // keys exist yet), delivered like any refusal, so
+                        // the client fails now instead of at its hand-window;
+                        // without running the (costly) TLS handshake
+                        pending_packets.extend(
+                            conn.protocol
+                                .create_control_packets(Bytes::from_static(FULL_SERVER_ALERT))?,
+                        );
                         pending_packets.extend(conn.protocol.create_ack_packet());
                         packets_to_send = pending_packets;
                         break 'locked;
@@ -4441,6 +4472,14 @@ mod revocation_tests {
             "{results:?}"
         );
         assert!(server.connections.read()[&second].closing.is_some());
+        // The client is told: its TLS fails on the alert
+        let mut failed = false;
+        while let Some(packet) = next_datagram(&second_socket).await {
+            if let Ok(ProcessedPacket::TlsData(records)) = client2.process_packet(&packet) {
+                failed |= tls2.process_tls_records(records).is_err();
+            }
+        }
+        assert!(failed, "the client saw the refusal");
 
         // Once the first is gone, there is room again
         let removed = remove_connections_where(&server, |c| c.peer_addr == first);
@@ -4694,6 +4733,19 @@ mod revocation_tests {
         assert!(!map.contains_key(&stuck));
         assert!(map.contains_key(&established));
         assert!(map.contains_key(&rekeying));
+    }
+
+    #[tokio::test]
+    async fn the_admitted_session_count_never_wraps() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path()).await;
+        let addr: SocketAddr = ([127, 0, 0, 1], 1).into();
+        let mut conn = Connection::new(addr, CipherSuite::default(), ConnectionId::new());
+        conn.tls_admitted = true;
+        server.admitted_sessions.store(1, Ordering::Relaxed);
+        server.release_connection(&conn);
+        server.release_connection(&conn);
+        assert_eq!(server.admitted_sessions.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
