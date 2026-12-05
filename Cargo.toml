@@ -56,7 +56,8 @@ secrecy = "0.8"
 
 # Certificates
 x509-cert = "0.2"
-rcgen = { version = "0.14", features = ["aws_lc_rs_unstable", "x509-parser"] }
+# 0.14.10 requires Rust 1.88 (above rust-version)
+rcgen = { version = ">=0.14.7, <0.14.10", features = ["aws_lc_rs_unstable", "x509-parser"] }
 rustls-webpki = { version = "0.103", features = ["aws-lc-rs"] }
 pem = "3"
 

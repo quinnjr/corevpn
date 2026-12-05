@@ -68,8 +68,8 @@ struct Connection {
     /// The data cipher pushed at connect time: renegotiations keep it (the
     /// client keeps using it whatever its new key_method lists)
     data_cipher: Option<String>,
-    /// An incomplete (not yet NUL-terminated) control message
-    control_plaintext: Vec<u8>,
+    /// Framing of post-handshake control messages
+    control_framing: ControlFraming,
     /// Negotiated cipher name (stored for deferred PUSH_REPLY)
     negotiated_cipher: Option<String>,
     /// Identity from the verified client certificate
@@ -111,7 +111,7 @@ impl Connection {
             oauth_state: None,
             unconfirmed_tls: Vec::new(),
             data_cipher: None,
-            control_plaintext: Vec::new(),
+            control_framing: ControlFraming::default(),
             negotiated_cipher: None,
             cert_identity: None,
             closing: None,
@@ -363,6 +363,17 @@ pub struct VpnServer {
     anonymizer: Option<parking_lot::Mutex<Anonymizer>>,
     /// Pending OAuth authentications (state_token → peer info)
     pending_oauths: PendingOAuthMap,
+    /// Sessions created recently, oldest first (creation time, address,
+    /// connection ID): the candidates for eviction at the unconfirmed
+    /// session limit. Entries for sessions since confirmed or removed are
+    /// skipped; none is older than the handshake window, after which an
+    /// unconfirmed session has expired anyway. Locked after `connections`.
+    recent_sessions:
+        parking_lot::Mutex<std::collections::VecDeque<(Instant, SocketAddr, ConnectionId)>>,
+    /// With tls-auth: the client session IDs of recent hard resets and where
+    /// they came from, so a captured hard reset replayed from other
+    /// (spoofed) addresses creates no sessions
+    recent_hard_resets: parking_lot::Mutex<HashMap<[u8; 8], (SocketAddr, Instant)>>,
 }
 
 impl VpnServer {
@@ -459,6 +470,8 @@ impl VpnServer {
             connection_logger,
             anonymizer,
             pending_oauths: Arc::new(RwLock::new(HashMap::new())),
+            recent_sessions: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            recent_hard_resets: parking_lot::Mutex::new(HashMap::new()),
         })
     }
 
@@ -1165,10 +1178,56 @@ fn source_is_client_address(packet: &[u8], address: Option<&corevpn_core::VpnAdd
 /// packets (the protocol layer accepts no more than this before confirmation)
 const UNCONFIRMED_TLS_LIMIT: usize = 16 * 1024;
 
-/// Most sessions (including successors) whose peer has not yet confirmed it
-/// receives our packets: each holds some state, and spoofed source
-/// addresses could otherwise create them without limit
+/// Splits post-handshake control plaintext into NUL-terminated messages
+#[derive(Default)]
+struct ControlFraming {
+    /// An incomplete (not yet NUL-terminated) message
+    pending: Vec<u8>,
+    /// Discarding the rest of an overlong message (up to its NUL)
+    discarding: bool,
+}
+
+impl ControlFraming {
+    /// Add `plaintext` and return the complete (NUL-terminated) messages;
+    /// an unterminated tail waits for the rest of its message, and an
+    /// overlong one is dropped through its NUL
+    fn complete(&mut self, plaintext: &[u8], peer_addr: SocketAddr) -> Vec<u8> {
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.extend_from_slice(plaintext);
+        if self.discarding {
+            // The rest of an overlong message: up to its NUL
+            match pending.iter().position(|&b| b == 0) {
+                Some(end) => {
+                    pending.drain(..=end);
+                    self.discarding = false;
+                }
+                None => pending.clear(),
+            }
+        }
+        let complete = pending.iter().rposition(|&b| b == 0).map_or(0, |i| i + 1);
+        let tail = pending.split_off(complete);
+        if tail.len() <= CONTROL_MESSAGE_LIMIT {
+            self.pending = tail;
+        } else {
+            debug!("Dropping an overlong control message from {}", peer_addr);
+            self.discarding = true;
+        }
+        pending
+    }
+}
+
+/// Most sessions (including successors) created within the handshake window
+/// before the oldest still unconfirmed one is evicted: each holds some
+/// state, and spoofed source addresses could otherwise create them without
+/// limit
 const MAX_UNCONFIRMED_SESSIONS: usize = 1024;
+
+/// How long a tls-auth hard reset's session ID is remembered (replays from
+/// other addresses are ignored)
+const HARD_RESET_MEMORY: Duration = Duration::from_secs(600);
+
+/// Most hard reset session IDs remembered
+const MAX_REMEMBERED_HARD_RESETS: usize = 65536;
 
 /// Longest incomplete control message kept while waiting for its end
 const CONTROL_MESSAGE_LIMIT: usize = 64 * 1024;
@@ -1328,50 +1387,6 @@ async fn handle_hard_reset(
         Action::Replace => false,
     };
 
-    // Bound the sessions spoofed hard resets can create: at the limit the
-    // oldest unconfirmed one makes room (a real client confirms within a
-    // round trip, so a spoofed flood cannot lock real clients out)
-    let evicted = {
-        let mut map = server.connections.write();
-        let unconfirmed: Vec<(SocketAddr, bool, ConnectionId, Instant)> = map
-            .iter()
-            .flat_map(|(addr, c)| {
-                std::iter::once((*addr, false, c))
-                    .chain(c.successor.as_deref().map(|s| (*addr, true, s)))
-            })
-            .filter(|(_, _, c)| !c.protocol.peer_confirmed())
-            .map(|(addr, is_successor, c)| (addr, is_successor, c.connection_id, c.connected_at))
-            .collect();
-        if unconfirmed.len() >= MAX_UNCONFIRMED_SESSIONS {
-            if let Some(&(addr, is_successor, id, _)) =
-                unconfirmed.iter().min_by_key(|(_, _, _, at)| *at)
-            {
-                debug!(
-                    "{} sessions await confirmation: dropping the oldest ({})",
-                    unconfirmed.len(),
-                    addr
-                );
-                if is_successor {
-                    map.get_mut(&addr)
-                        .and_then(|c| c.successor.take())
-                        .map(|successor| {
-                            server.release_connection(&successor);
-                            *successor
-                        })
-                } else {
-                    remove_connection_if(server, &mut map, &addr, id)
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    };
-    if let Some(conn) = evicted {
-        log_disconnect(server, &conn, DisconnectReason::SessionTimeout).await;
-    }
-
     if as_successor {
         // debug: without tls-auth anyone can send these (spoofed address)
         debug!(
@@ -1385,12 +1400,6 @@ async fn handle_hard_reset(
     // Create connection ID for logging
     let event_builder = ConnectionEventBuilder::new();
     let connection_id = event_builder.connection_id();
-
-    // Log connection attempt if configured
-    if server.config.logging.connection_events.attempts {
-        let event = event_builder.attempt(peer_addr);
-        server.log_event(event).await;
-    }
 
     let cipher_suite = server.get_cipher_suite();
     let mut conn = Connection::new(peer_addr, cipher_suite, connection_id);
@@ -1407,8 +1416,38 @@ async fn handle_hard_reset(
         }
     }
 
-    // Process hard reset
+    // Process hard reset (validated, e.g. its tls-auth HMAC, before it can
+    // affect other sessions)
     let _result = conn.protocol.process_packet(data)?;
+
+    // A tls-auth hard reset seen recently from another address is a replay
+    // (a real client keeps its address while it retries)
+    if server.tls_auth_key.is_some() {
+        if let Some(id) = session_id {
+            let now = Instant::now();
+            let mut recent = server.recent_hard_resets.lock();
+            if let Some(&(addr, at)) = recent.get(&id) {
+                if addr != peer_addr && now.duration_since(at) < HARD_RESET_MEMORY {
+                    debug!("Ignoring replayed hard reset from {}", peer_addr);
+                    return Ok(());
+                }
+            }
+            if recent.len() >= MAX_REMEMBERED_HARD_RESETS {
+                recent.retain(|_, (_, at)| now.duration_since(*at) < HARD_RESET_MEMORY);
+                if recent.len() >= MAX_REMEMBERED_HARD_RESETS {
+                    // Only key holders or captured packets get here
+                    recent.clear();
+                }
+            }
+            recent.insert(id, (peer_addr, now));
+        }
+    }
+
+    // Log connection attempt if configured
+    if server.config.logging.connection_events.attempts {
+        let event = event_builder.attempt(peer_addr);
+        server.log_event(event).await;
+    }
 
     // Initialize TLS handler if we have TLS config
     if let Some(ref tls_config) = server.tls_config {
@@ -1426,15 +1465,24 @@ async fn handle_hard_reset(
 
     // Store the session: as the live session's successor, or replacing a
     // stale session (or none)
-    let replaced = {
+    let (replaced, evicted) = {
         let mut connections = server.connections.write();
-        match connections.get_mut(&peer_addr) {
+        let evicted = make_room_for_unconfirmed(server, &mut connections, peer_addr, as_successor);
+        server
+            .recent_sessions
+            .lock()
+            .push_back((Instant::now(), peer_addr, connection_id));
+        let replaced = match connections.get_mut(&peer_addr) {
             Some(existing) if as_successor => {
                 existing.successor.replace(Box::new(conn)).map(|old| *old)
             }
             _ => connections.insert(peer_addr, conn),
-        }
+        };
+        (replaced, evicted)
     };
+    if let Some(conn) = evicted {
+        log_disconnect(server, &conn, DisconnectReason::SessionTimeout).await;
+    }
     if let Some(mut old) = replaced {
         server.release_connection(&old);
         let successor = old.successor.take();
@@ -1445,6 +1493,80 @@ async fn handle_hard_reset(
     }
 
     Ok(())
+}
+
+/// Bound the sessions spoofed hard resets can create: at the limit the
+/// oldest unconfirmed one makes room (a real client confirms within a round
+/// trip, so a spoofed flood cannot lock real clients out). Nothing is
+/// evicted when the new session replaces an unconfirmed one at `peer_addr`.
+/// Returns the evicted session, to be logged once the lock is released.
+fn make_room_for_unconfirmed(
+    server: &VpnServer,
+    connections: &mut HashMap<SocketAddr, Connection>,
+    peer_addr: SocketAddr,
+    as_successor: bool,
+) -> Option<Connection> {
+    let replaces_unconfirmed = connections.get(&peer_addr).is_some_and(|existing| {
+        let replaced = if as_successor {
+            existing.successor.as_deref()
+        } else {
+            Some(existing)
+        };
+        replaced.is_some_and(|c| !c.protocol.peer_confirmed())
+    });
+    if replaces_unconfirmed {
+        return None;
+    }
+    // Which session (main or successor at an address) has this ID, if it
+    // still awaits confirmation
+    let unconfirmed =
+        |connections: &HashMap<SocketAddr, Connection>, addr: &SocketAddr, id: ConnectionId| {
+            connections.get(addr).and_then(|c| {
+                if c.connection_id == id {
+                    (!c.protocol.peer_confirmed()).then_some(false)
+                } else {
+                    c.successor
+                        .as_deref()
+                        .filter(|s| s.connection_id == id && !s.protocol.peer_confirmed())
+                        .map(|_| true)
+                }
+            })
+        };
+    let mut recent = server.recent_sessions.lock();
+    // Older entries are confirmed or expired
+    while recent
+        .front()
+        .is_some_and(|(at, _, _)| at.elapsed() > HANDSHAKE_WINDOW)
+    {
+        recent.pop_front();
+    }
+    // The queue over-counts (sessions confirmed since stay in it), so a
+    // session may be evicted somewhat early under a burst of real clients
+    while recent.len() >= MAX_UNCONFIRMED_SESSIONS {
+        let Some((_, addr, id)) = recent.pop_front() else {
+            break;
+        };
+        let Some(is_successor) = unconfirmed(connections, &addr, id) else {
+            continue;
+        };
+        debug!(
+            "{} recent sessions: dropping the oldest unconfirmed one ({})",
+            recent.len() + 1,
+            addr
+        );
+        return if is_successor {
+            connections
+                .get_mut(&addr)
+                .and_then(|c| c.successor.take())
+                .map(|successor| {
+                    server.release_connection(&successor);
+                    *successor
+                })
+        } else {
+            remove_connection_if(server, connections, &addr, id)
+        };
+    }
+    None
 }
 
 async fn handle_control_packet(
@@ -2412,16 +2534,7 @@ async fn handle_control_packet_locked(
                         }
                         // Complete (NUL-terminated) messages only: a tail
                         // waits for the rest of its message
-                        let mut pending = std::mem::take(&mut conn.control_plaintext);
-                        pending.extend_from_slice(&plaintext);
-                        let complete = pending.iter().rposition(|&b| b == 0).map_or(0, |i| i + 1);
-                        let tail = pending.split_off(complete);
-                        if tail.len() <= CONTROL_MESSAGE_LIMIT {
-                            conn.control_plaintext = tail;
-                        } else {
-                            debug!("Dropping an overlong control message from {}", peer_addr);
-                        }
-                        let plaintext = pending;
+                        let plaintext = conn.control_framing.complete(&plaintext, peer_addr);
                         let mut push_requested = false;
                         for message in plaintext.split(|&b| b == 0) {
                             let msg = String::from_utf8_lossy(message);
@@ -2498,7 +2611,7 @@ async fn handle_control_packet_locked(
                 }
                 conn.awaiting_key_method = true;
                 // Nothing of the old TLS session carries over
-                conn.control_plaintext.clear();
+                conn.control_framing = ControlFraming::default();
                 conn.unconfirmed_tls.clear();
                 pending_packets.push(conn.protocol.create_soft_reset_response()?);
             }
@@ -2870,23 +2983,14 @@ fn drop_privileges(config: &ServerConfig) -> Result<()> {
     }
 
     // Unless COREVPN_USER/COREVPN_GROUP say otherwise, take the non-root
-    // owner and the non-root group of the revocation list's directory or of
-    // the data directory (e.g. `corevpn` in the Docker image, or a
-    // Kubernetes fsGroup on a root-owned volume), so the server can still
-    // re-read the revocation list; "nobody" only where both are root's
-    let owners: Vec<std::fs::Metadata> = [
-        config
-            .revocation_list_path()
-            .parent()
-            .map(Path::to_path_buf),
-        Some(config.server.data_dir.clone()),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|dir| std::fs::metadata(dir).ok())
-    .collect();
-    let owner_uid = owners.iter().map(|m| m.uid()).find(|&uid| uid != 0);
-    let owner_gid = owners.iter().map(|m| m.gid()).find(|&gid| gid != 0);
+    // owner and group of the data directory (e.g. `corevpn` in the Docker
+    // image, or a Kubernetes fsGroup on a root-owned volume); "nobody" where
+    // they are root's. Only the data directory: other configured paths (the
+    // revocation list's, which every user can read) may belong to unrelated
+    // users, who could then attach to the server.
+    let data_dir = std::fs::metadata(&config.server.data_dir).ok();
+    let owner_uid = data_dir.as_ref().map(|m| m.uid()).filter(|&uid| uid != 0);
+    let owner_gid = data_dir.as_ref().map(|m| m.gid()).filter(|&gid| gid != 0);
 
     let target_uid = std::env::var("COREVPN_USER")
         .ok()
@@ -3692,6 +3796,78 @@ mod revocation_tests {
         config.server.data_dir = dir.to_path_buf();
         config.logging.connection_mode = ConnectionLogMode::None;
         VpnServer::new(config).await.unwrap()
+    }
+
+    #[test]
+    fn control_messages_are_framed_by_nul() {
+        let addr: SocketAddr = ([192, 0, 2, 1], 1194).into();
+        let mut framing = ControlFraming::default();
+        let mut complete = |plaintext: &[u8]| framing.complete(plaintext, addr);
+        assert!(complete(b"PUSH_REQ").is_empty());
+        assert_eq!(complete(b"UEST\0"), b"PUSH_REQUEST\0");
+        // An overlong message is dropped through its end, not reframed
+        let overlong = vec![b'x'; CONTROL_MESSAGE_LIMIT + 1];
+        assert!(complete(&overlong).is_empty());
+        assert!(complete(b"PUSH_REQUEST").is_empty());
+        assert_eq!(complete(b"\0PUSH_REQUEST\0"), b"PUSH_REQUEST\0");
+    }
+
+    #[tokio::test]
+    async fn only_valid_hard_resets_evict_unconfirmed_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = test_server(dir.path()).await;
+        let ta_key = Arc::new([7u8; 256]);
+        server.tls_auth_key = Some(ta_key.clone());
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // The limit is reached
+        for port in 0..MAX_UNCONFIRMED_SESSIONS as u16 {
+            let addr: SocketAddr = ([192, 0, 2, 9], port).into();
+            let id = ConnectionId::new();
+            let conn = Connection::new(addr, CipherSuite::default(), id);
+            server.connections.write().insert(addr, conn);
+            server
+                .recent_sessions
+                .lock()
+                .push_back((Instant::now(), addr, id));
+        }
+        let oldest: SocketAddr = ([192, 0, 2, 9], 0).into();
+        let hard_reset = |key: [u8; 256]| {
+            let mut client = ProtocolSession::new_client(CipherSuite::default());
+            client.set_tls_auth(HmacAuth::from_ta_key(&key, false, None).unwrap());
+            client.create_hard_reset_client().unwrap()
+        };
+
+        // A forged one (wrong key) is refused and evicts nothing
+        let peer: SocketAddr = ([198, 51, 100, 1], 1194).into();
+        assert!(
+            handle_hard_reset(&server, &socket, peer, &hard_reset([8u8; 256]))
+                .await
+                .is_err()
+        );
+        assert!(server.connections.read().contains_key(&oldest));
+        assert!(!server.connections.read().contains_key(&peer));
+
+        // A valid one makes room by evicting the oldest unconfirmed session
+        let valid = hard_reset(*ta_key);
+        handle_hard_reset(&server, &socket, peer, &valid)
+            .await
+            .unwrap();
+        assert!(!server.connections.read().contains_key(&oldest));
+        assert!(server.connections.read().contains_key(&peer));
+        assert_eq!(server.connections.read().len(), MAX_UNCONFIRMED_SESSIONS);
+
+        // Replayed from another address, it creates nothing
+        let elsewhere: SocketAddr = ([198, 51, 100, 2], 1194).into();
+        handle_hard_reset(&server, &socket, elsewhere, &valid)
+            .await
+            .unwrap();
+        assert!(!server.connections.read().contains_key(&elsewhere));
+        assert!(
+            server
+                .connections
+                .read()
+                .contains_key(&([192, 0, 2, 9], 1).into())
+        );
     }
 
     #[tokio::test]
