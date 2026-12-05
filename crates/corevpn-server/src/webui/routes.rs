@@ -98,7 +98,37 @@ async fn dashboard(State(state): State<WebUiState>) -> Html<String> {
     Html(html)
 }
 
-async fn clients_list(State(state): State<WebUiState>) -> Html<String> {
+/// Result of a client action, from the query string of the redirect after it
+#[derive(Deserialize, Default)]
+struct ClientsQuery {
+    revoked: Option<String>,
+    error: Option<String>,
+}
+
+impl ClientsQuery {
+    fn notice(&self) -> Option<templates::Notice> {
+        use templates::Notice;
+        if let Some(error) = &self.error {
+            return Some(Notice::Error(match error.as_str() {
+                "csrf" => "The form expired; nothing was changed. Please try again.",
+                "invalid_id" => "That is not a valid client name; nothing was revoked.",
+                "revoke_failed" => {
+                    "Revocation FAILED: the revoked-clients list could not be written \
+                     (see the server log). The client is NOT revoked."
+                }
+                _ => "The action failed.",
+            }));
+        }
+        self.revoked
+            .as_ref()
+            .map(|_| Notice::Success("Client revoked; its sessions are disconnected shortly."))
+    }
+}
+
+async fn clients_list(
+    State(state): State<WebUiState>,
+    axum::extract::Query(query): axum::extract::Query<ClientsQuery>,
+) -> Html<String> {
     // In a real implementation, this would fetch from the database
     // For now, show empty list
     let clients: Vec<templates::ClientInfo> = vec![];
@@ -107,7 +137,11 @@ async fn clients_list(State(state): State<WebUiState>) -> Html<String> {
     let session_id = get_session_id_from_state(&state);
     let csrf_token = csrf::generate_token(&session_id);
 
-    Html(templates::clients_list(&clients, &csrf_token))
+    Html(templates::clients_list(
+        &clients,
+        &csrf_token,
+        query.notice().as_ref(),
+    ))
 }
 
 async fn new_client_form(State(state): State<WebUiState>) -> Html<String> {
@@ -791,6 +825,24 @@ fn format_bytes(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_revoke_is_reported() {
+        use super::{ClientsQuery, templates::Notice};
+        let query = |revoked: Option<&str>, error: Option<&str>| ClientsQuery {
+            revoked: revoked.map(String::from),
+            error: error.map(String::from),
+        };
+        assert!(matches!(
+            query(None, Some("revoke_failed")).notice(),
+            Some(Notice::Error(text)) if text.contains("NOT revoked")
+        ));
+        assert!(matches!(
+            query(Some("1"), None).notice(),
+            Some(Notice::Success(_))
+        ));
+        assert!(query(None, None).notice().is_none());
+    }
+
     #[test]
     fn client_name_param_keeps_the_exact_name() {
         assert_eq!(

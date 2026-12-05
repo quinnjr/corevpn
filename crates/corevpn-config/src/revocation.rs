@@ -242,7 +242,9 @@ fn share_like_existing(file: &std::fs::File, path: &Path) -> std::io::Result<()>
     let existing = std::fs::metadata(path).ok();
     let mode = existing
         .as_ref()
-        .map_or(0o644, |m| (m.mode() & 0o777) | 0o444);
+        // Readable by all, writable by the owner only (an existing file's
+        // group/world write bits are not carried over)
+        .map_or(0o644, |m| (m.mode() & 0o755) | 0o444);
     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
 
     let owner = existing.or_else(|| {

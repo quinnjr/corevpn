@@ -366,7 +366,7 @@ pub fn dashboard(
 }
 
 /// Clients list page
-pub fn clients_list(clients: &[ClientInfo], csrf_token: &str) -> String {
+pub fn clients_list(clients: &[ClientInfo], csrf_token: &str, notice: Option<&Notice>) -> String {
     let mut rows = String::new();
 
     if clients.is_empty() {
@@ -473,6 +473,7 @@ pub fn clients_list(clients: &[ClientInfo], csrf_token: &str) -> String {
                     </a>
                 </div>
             </header>
+            {notice}
 
             <div class="glass rounded-xl overflow-hidden">
                 <table class="w-full">
@@ -494,11 +495,33 @@ pub fn clients_list(clients: &[ClientInfo], csrf_token: &str) -> String {
     "##,
         nav = nav("clients"),
         rows = rows,
+        notice = notice.map(Notice::html).unwrap_or_default(),
     );
 
     // Note: csrf_token available for future use in forms
     let _ = csrf_token;
     base("Clients", &content)
+}
+
+/// The outcome of an action, shown as a banner on the page it redirects to
+pub enum Notice {
+    /// The action succeeded
+    Success(&'static str),
+    /// The action failed
+    Error(&'static str),
+}
+
+impl Notice {
+    fn html(&self) -> String {
+        let (class, text) = match self {
+            Notice::Success(text) => ("bg-neon-green/10 text-neon-green", text),
+            Notice::Error(text) => ("bg-neon-pink/10 text-neon-pink", text),
+        };
+        format!(
+            r#"<div role="status" class="mb-6 px-4 py-3 rounded-lg font-medium {class}">{}</div>"#,
+            html_escape(text)
+        )
+    }
 }
 
 /// New client form

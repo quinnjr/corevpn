@@ -123,16 +123,14 @@ impl VpnClient {
         // Phase 2: Wait for server's hard reset response
         // (recv_control resends our hard reset while waiting, so one lost
         // datagram does not end the attempt)
+        // One deadline per phase: packets the session rejects (skipped
+        // below) must not keep extending it
         let mut buf = vec![0u8; 4096];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
-            let n = recv_control(
-                &socket,
-                &mut session,
-                &mut buf,
-                std::time::Duration::from_secs(10),
-            )
-            .await
-            .context("Waiting for server hard reset response")?;
+            let n = recv_control(&socket, &mut session, &mut buf, deadline)
+                .await
+                .context("Waiting for server hard reset response")?;
             // A packet the session rejects (a duplicate under tls-auth, a
             // stray packet) is skipped: only a timeout ends the attempt
             let result = match session.process_packet(&buf[..n]) {
@@ -206,6 +204,8 @@ impl VpnClient {
         let mut handshake_complete = false;
         let mut handshake_attempts = 0;
         const MAX_HANDSHAKE_ATTEMPTS: usize = 50;
+        // OpenVPN's default hand-window
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 
         while !handshake_complete {
             handshake_attempts += 1;
@@ -214,14 +214,9 @@ impl VpnClient {
             }
 
             // Receive data from server
-            let n = recv_control(
-                &socket,
-                &mut session,
-                &mut buf,
-                std::time::Duration::from_secs(10),
-            )
-            .await
-            .context("TLS handshake")?;
+            let n = recv_control(&socket, &mut session, &mut buf, deadline)
+                .await
+                .context("TLS handshake")?;
 
             // Skip packets the session rejects (duplicates under tls-auth,
             // stray packets); a timeout or exhausted retransmits end it
@@ -320,6 +315,8 @@ impl VpnClient {
         let mut push_reply: Option<PushReply> = None;
         let mut km_attempts = 0;
         const MAX_KM_ATTEMPTS: usize = 100;
+        // Long enough for an OAuth login (the server allows 10 minutes)
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
 
         while push_reply.is_none() {
             km_attempts += 1;
@@ -353,14 +350,9 @@ impl VpnClient {
             }
 
             // Need more data from network (longer timeout to allow OAuth auth)
-            let recv_result = recv_control(
-                &socket,
-                &mut session,
-                &mut buf,
-                std::time::Duration::from_secs(120),
-            )
-            .await
-            .context("Waiting for server key exchange (if OAuth, did you complete auth?)")?;
+            let recv_result = recv_control(&socket, &mut session, &mut buf, deadline)
+                .await
+                .context("Waiting for server key exchange (if OAuth, did you complete auth?)")?;
 
             debug!(
                 "Received {} bytes from server during KM exchange",
@@ -851,10 +843,9 @@ async fn recv_control(
     socket: &UdpSocket,
     session: &mut ProtocolSession,
     buf: &mut [u8],
-    limit: std::time::Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<usize> {
     const TICK: std::time::Duration = std::time::Duration::from_millis(500);
-    let deadline = tokio::time::Instant::now() + limit;
     loop {
         if session.has_failed() {
             bail!("The server stopped acknowledging control packets");
@@ -862,10 +853,7 @@ async fn recv_control(
         match tokio::time::timeout(TICK, socket.recv(buf)).await {
             Ok(received) => return received.context("Failed to receive from server"),
             Err(_) if tokio::time::Instant::now() >= deadline => {
-                bail!(
-                    "Timed out after {:?} without a reply from the server",
-                    limit
-                )
+                bail!("Timed out waiting for the server")
             }
             Err(_) => {
                 for packet in session

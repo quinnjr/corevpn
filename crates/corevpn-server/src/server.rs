@@ -806,8 +806,6 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
     Ok(())
 }
 
-/// The server's key_method_v2 message (fresh randoms; the server sends no
-/// pre-master secret)
 /// Control packets refusing a client after its key exchange: our key_method
 /// first if not sent yet (OpenVPN reads the first plaintext as one), then
 /// `AUTH_FAILED,<reason>`, which makes OpenVPN stop instead of reconnecting
@@ -831,6 +829,8 @@ fn auth_failed_packets(
     packets
 }
 
+/// The server's key_method_v2 message (fresh randoms; the server sends no
+/// pre-master secret)
 fn server_key_method(cipher: &str) -> corevpn_protocol::KeyMethodV2 {
     corevpn_protocol::KeyMethodV2 {
         pre_master: [0u8; 48], // not sent on wire (is_server=true)
@@ -2081,6 +2081,9 @@ async fn handle_control_packet(
                                                         Instant::now(),
                                                         DisconnectReason::ProtocolError,
                                                     ));
+                                                    // Refused: not a successful
+                                                    // authentication
+                                                    key_exchange_done = false;
                                                     refusal = Some(format!(
                                                         "no VPN address for {}: {}",
                                                         peer_addr, e

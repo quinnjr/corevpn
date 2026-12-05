@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Control packets that arrived ahead of a lost or reordered one were dropped when the gap filled, corrupting the TLS stream.
 - Control packets were only retransmitted when a packet from the peer arrived, so losing the last packet of a flight stalled the handshake. The server and CLI now retransmit on a timer.
 - Disconnected sessions never returned their VPN address to the pool.
+- The web UI's client list now shows whether a revocation succeeded; a failed one (e.g. the list on a read-only mount) looked like success. `corevpn-server client` writes the .ovpn (which holds the private key) readable by its owner only.
 - An OAuth login whose PUSH_REPLY could not be sent was lost (the pending login was discarded first); it now stays retryable until the reply is committed. Forged data packets no longer count towards a session's traffic statistics, and key_method messages over 4 KB are read whole.
 - Certificates are issued valid from an hour before issuance, so a server whose clock lags the issuing host does not reject a fresh client certificate (the server now checks client certificates).
 - Sessions whose TLS handshake does not finish within 60 s, or that are not carrying data 10 minutes after connecting (including an OAuth login never completed), are dropped even with no idle timeout; a malformed key_method is refused, and packets anyone can forge (wrong session, replay, bad HMAC) are logged at debug level instead of warn.

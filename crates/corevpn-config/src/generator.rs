@@ -223,9 +223,30 @@ impl GeneratedConfig {
             ));
         }
 
-        std::fs::write(&path, &self.ovpn_content)?;
+        write_private_file(&path, self.ovpn_content.as_bytes())?;
         Ok(path)
     }
+}
+
+/// Write a file only its owner can read (it holds a private key): created
+/// with mode 0600, and an existing file is restricted before it is written
+pub fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(content)?;
+    file.sync_all()
 }
 
 /// Initialize server PKI (CA, server cert, ta.key)
@@ -289,6 +310,20 @@ mod tests {
         assert!(dir.path().join("server.key").exists());
         assert!(dir.path().join("ta.key").exists());
         assert!(!ta_key.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_client_configs_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("alice.ovpn");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_file(&path, b"key material").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"key material");
     }
 
     #[test]

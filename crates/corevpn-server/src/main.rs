@@ -245,7 +245,9 @@ fn generate_client_config(
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(generated.filename()));
 
-    std::fs::write(&output_path, &generated.ovpn_content).context("Failed to write config file")?;
+    // Owner-only: the file holds the client's private key
+    corevpn_config::generator::write_private_file(&output_path, generated.ovpn_content.as_bytes())
+        .context("Failed to write config file")?;
 
     println!("Client configuration saved to: {:?}", output_path);
     println!("\nTo connect:");
