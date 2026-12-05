@@ -243,14 +243,25 @@ impl RevocationList {
     /// to the list, so a list lacking an entry (e.g. recreated after the
     /// file was lost) must not lift that revocation.
     pub fn merge(&mut self, other: &Self) {
+        // By name, so merging large lists stays linear
+        let mut positions: std::collections::HashMap<String, usize> = self
+            .revoked
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.name.clone(), i))
+            .collect();
         for entry in &other.revoked {
-            match self.revoked.iter_mut().find(|r| r.name == entry.name) {
-                Some(existing) => {
+            match positions.get(&entry.name) {
+                Some(&i) => {
+                    let existing = &mut self.revoked[i];
                     existing.revoked_through_generation = existing
                         .revoked_through_generation
                         .max(entry.revoked_through_generation);
                 }
-                None => self.revoked.push(entry.clone()),
+                None => {
+                    positions.insert(entry.name.clone(), self.revoked.len());
+                    self.revoked.push(entry.clone());
+                }
             }
         }
     }

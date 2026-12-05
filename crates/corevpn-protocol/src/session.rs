@@ -466,9 +466,13 @@ impl ProtocolSession {
                 Ok(ProcessedPacket::None)
             }
             OpCode::SoftResetV1 if ctrl.header.key_id == self.current_key_id => {
-                // A retry of the soft reset being handled: re-ACK it
+                // A retry of the soft reset being handled (already received,
+                // so below the next expected ID): re-ACK it. Any other ID
+                // would take the place of the control packet due there.
                 if let Some(packet_id) = ctrl.message_packet_id {
-                    let _ = self.reliable.receive(packet_id, Bytes::new())?;
+                    if packet_id < self.reliable.next_expected() {
+                        let _ = self.reliable.receive(packet_id, Bytes::new())?;
+                    }
                 }
                 Ok(ProcessedPacket::None)
             }
@@ -611,15 +615,17 @@ impl ProtocolSession {
 
     /// Maximum payload size for a single control channel packet.
     /// OpenVPN splits TLS data across multiple control packets to stay within
-    /// the link MTU. We use 1100 bytes to leave room for:
-    /// - 1 byte opcode + 8 bytes session_id + 1 byte ack_count
-    /// - up to ~12 bytes ACKs + remote_session_id
+    /// the link MTU. We use 1100 bytes to leave room for, at most:
+    /// - 1 byte opcode + 8 bytes session_id
+    /// - 32 bytes HMAC-SHA256 + 8 bytes packet_id and time (tls-auth)
+    /// - 1 byte ACK count + 4 bytes per ACK
+    ///   ([`ReliableTransport::MAX_ACKS_PER_PACKET`], 8) + 8 bytes
+    ///   remote_session_id
     /// - 4 bytes message_packet_id
-    /// - 20 bytes HMAC (if tls-auth)
-    /// - 8 bytes packet_id + timestamp (if tls-auth)
-    /// - 20 bytes IP header + 8 bytes UDP header
+    /// - 40 bytes IPv6 header (20 for IPv4) + 8 bytes UDP header
     ///
-    /// Total overhead ~82 bytes, so 1100 + 82 = 1182 < 1500 MTU
+    /// Overhead at most 94 + 48 bytes: 1100 + 142 = 1242 bytes, within
+    /// the 1280-byte IPv6 minimum MTU (see the test below)
     const MAX_CONTROL_PAYLOAD: usize = 1100;
 
     /// Most TLS data chunks that may wait for send-window room (about
@@ -1376,6 +1382,45 @@ mod tests {
             ProcessedPacket::None
         ));
         assert_eq!(server.current_key_id, KeyId(1));
+    }
+
+    #[test]
+    fn control_packets_fit_the_ipv6_minimum_mtu() {
+        let overhead = 1 + 8 // opcode, session ID
+            + 32 + 8 // tls-auth HMAC, packet ID and time
+            + 1 + 4 * ReliableTransport::MAX_ACKS_PER_PACKET + 8 // ACKs
+            + 4 // message packet ID
+            + 40 + 8; // IPv6, UDP
+        assert!(ProtocolSession::MAX_CONTROL_PAYLOAD + overhead <= 1280);
+    }
+
+    #[test]
+    fn a_soft_reset_cannot_take_a_control_packets_place() {
+        let (mut client, mut server) = established_pair();
+        let next = server.reliable.next_expected();
+        // The client's next control packet (a TLS record)...
+        let data = client
+            .create_control_packets(Bytes::from_static(&[0x17, 3, 3, 0, 2, 1, 2]))
+            .unwrap();
+        // ...and a soft reset on the current key forged with its ID
+        let mut forged = match Packet::parse(&data[0], false).unwrap() {
+            Packet::Control(ctrl) => ctrl,
+            _ => unreachable!(),
+        };
+        assert_eq!(forged.message_packet_id, Some(next));
+        forged.header.opcode = OpCode::SoftResetV1;
+        forged.payload = Bytes::new();
+        let forged = Packet::Control(forged).serialize().freeze();
+        server.process_packet(&forged).unwrap();
+        assert_eq!(
+            server.reliable.next_expected(),
+            next,
+            "the ID is still free"
+        );
+        assert!(matches!(
+            server.process_packet(&data[0]).unwrap(),
+            ProcessedPacket::TlsData(_)
+        ));
     }
 
     #[test]

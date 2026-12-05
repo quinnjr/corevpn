@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -72,6 +73,8 @@ struct Connection {
     control_framing: ControlFraming,
     /// The start of the client's key_method, while the rest is to come
     partial_key_method: Vec<u8>,
+    /// Counted in `VpnServer::admitted_sessions` (its TLS handshake started)
+    tls_admitted: bool,
     /// Negotiated cipher name (stored for deferred PUSH_REPLY)
     negotiated_cipher: Option<String>,
     /// Identity from the verified client certificate
@@ -115,6 +118,7 @@ impl Connection {
             data_cipher: None,
             control_framing: ControlFraming::default(),
             partial_key_method: Vec::new(),
+            tls_admitted: false,
             negotiated_cipher: None,
             cert_identity: None,
             closing: None,
@@ -290,15 +294,21 @@ impl FileRevocationCheck {
         let mut state = self.state.write();
         let mut enforced = state.1.clone();
         enforced.merge(&file);
+        // By name (linear, also for large lists)
+        let in_file = Self::index(&file);
         let missing = enforced
             .revoked
             .iter()
-            .filter(|e| !file.revoked.iter().any(|f| f.name == e.name))
+            .filter(|e| !in_file.contains_key(&e.name))
             .count();
         let lacking: Vec<&str> = enforced
             .revoked
             .iter()
-            .filter(|e| !file.is_revoked(&e.name, e.revoked_through_generation))
+            .filter(|e| {
+                in_file
+                    .get(&e.name)
+                    .is_none_or(|&through| through < e.revoked_through_generation)
+            })
             .map(|e| e.name.as_str())
             .collect();
         if !lacking.is_empty() {
@@ -366,6 +376,9 @@ pub struct VpnServer {
     anonymizer: Option<parking_lot::Mutex<Anonymizer>>,
     /// Pending OAuth authentications (state_token → peer info)
     pending_oauths: PendingOAuthMap,
+    /// Sessions whose TLS handshake was admitted (counted against
+    /// max_clients until removed: see `release_connection`)
+    admitted_sessions: std::sync::atomic::AtomicUsize,
     /// Sessions created recently, oldest first (creation time, address,
     /// connection ID): the candidates for eviction at the unconfirmed
     /// session limit. Entries for sessions since confirmed or removed are
@@ -394,6 +407,10 @@ impl VpnServer {
         }
         if let Some(successor) = &conn.successor {
             self.release_connection(successor);
+        }
+        // Under the `connections` lock, as admissions are: no race
+        if conn.tls_admitted && self.admitted_sessions.load(Ordering::Relaxed) > 0 {
+            self.admitted_sessions.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -474,6 +491,7 @@ impl VpnServer {
             anonymizer,
             pending_oauths: Arc::new(RwLock::new(HashMap::new())),
             recent_sessions: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            admitted_sessions: std::sync::atomic::AtomicUsize::new(0),
             recent_hard_resets: parking_lot::Mutex::new(HashMap::new()),
         })
     }
@@ -1681,12 +1699,14 @@ async fn handle_control_packet_locked(
         // A successor may take over its predecessor's VPN address if the
         // pool is full (the predecessor is replaced once it authenticates)
         let mut predecessor_address = None;
+        let mut is_successor = false;
         let conn = match connections.get_mut(&peer_addr) {
             Some(c) => {
                 let (main_id, main_address) = (c.connection_id, c.vpn_address);
                 let routed = c.route(session_id.as_ref());
                 if routed.connection_id != main_id {
                     predecessor_address = main_address;
+                    is_successor = true;
                 }
                 routed
             }
@@ -1795,6 +1815,25 @@ async fn handle_control_packet_locked(
                     } else {
                         debug!("  TLS record[{}]: too short ({} bytes)", i, rec.len());
                     }
+                }
+
+                // A session's TLS handshake starts only if the server has
+                // room (max_clients); a successor replaces a session, so it
+                // is not counted against the limit
+                if !conn.tls_admitted {
+                    let max = server.config.server.max_clients as usize;
+                    if !is_successor && server.admitted_sessions.load(Ordering::Relaxed) >= max {
+                        conn.closing = Some((Instant::now(), DisconnectReason::ServerDisconnect));
+                        refusal = Some(format!(
+                            "{} refused: the server is full (max_clients {})",
+                            peer_addr, max
+                        ));
+                        pending_packets.extend(conn.protocol.create_ack_packet());
+                        packets_to_send = pending_packets;
+                        break 'locked;
+                    }
+                    conn.tls_admitted = true;
+                    server.admitted_sessions.fetch_add(1, Ordering::Relaxed);
                 }
 
                 // Pass TLS records to TLS handler
@@ -4356,6 +4395,60 @@ mod revocation_tests {
                 return held;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn sessions_beyond_max_clients_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut server, ca) = pq_test_server(dir.path()).await;
+        server.config.server.max_clients = 1;
+        let first_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first = first_socket.local_addr().unwrap();
+        let (mut client, mut tls) = start_client(&server, &first_socket, first, &ca, None).await;
+        pump_handshake(&server, &first_socket, first, &mut client, &mut tls, false).await;
+        assert!(tls.is_handshake_complete());
+
+        // A second client gets no TLS handshake while the first is there
+        let second_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = second_socket.local_addr().unwrap();
+        let (mut client2, mut tls2) =
+            start_client(&server, &second_socket, second, &ca, None).await;
+        let response = next_datagram(&second_socket).await.unwrap();
+        client2.process_packet(&response).unwrap();
+        // Its ACK of our response confirms it, then its ClientHello
+        let mut packets: Vec<Bytes> = client2.create_ack_packet().into_iter().collect();
+        while let Some(out) = tls2.get_outgoing().unwrap() {
+            packets.extend(client2.create_control_packets(out).unwrap());
+        }
+        let mut results = Vec::new();
+        for packet in &packets {
+            results.push(handle_control_packet(&server, &second_socket, second, packet).await);
+        }
+        assert!(
+            results.iter().any(|r| r
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("server is full"))),
+            "{results:?}"
+        );
+        assert!(server.connections.read()[&second].closing.is_some());
+
+        // Once the first is gone, there is room again
+        let removed = remove_connections_where(&server, |c| c.peer_addr == first);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(server.admitted_sessions.load(Ordering::Relaxed), 0);
+        let third_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let third = third_socket.local_addr().unwrap();
+        let (mut client3, mut tls3) = start_client(&server, &third_socket, third, &ca, None).await;
+        pump_handshake(
+            &server,
+            &third_socket,
+            third,
+            &mut client3,
+            &mut tls3,
+            false,
+        )
+        .await;
+        assert!(tls3.is_handshake_complete());
     }
 
     #[tokio::test]
