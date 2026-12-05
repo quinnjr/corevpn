@@ -748,6 +748,7 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
                                 e.downcast_ref::<corevpn_protocol::ProtocolError>(),
                                 Some(
                                     corevpn_protocol::ProtocolError::InvalidSessionId
+                                        | corevpn_protocol::ProtocolError::UnknownOpcode(_)
                                         | corevpn_protocol::ProtocolError::ReplayDetected
                                         | corevpn_protocol::ProtocolError::CryptoError(_)
                                         | corevpn_protocol::ProtocolError::KeyNotAvailable(_)
@@ -1359,6 +1360,13 @@ async fn handle_control_packet(
                 return Ok(());
             }
         };
+
+        // A refused session starts no renegotiation: that would reset the
+        // reliable layer and discard the refusal still being delivered
+        if conn.closing.is_some() && matches!(OpCode::from_byte(data[0]), Ok(OpCode::SoftResetV1)) {
+            debug!("Ignoring soft reset from refused session {}", peer_addr);
+            return Ok(());
+        }
 
         // Process control packet
         let result = conn.protocol.process_packet(data)?;

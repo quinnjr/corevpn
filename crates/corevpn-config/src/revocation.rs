@@ -88,10 +88,11 @@ impl RevocationList {
 
     /// Take the exclusive lock (released when the returned file is dropped).
     ///
-    /// The lock file is shared by every user that manages the list (e.g.
-    /// root running `corevpn-server revoke` and the `corevpn` service), so
-    /// it is created world-writable, and opened read-only if write access is
-    /// denied anyway (flock does not need it on local filesystems).
+    /// The lock file is shared by the users that manage the list (root
+    /// running `corevpn-server revoke` and the `corevpn` service that owns
+    /// the list's directory): it gets the directory's owner and mode 0660,
+    /// and is only ever opened for writing, so other local users (who could
+    /// otherwise hold the lock and block every revocation) cannot open it.
     fn lock(path: &Path) -> Result<std::fs::File> {
         Self::lock_within(path, LOCK_TIMEOUT)
     }
@@ -106,24 +107,35 @@ impl RevocationList {
             Ok(created) => {
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let everyone = std::fs::Permissions::from_mode(0o666);
-                    if let Err(e) = created.set_permissions(everyone) {
-                        tracing::warn!("Cannot share {}: {e}", lock_path.display());
+                    use std::os::unix::fs::MetadataExt as _;
+                    let dir = lock_path
+                        .parent()
+                        .filter(|d| !d.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."));
+                    if let Ok(owner) = std::fs::metadata(dir) {
+                        // Only root can give it away; otherwise it is ours
+                        let _ = std::os::unix::fs::fchown(
+                            &created,
+                            Some(owner.uid()),
+                            Some(owner.gid()),
+                        );
                     }
                 }
                 created
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                match std::fs::OpenOptions::new().write(true).open(&lock_path) {
-                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                        std::fs::File::open(&lock_path)?
-                    }
-                    other => other?,
-                }
+                std::fs::OpenOptions::new().write(true).open(&lock_path)?
             }
             Err(e) => return Err(e.into()),
         };
+        #[cfg(unix)]
+        {
+            // Group-shared, never world-accessible (also tightens a lock
+            // file an earlier version created world-writable; only its
+            // owner or root can, which is fine)
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = lock.set_permissions(std::fs::Permissions::from_mode(0o660));
+        }
         // Bounded wait: a stuck holder (e.g. a stale NFS lock) must not hang
         // every config download and revocation forever
         let deadline = std::time::Instant::now() + timeout;
@@ -377,19 +389,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn lock_file_is_shared_between_users() {
+    fn lock_file_is_group_shared_but_not_world_accessible() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("revoked-clients.json");
         RevocationList::update(&path, |list| list.revoke("alice")).unwrap();
         let lock = path.with_extension("json.lock");
-        let mode = std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o666);
+        let mode = || std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o660);
 
-        // A lock file this user may only read (as if root created it
-        // before the sharing fix) still works
-        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // A world-writable lock file from an earlier version is tightened
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o666)).unwrap();
         RevocationList::update(&path, |list| list.revoke("bob")).unwrap();
+        assert_eq!(mode(), 0o660);
         assert_eq!(RevocationList::load(&path).unwrap().revoked.len(), 2);
     }
 

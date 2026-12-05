@@ -228,37 +228,72 @@ impl GeneratedConfig {
     }
 }
 
-/// Write a file only its owner can read (it holds a private key): created
-/// with mode 0600, and an existing file is restricted before it is written.
-/// The owner is the owner of the directory it is written to (e.g. the
-/// service user for the data directory, when `setup` runs as root), so the
-/// service can still read its keys; for a non-root caller that is a no-op.
+/// Write a file only its owner can read (it holds a private key), atomically.
+///
+/// The content goes to a new temporary file (mode 0600) in the same
+/// directory, which is fsynced and renamed over `path`: a symlink planted at
+/// `path` is replaced, never followed. The new file keeps the owner of the
+/// regular file it replaces, or else takes the directory's owner (e.g. the
+/// service user's data directory when `setup` runs as root), so the service
+/// can still read its keys. Only root can give a file away; for anyone else
+/// it simply stays theirs.
 pub fn write_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let temp = dir.join(format!(
+        ".{}.{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        nonce
+    ));
+
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
+    let mut file = options.open(&temp)?;
+    let written = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            let replaced = std::fs::symlink_metadata(path)
+                .ok()
+                .filter(|m| m.file_type().is_file());
+            if let Some(owner) = replaced.or_else(|| std::fs::metadata(dir).ok()) {
+                // Not permitted (or a no-op) unless root, which is fine
+                let _ = std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()));
+            }
+        }
+        file.write_all(content.as_ref())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        let dir = path
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        if let Ok(owner) = std::fs::metadata(dir) {
-            // Only root can give a file away; otherwise not permitted
-            // (or a no-op), which is fine
-            let _ = std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()));
+        // Make the rename durable
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
         }
     }
-    file.write_all(content.as_ref())?;
-    file.sync_all()
+    Ok(())
 }
 
 /// Initialize server PKI (CA, server cert, ta.key)
@@ -323,6 +358,28 @@ mod tests {
         assert!(dir.path().join("server.key").exists());
         assert!(dir.path().join("ta.key").exists());
         assert!(!ta_key.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_private_files_replace_symlinks_instead_of_following_them() {
+        let dir = tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        let link = dir.path().join("ca.key");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        write_private_file(&link, "key").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "key");
+        // No temporary files left behind
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[cfg(unix)]
