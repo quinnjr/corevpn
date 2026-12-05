@@ -217,7 +217,7 @@ async fn create_client(
     };
 
     // Load tls-auth key
-    let ta_key = std::fs::read_to_string(state.config.ta_key_path()).ok();
+    let ta_key = state.config.client_ta_key();
 
     // Generate config
     let config = (*state.config).clone();
@@ -283,7 +283,7 @@ async fn download_client_config(
         }
     };
 
-    let ta_key = std::fs::read_to_string(state.config.ta_key_path()).ok();
+    let ta_key = state.config.client_ta_key();
 
     let config = (*state.config).clone();
     let generator = ConfigGenerator::new(config, ca, ta_key);
@@ -423,7 +423,7 @@ async fn download_client_config_mobile(
         }
     };
 
-    let ta_key = std::fs::read_to_string(state.config.ta_key_path()).ok();
+    let ta_key = state.config.client_ta_key();
 
     let config = (*state.config).clone();
     let generator = ConfigGenerator::new(config, ca, ta_key);
@@ -513,7 +513,7 @@ async fn quick_generate_download(
         }
     };
 
-    let ta_key = std::fs::read_to_string(state.config.ta_key_path()).ok();
+    let ta_key = state.config.client_ta_key();
 
     let config = (*state.config).clone();
     let generator = ConfigGenerator::new(config, ca, ta_key);

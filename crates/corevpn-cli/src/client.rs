@@ -722,8 +722,14 @@ impl VpnClient {
                         Ok(n) => {
                             match session.encrypt_data(&tun_buf[..n]) {
                                 Ok(encrypted) => {
-                                    if let Err(e) = socket.send(&encrypted).await {
-                                        warn!("Failed to send encrypted data: {}", e);
+                                    match socket.send(&encrypted).await {
+                                        Err(e) if is_datagram_loss(&e) => {
+                                            debug!("Send lost ({}): server unreachable", e);
+                                        }
+                                        Err(e) => {
+                                            warn!("Failed to send encrypted data: {}", e);
+                                        }
+                                        Ok(_) => {}
                                     }
                                 }
                                 Err(e) => {
@@ -784,7 +790,7 @@ impl VpnClient {
                                 }
                             }
                         }
-                        Err(e) if recv_error_is_loss(&e) => {
+                        Err(e) if is_datagram_loss(&e) => {
                             // E.g. ICMP port unreachable while the server
                             // restarts: ping-restart decides if it is gone
                             debug!("UDP recv error (treated as loss): {}", e);
@@ -812,8 +818,14 @@ impl VpnClient {
                     // The OpenVPN keepalive ping
                     match session.encrypt_data(&corevpn_protocol::OPENVPN_PING_PAYLOAD) {
                         Ok(encrypted) => {
-                            if let Err(e) = socket.send(&encrypted).await {
-                                warn!("Failed to send ping: {}", e);
+                            match socket.send(&encrypted).await {
+                                Err(e) if is_datagram_loss(&e) => {
+                                    debug!("Ping lost ({}): server unreachable", e);
+                                }
+                                Err(e) => {
+                                    warn!("Failed to send ping: {}", e);
+                                }
+                                Ok(_) => {}
                             }
                         }
                         Err(e) => {
@@ -835,8 +847,8 @@ impl VpnClient {
 /// resend it until the phase deadline.
 async fn send_lossy(socket: &UdpSocket, packet: &[u8]) -> Result<()> {
     match socket.send(packet).await {
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-            debug!("Server port unreachable; retrying");
+        Err(e) if is_datagram_loss(&e) => {
+            debug!("Server unreachable ({}); retrying", e);
             Ok(())
         }
         result => result.map(drop).context("Failed to send to server"),
@@ -875,7 +887,7 @@ async fn recv_control(
         match tokio::time::timeout(wait, socket.recv(buf)).await {
             // An ICMP port unreachable (e.g. the server restarting): like a
             // lost packet, retried until the deadline
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            Ok(Err(e)) if is_datagram_loss(&e) => {
                 tokio::time::sleep(TICK.min(deadline.saturating_duration_since(now))).await;
             }
             Ok(received) => return received.context("Failed to receive from server"),
@@ -971,10 +983,17 @@ fn offered_data_ciphers(cipher: &str, data_ciphers: &[String]) -> Vec<String> {
     offered
 }
 
-/// Whether a receive error on the connected socket only reports a lost
-/// datagram (ICMP port unreachable), as during the handshake
-fn recv_error_is_loss(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::ConnectionRefused
+/// Whether a send or receive error on the connected socket only reports
+/// a lost datagram: an ICMP port, host or network unreachable (e.g. the
+/// server restarting, or a roam or route flap). The retransmit timers,
+/// phase deadlines or ping-restart decide whether the server is gone.
+fn is_datagram_loss(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+    )
 }
 
 /// The client's keepalive schedule from the pushed `ping` and
@@ -1017,8 +1036,14 @@ mod cipher_tests {
             .await
             .expect("an error is reported")
             .unwrap_err();
-        assert!(recv_error_is_loss(&err), "{err:?}");
-        assert!(!recv_error_is_loss(&std::io::Error::from(
+        assert!(is_datagram_loss(&err), "{err:?}");
+        assert!(is_datagram_loss(&std::io::Error::from(
+            std::io::ErrorKind::HostUnreachable
+        )));
+        assert!(is_datagram_loss(&std::io::Error::from(
+            std::io::ErrorKind::NetworkUnreachable
+        )));
+        assert!(!is_datagram_loss(&std::io::Error::from(
             std::io::ErrorKind::PermissionDenied
         )));
     }

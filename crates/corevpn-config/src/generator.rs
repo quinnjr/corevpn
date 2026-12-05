@@ -226,7 +226,9 @@ impl GeneratedConfig {
             ));
         }
 
-        write_private_file(&path, self.ovpn_content.as_bytes())?;
+        // Never over an existing file: different client names can share a
+        // file name, and that file holds another client's private key
+        write_new_private_file(&path, self.ovpn_content.as_bytes())?;
         Ok(path)
     }
 }
@@ -714,6 +716,41 @@ mod tests {
                 "{name:?}"
             );
         }
+    }
+
+    #[test]
+    fn saving_never_replaces_another_clients_config() {
+        let dir = tempdir().unwrap();
+        let (ca, ta_key) = initialize_pki(dir.path(), "vpn.example.com", "Test Org").unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.path().to_path_buf();
+        let generator = ConfigGenerator::new(config, ca, Some(ta_key));
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        // "a.b" and "a_b" share a file name
+        let first = generator.generate_client_config("a.b", None).unwrap();
+        let second = generator.generate_client_config("a_b", None).unwrap();
+        assert_eq!(first.filename(), second.filename());
+        let path = first.save(&out).unwrap();
+        assert!(second.save(&out).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            first.ovpn_content,
+            "kept"
+        );
+    }
+
+    #[test]
+    fn client_configs_carry_tls_auth_only_while_the_server_uses_it() {
+        let dir = tempdir().unwrap();
+        initialize_pki(dir.path(), "vpn.example.com", "Test Org").unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.path().to_path_buf();
+        assert!(config.ta_key_path().exists());
+        config.security.tls_auth = true;
+        assert!(config.client_ta_key().is_some());
+        config.security.tls_auth = false;
+        assert!(config.client_ta_key().is_none());
     }
 
     #[test]

@@ -264,7 +264,7 @@ fn generate_client_config(
     let ca = CertificateAuthority::from_pem(&ca_cert, &ca_key).context("Failed to load CA")?;
 
     // Load tls-auth key if exists
-    let ta_key = std::fs::read_to_string(config.ta_key_path()).ok();
+    let ta_key = config.client_ta_key();
 
     // Generate config
     let generator = ConfigGenerator::new(config.clone(), ca, ta_key);

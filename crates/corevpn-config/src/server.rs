@@ -1071,6 +1071,16 @@ impl ServerConfig {
         self.server.data_dir.join("ta.key")
     }
 
+    /// The tls-auth key to put in client configs: only while the server
+    /// uses tls-auth (`security.tls_auth`). A client wrapping its packets
+    /// in tls-auth cannot talk to a server that does not.
+    pub fn client_ta_key(&self) -> Option<String> {
+        if !self.security.tls_auth {
+            return None;
+        }
+        std::fs::read_to_string(self.ta_key_path()).ok()
+    }
+
     /// Get DH parameters path (for compatibility)
     pub fn dh_path(&self) -> PathBuf {
         self.server.data_dir.join("dh.pem")
