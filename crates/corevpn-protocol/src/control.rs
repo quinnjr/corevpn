@@ -484,7 +484,7 @@ impl KeyMethodV2 {
         offset += 32;
 
         // Options string (length-prefixed)
-        let options = Self::read_length_prefixed_string(data, &mut offset)?;
+        let options = Self::read_field(data, &mut offset)?;
 
         // Username, password and peer info (empty when unused)
         let mut field =
@@ -574,7 +574,7 @@ impl KeyMethodV2 {
         offset += 32;
 
         // Options string (length-prefixed)
-        let options = Self::read_length_prefixed_string(data, &mut offset)?;
+        let options = Self::read_field(data, &mut offset)?;
 
         Ok(Self {
             pre_master: [0u8; 48], // Not sent by server
@@ -585,29 +585,6 @@ impl KeyMethodV2 {
             password: None,
             peer_info: None,
         })
-    }
-
-    /// Read a length-prefixed string from the buffer
-    fn read_length_prefixed_string(data: &[u8], offset: &mut usize) -> Result<String> {
-        if *offset + 2 > data.len() {
-            return Err(ProtocolError::PacketTooShort {
-                expected: *offset + 2,
-                got: data.len(),
-            });
-        }
-        let len = u16::from_be_bytes([data[*offset], data[*offset + 1]]) as usize;
-        *offset += 2;
-        if *offset + len > data.len() {
-            return Err(ProtocolError::PacketTooShort {
-                expected: *offset + len,
-                got: data.len(),
-            });
-        }
-        let s = std::str::from_utf8(&data[*offset..*offset + len])
-            .map_err(|_| ProtocolError::InvalidPacket("invalid UTF-8 in key method v2".into()))?;
-        *offset += len;
-        // Trim trailing null bytes (OpenVPN often null-terminates strings)
-        Ok(s.trim_end_matches('\0').to_string())
     }
 
     /// Write a null-terminated string in OpenVPN's wire format:
@@ -738,6 +715,21 @@ mod tests {
         assert_eq!(parsed.username.as_deref(), Some("j\u{fffd}rg"));
         assert_eq!(parsed.password.as_deref(), Some("hunter2"));
         assert_eq!(parsed.peer_info, km.peer_info);
+    }
+
+    #[test]
+    fn non_utf8_options_do_not_refuse_the_key_method() {
+        let km = test_key_method(Some("user"), None);
+        let mut encoded = km.encode(false);
+        let at = encoded
+            .windows(15)
+            .position(|w| w == b"V4,dev-type tun")
+            .unwrap();
+        encoded[at + 3] = 0xe9;
+        let (parsed, used) = KeyMethodV2::parse_prefix(&encoded).unwrap();
+        assert_eq!(used, encoded.len());
+        assert_eq!(parsed.options, "V4,\u{fffd}ev-type tun");
+        assert_eq!(parsed.username.as_deref(), Some("user"));
     }
 
     #[test]

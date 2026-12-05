@@ -19,6 +19,9 @@ use tun::Device as TunDevice;
 
 use corevpn_protocol::OPENVPN_PING_PAYLOAD;
 
+/// How many client names a warning about lost revocations lists
+const LACKING_NAMES_SHOWN: usize = 20;
+
 use corevpn_config::{ConnectionLogMode, ServerConfig};
 use corevpn_core::{AddressPool, SessionManager};
 use corevpn_crypto::{CipherSuite, HmacAuth, parse_static_key};
@@ -309,15 +312,23 @@ impl FileRevocationCheck {
             .map(|e| e.name.as_str())
             .collect();
         if !lacking.is_empty() {
+            // A bounded sample: a lost large list must not make huge lines
+            let shown = lacking.len().min(LACKING_NAMES_SHOWN);
+            let more = if lacking.len() > shown {
+                format!(" and {} more", lacking.len() - shown)
+            } else {
+                String::new()
+            };
             warn!(
                 "Revocation list {} lacks revocations this server enforces ({} \
-                 missing, {} at an older generation: {}); they stay revoked until \
+                 missing, {} at an older generation: {}{}); they stay revoked until \
                  restart. If the file was lost or restored from a backup, revoke \
                  those clients again.",
                 self.path.display(),
                 missing,
                 lacking.len() - missing,
-                lacking.join(", ")
+                lacking[..shown].join(", "),
+                more
             );
         }
         let changed = enforced != state.1;
