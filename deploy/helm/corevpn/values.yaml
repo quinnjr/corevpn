@@ -105,7 +105,9 @@ security:
 # writable volume. Without it, revoking a client fails with an error.
 revocation:
   persistence:
-    # -- Create/mount a volume for the revoked-clients list
+    # -- Create/mount a volume for the revoked-clients list. A claim the
+    # chart creates is kept on `helm uninstall` (delete it by hand once the
+    # CA's certificates are gone too)
     enabled: false
     # -- Use an existing PersistentVolumeClaim instead of creating one
     existingClaim: ""

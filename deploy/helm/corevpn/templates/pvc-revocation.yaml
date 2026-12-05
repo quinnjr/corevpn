@@ -5,6 +5,10 @@ metadata:
   name: {{ include "corevpn.revocationClaimName" . }}
   labels:
     {{- include "corevpn.labels" . | nindent 4 }}
+  annotations:
+    # Revocations must outlive the release: the CA and the certificates it
+    # issued usually do (helm uninstall leaves this claim in place)
+    helm.sh/resource-policy: keep
 spec:
   accessModes:
     - {{ .Values.revocation.persistence.accessMode }}

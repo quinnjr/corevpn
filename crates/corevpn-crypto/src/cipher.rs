@@ -254,8 +254,6 @@ pub struct PacketCipher {
     tx_counter: u32,
     /// Replay protection window
     rx_window: ReplayWindow,
-    /// Debug: raw key bytes (first 8 only, for logging)
-    debug_key_prefix: [u8; 8],
 }
 
 /// Packet ID header size (4-byte counter, matching OpenVPN)
@@ -266,14 +264,11 @@ impl PacketCipher {
     #[inline]
     pub fn new(key: DataChannelKey) -> Self {
         let implicit_iv = *key.implicit_iv();
-        let mut debug_key_prefix = [0u8; 8];
-        debug_key_prefix.copy_from_slice(&key.key()[..8]);
         Self {
             cipher: key.cipher(),
             implicit_iv,
             tx_counter: 0,
             rx_window: ReplayWindow::new(),
-            debug_key_prefix,
         }
     }
 
@@ -403,8 +398,10 @@ impl PacketCipher {
         let pid_bytes: [u8; 4] = packet[..4].try_into().unwrap();
         let counter = u32::from_be_bytes(pid_bytes) as u64;
 
-        // Check replay
-        if !self.rx_window.check_and_update(counter) {
+        // Check replay; the window only moves once the packet authenticates
+        // (below), so a forged packet with a high ID cannot make the peer's
+        // real packets look like replays
+        if !self.rx_window.check(counter) {
             return Err(CryptoError::ReplayDetected);
         }
 
@@ -414,20 +411,6 @@ impl PacketCipher {
         let mut aad = Vec::with_capacity(ad_prefix.len() + PACKET_ID_SIZE);
         aad.extend_from_slice(ad_prefix);
         aad.extend_from_slice(&pid_bytes);
-
-        // Diagnostic logging for first 3 packets
-        if counter <= 3 {
-            eprintln!(
-                "[DECRYPT] packet_id={} key_prefix={:02x?} iv={:02x?}",
-                counter, &self.debug_key_prefix, &self.implicit_iv
-            );
-            eprintln!("[DECRYPT]   nonce={:02x?} aad={:02x?}", &nonce, &aad);
-            eprintln!(
-                "[DECRYPT]   packet[..20]={:02x?} total_len={}",
-                &packet[..std::cmp::min(20, packet.len())],
-                packet.len()
-            );
-        }
 
         // For tag-before (OpenVPN non-epoch): [pid(4)] [tag(16)] [ciphertext]
         let tag = &packet[PACKET_ID_SIZE..PACKET_ID_SIZE + CipherSuite::TAG_SIZE];
@@ -440,33 +423,12 @@ impl PacketCipher {
         let ct_tag_end = &packet[PACKET_ID_SIZE..];
 
         // Try tag-at-end first (OpenVPN 2.6+ default), then tag-before (legacy)
-        if let Ok(plaintext) = self.cipher.decrypt(&nonce, ct_tag_end, &aad) {
-            if counter <= 3 {
-                eprintln!(
-                    "[DECRYPT]   SUCCESS (tag-at-end) plaintext_len={}",
-                    plaintext.len()
-                );
-            }
-            return Ok(plaintext);
-        }
-
-        match self.cipher.decrypt(&nonce, &ct_tag_reordered, &aad) {
-            Ok(plaintext) => {
-                if counter <= 3 {
-                    eprintln!(
-                        "[DECRYPT]   SUCCESS (tag-before) plaintext_len={}",
-                        plaintext.len()
-                    );
-                }
-                Ok(plaintext)
-            }
-            Err(e) => {
-                if counter <= 3 {
-                    eprintln!("[DECRYPT]   FAILED both formats");
-                }
-                Err(e)
-            }
-        }
+        let plaintext = match self.cipher.decrypt(&nonce, ct_tag_end, &aad) {
+            Ok(plaintext) => plaintext,
+            Err(_) => self.cipher.decrypt(&nonce, &ct_tag_reordered, &aad)?,
+        };
+        self.rx_window.check_and_update(counter);
+        Ok(plaintext)
     }
 
     /// Get current TX counter (for debugging/stats)
@@ -505,6 +467,19 @@ impl ReplayWindow {
     /// Returns true if the packet should be processed, false if it's a replay
     /// or too old.
     #[inline]
+    /// Whether `packet_id` is new (not a replay, not too old), without
+    /// recording it
+    fn check(&self, packet_id: u64) -> bool {
+        if packet_id == 0 {
+            return false;
+        }
+        if packet_id > self.highest {
+            return true;
+        }
+        let diff = self.highest - packet_id;
+        diff < Self::WINDOW_SIZE && self.bitmap & (1u128 << diff) == 0
+    }
+
     fn check_and_update(&mut self, packet_id: u64) -> bool {
         // Packet ID 0 is invalid (counter starts at 1)
         if packet_id == 0 {
@@ -544,14 +519,6 @@ impl ReplayWindow {
             self.bitmap |= mask;
             true
         }
-    }
-
-    /// Reset the replay window (e.g., for key renegotiation)
-    #[allow(dead_code)]
-    #[inline]
-    pub fn reset(&mut self) {
-        self.highest = 0;
-        self.bitmap = 0;
     }
 }
 
@@ -619,6 +586,24 @@ mod tests {
 
         // Replay p3 - should fail
         assert!(decryptor.decrypt(&p3, ad).is_err());
+    }
+
+    #[test]
+    fn forged_packets_do_not_move_the_replay_window() {
+        let iv = [0x24u8; 12];
+        let key = DataChannelKey::new_with_iv([0x42u8; 32], iv, CipherSuite::ChaCha20Poly1305);
+        let mut encryptor = PacketCipher::new(key);
+        let key2 = DataChannelKey::new_with_iv([0x42u8; 32], iv, CipherSuite::ChaCha20Poly1305);
+        let mut decryptor = PacketCipher::new(key2);
+        let genuine = encryptor.encrypt(b"real", &[]).unwrap();
+
+        // A forged packet with a far-ahead ID fails authentication...
+        let mut forged = vec![0xff, 0xff, 0xff, 0x00];
+        forged.extend_from_slice(&[0u8; 32]);
+        assert!(decryptor.decrypt(&forged, &[]).is_err());
+        // ...and the genuine packet with a low ID is still accepted
+        assert_eq!(decryptor.decrypt(&genuine, &[]).unwrap(), b"real");
+        assert!(decryptor.decrypt(&genuine, &[]).is_err(), "replay");
     }
 
     #[test]

@@ -240,7 +240,11 @@ impl FileRevocationCheck {
         let mut state = self.state.write();
         let mut enforced = state.1.clone();
         enforced.merge(&file);
-        let missing = enforced.revoked.len() - file.revoked.len();
+        let missing = enforced
+            .revoked
+            .iter()
+            .filter(|e| !file.revoked.iter().any(|f| f.name == e.name))
+            .count();
         let lowered = enforced
             .revoked
             .iter()
@@ -1169,9 +1173,13 @@ async fn handle_hard_reset(
             _ => connections.insert(peer_addr, conn),
         }
     };
-    if let Some(old) = replaced {
+    if let Some(mut old) = replaced {
         server.release_connection(&old);
+        let successor = old.successor.take();
         log_disconnect(server, &old, DisconnectReason::ConnectionReset).await;
+        if let Some(successor) = successor {
+            log_disconnect(server, &successor, DisconnectReason::ConnectionReset).await;
+        }
     }
 
     Ok(())
@@ -1313,9 +1321,38 @@ async fn handle_control_packet(
                         && tls.is_handshake_complete()
                         && matches!(
                             conn.protocol.state(),
-                            ProtocolState::TlsHandshake | ProtocolState::KeyExchange
+                            ProtocolState::TlsHandshake
+                                | ProtocolState::KeyExchange
+                                | ProtocolState::Rekeying
                         );
                     if should_try_km {
+                        if conn.protocol.state() == ProtocolState::Rekeying {
+                            // A renegotiation must authenticate the same
+                            // client (its certificate was verified, and
+                            // checked for revocation, by the new handshake)
+                            let identity = tls
+                                .peer_certificates()
+                                .and_then(|certs| certs.into_iter().next())
+                                .and_then(|cert| {
+                                    corevpn_crypto::CertificateIdentity::from_der(&cert).ok()
+                                });
+                            let same_client =
+                                identity.as_ref().and_then(|id| id.common_name.as_ref())
+                                    == conn.username.as_ref();
+                            if !same_client {
+                                conn.closing =
+                                    Some((Instant::now(), DisconnectReason::AuthFailure));
+                                refusal = Some(format!(
+                                    "{} renegotiated as a different client ({:?})",
+                                    peer_addr,
+                                    identity.and_then(|id| id.common_name)
+                                ));
+                                pending_packets.extend(conn.protocol.create_ack_packet());
+                                packets_to_send = pending_packets;
+                                break 'locked;
+                            }
+                            conn.cert_identity = identity;
+                        }
                         if conn.protocol.state() == ProtocolState::TlsHandshake {
                             let tls_ver = tls.protocol_version().unwrap_or("unknown");
                             let tls_cs = tls.cipher_suite().unwrap_or("unknown");
@@ -1573,254 +1610,301 @@ async fn handle_control_packet(
                                             );
                                         }
 
-                                        // Allocate VPN IP (once per connection,
-                                        // or a repeated key exchange would leak
-                                        // the first one) and build push reply
-                                        let allocation = match conn.vpn_address {
-                                            Some(addr) => Ok(addr),
-                                            None => server.address_pool.allocate(),
-                                        };
-                                        match allocation {
-                                            Ok(vpn_addr) => {
-                                                let client_ip = vpn_addr
-                                                    .ipv4
-                                                    .map(|ip| ip.to_string())
-                                                    .unwrap_or_default();
-                                                let gateway_ip = server
-                                                    .address_pool
-                                                    .gateway_v4()
-                                                    .map(|ip| ip.to_string())
-                                                    .unwrap_or_else(|| "10.8.0.1".to_string());
-
-                                                // Compute subnet mask from config subnet (e.g., "10.8.0.0/24" -> "255.255.255.0")
-                                                let subnet_mask = server
-                                                    .config
-                                                    .network
-                                                    .subnet
-                                                    .parse::<ipnet::Ipv4Net>()
-                                                    .map(|net| net.netmask().to_string())
-                                                    .unwrap_or_else(|_| {
-                                                        "255.255.255.0".to_string()
-                                                    });
-
-                                                info!(
-                                                    "Assigned VPN IP {} to {} (gateway: {}, mask: {})",
-                                                    client_ip, peer_addr, gateway_ip, subnet_mask
+                                        if conn.protocol.state() == ProtocolState::Rekeying {
+                                            // A renegotiation only replaces the
+                                            // keys: no new address or PUSH_REPLY
+                                            conn.protocol.set_state(ProtocolState::Established);
+                                            info!(
+                                                "Renegotiated data channel keys with {}",
+                                                peer_addr
+                                            );
+                                            if server
+                                                .config
+                                                .logging
+                                                .connection_events
+                                                .renegotiations
+                                            {
+                                                log_events.push(
+                                                    ConnectionEventBuilder::with_id(
+                                                        conn.connection_id,
+                                                    )
+                                                    .renegotiation(peer_addr, true),
                                                 );
+                                            }
+                                        } else {
+                                            // Allocate VPN IP (once per connection,
+                                            // or a repeated key exchange would leak
+                                            // the first one) and build push reply
+                                            let allocation = match conn.vpn_address {
+                                                Some(addr) => Ok(addr),
+                                                None => server.address_pool.allocate(),
+                                            };
+                                            match allocation {
+                                                Ok(vpn_addr) => {
+                                                    let client_ip = vpn_addr
+                                                        .ipv4
+                                                        .map(|ip| ip.to_string())
+                                                        .unwrap_or_default();
+                                                    let gateway_ip = server
+                                                        .address_pool
+                                                        .gateway_v4()
+                                                        .map(|ip| ip.to_string())
+                                                        .unwrap_or_else(|| "10.8.0.1".to_string());
 
-                                                conn.vpn_address = Some(vpn_addr);
+                                                    // Compute subnet mask from config subnet (e.g., "10.8.0.0/24" -> "255.255.255.0")
+                                                    let subnet_mask = server
+                                                        .config
+                                                        .network
+                                                        .subnet
+                                                        .parse::<ipnet::Ipv4Net>()
+                                                        .map(|net| net.netmask().to_string())
+                                                        .unwrap_or_else(|_| {
+                                                            "255.255.255.0".to_string()
+                                                        });
 
-                                                // For topology subnet, ifconfig needs (client_ip, subnet_mask) not (client_ip, gateway_ip)
-                                                let mut push_reply = corevpn_protocol::PushReply {
-                                                    ifconfig: Some((
-                                                        client_ip.clone(),
-                                                        subnet_mask,
-                                                    )),
-                                                    topology: corevpn_protocol::Topology::Subnet,
-                                                    ..Default::default()
-                                                };
+                                                    info!(
+                                                        "Assigned VPN IP {} to {} (gateway: {}, mask: {})",
+                                                        client_ip,
+                                                        peer_addr,
+                                                        gateway_ip,
+                                                        subnet_mask
+                                                    );
 
-                                                // Add DNS from config
-                                                for dns in &server.config.network.dns {
-                                                    push_reply.dns.push(dns.clone());
-                                                }
+                                                    conn.vpn_address = Some(vpn_addr);
 
-                                                // Add redirect gateway if configured
-                                                push_reply.redirect_gateway =
-                                                    server.config.network.redirect_gateway;
-                                                if server.config.network.redirect_gateway {
-                                                    push_reply.route_gateway =
-                                                        Some(gateway_ip.clone());
-                                                }
+                                                    // For topology subnet, ifconfig needs (client_ip, subnet_mask) not (client_ip, gateway_ip)
+                                                    let mut push_reply =
+                                                        corevpn_protocol::PushReply {
+                                                            ifconfig: Some((
+                                                                client_ip.clone(),
+                                                                subnet_mask,
+                                                            )),
+                                                            topology:
+                                                                corevpn_protocol::Topology::Subnet,
+                                                            ..Default::default()
+                                                        };
 
-                                                // Add push_routes from config
-                                                for route_cidr in &server.config.network.push_routes
-                                                {
-                                                    if let Some((network, netmask)) =
-                                                        cidr_to_netmask(route_cidr)
+                                                    // Add DNS from config
+                                                    for dns in &server.config.network.dns {
+                                                        push_reply.dns.push(dns.clone());
+                                                    }
+
+                                                    // Add redirect gateway if configured
+                                                    push_reply.redirect_gateway =
+                                                        server.config.network.redirect_gateway;
+                                                    if server.config.network.redirect_gateway {
+                                                        push_reply.route_gateway =
+                                                            Some(gateway_ip.clone());
+                                                    }
+
+                                                    // Add push_routes from config
+                                                    for route_cidr in
+                                                        &server.config.network.push_routes
                                                     {
-                                                        push_reply.routes.push(
-                                                            corevpn_protocol::PushRoute::new(
-                                                                &network, &netmask,
-                                                            ),
+                                                        if let Some((network, netmask)) =
+                                                            cidr_to_netmask(route_cidr)
+                                                        {
+                                                            push_reply.routes.push(
+                                                                corevpn_protocol::PushRoute::new(
+                                                                    &network, &netmask,
+                                                                ),
+                                                            );
+                                                        } else {
+                                                            warn!(
+                                                                "Invalid push_route CIDR: {}",
+                                                                route_cidr
+                                                            );
+                                                        }
+                                                    }
+
+                                                    push_reply.ping = 10;
+                                                    push_reply.ping_restart = 60;
+
+                                                    // Push renegotiation interval from config
+                                                    push_reply.options.push(format!(
+                                                        "reneg-sec {}",
+                                                        server.config.security.reneg_sec
+                                                    ));
+
+                                                    // Push negotiated cipher for NCP
+                                                    push_reply.options.push(format!(
+                                                        "cipher {}",
+                                                        negotiated_cipher
+                                                    ));
+
+                                                    let reply_str = push_reply.encode();
+
+                                                    // Check if OAuth is enabled - defer PUSH_REPLY until auth completes
+                                                    let oauth_enabled = server
+                                                        .config
+                                                        .oauth
+                                                        .as_ref()
+                                                        .map(|o| o.enabled)
+                                                        .unwrap_or(false);
+
+                                                    if oauth_enabled {
+                                                        // Generate OAuth state token
+                                                        let state_token = format!(
+                                                            "{:032x}",
+                                                            rand::random::<u128>()
+                                                        );
+
+                                                        // Store pending push reply and state
+                                                        conn.pending_push_reply =
+                                                            Some(reply_str.clone());
+                                                        conn.oauth_state =
+                                                            Some(state_token.clone());
+                                                        conn.negotiated_cipher =
+                                                            Some(negotiated_cipher.clone());
+
+                                                        // Register in shared pending_oauths map
+                                                        {
+                                                            let mut pending =
+                                                                server.pending_oauths.write();
+                                                            pending.insert(
+                                                                state_token.clone(),
+                                                                PendingOAuth {
+                                                                    peer_addr,
+                                                                    created_at: Instant::now(),
+                                                                },
+                                                            );
+                                                        }
+
+                                                        // Build OAuth URL
+                                                        let oauth_base = build_oauth_base_url(
+                                                            server.config.oauth.as_ref().unwrap(),
+                                                            &server.config.server.public_host,
+                                                        );
+                                                        let auth_url = format!(
+                                                            "{}/auth/start?state={}",
+                                                            oauth_base, state_token
+                                                        );
+
+                                                        // Send AUTH_PENDING and WEB_AUTH as separate control channel messages.
+                                                        // AUTH_PENDING extends the handshake timeout; the URL is delivered
+                                                        // via INFO_PRE so standard clients (Tunnelblick, OpenVPN Connect)
+                                                        // recognise it and open the browser.
+                                                        let auth_pending =
+                                                            "AUTH_PENDING,timeout 120\0";
+                                                        debug!(
+                                                            "Sending AUTH_PENDING to {}",
+                                                            peer_addr
+                                                        );
+                                                        if let Err(e) = tls.write_plaintext(
+                                                            auth_pending.as_bytes(),
+                                                        ) {
+                                                            warn!(
+                                                                "Failed to send AUTH_PENDING to {}: {}",
+                                                                peer_addr, e
+                                                            );
+                                                        }
+
+                                                        let web_auth = format!(
+                                                            "INFO_PRE,WEB_AUTH::{}\0",
+                                                            auth_url
+                                                        );
+                                                        debug!(
+                                                            "Sending WEB_AUTH URL to {}: {}",
+                                                            peer_addr, auth_url
+                                                        );
+                                                        if let Err(e) =
+                                                            tls.write_plaintext(web_auth.as_bytes())
+                                                        {
+                                                            warn!(
+                                                                "Failed to send WEB_AUTH to {}: {}",
+                                                                peer_addr, e
+                                                            );
+                                                        }
+
+                                                        // Flush TLS outgoing data for AUTH_PENDING + WEB_AUTH
+                                                        while tls.wants_write() {
+                                                            if let Some(tls_out) =
+                                                                tls.get_outgoing().map_err(|e| {
+                                                                    anyhow::anyhow!(
+                                                                        "TLS outgoing failed: {}",
+                                                                        e
+                                                                    )
+                                                                })?
+                                                            {
+                                                                let ctrl_packets = conn
+                                                                    .protocol
+                                                                    .create_control_packets(
+                                                                        tls_out,
+                                                                    )?;
+                                                                pending_packets
+                                                                    .extend(ctrl_packets);
+                                                            } else {
+                                                                break;
+                                                            }
+                                                        }
+
+                                                        info!(
+                                                            "Waiting for OAuth authentication from {} (state: {})",
+                                                            peer_addr, state_token
                                                         );
                                                     } else {
-                                                        warn!(
-                                                            "Invalid push_route CIDR: {}",
-                                                            route_cidr
+                                                        // No OAuth - send PUSH_REPLY immediately
+                                                        debug!(
+                                                            "Sending PUSH_REPLY to {}",
+                                                            peer_addr
                                                         );
-                                                    }
-                                                }
-
-                                                push_reply.ping = 10;
-                                                push_reply.ping_restart = 60;
-
-                                                // Push renegotiation interval from config
-                                                push_reply.options.push(format!(
-                                                    "reneg-sec {}",
-                                                    server.config.security.reneg_sec
-                                                ));
-
-                                                // Push negotiated cipher for NCP
-                                                push_reply
-                                                    .options
-                                                    .push(format!("cipher {}", negotiated_cipher));
-
-                                                let reply_str = push_reply.encode();
-
-                                                // Check if OAuth is enabled - defer PUSH_REPLY until auth completes
-                                                let oauth_enabled = server
-                                                    .config
-                                                    .oauth
-                                                    .as_ref()
-                                                    .map(|o| o.enabled)
-                                                    .unwrap_or(false);
-
-                                                if oauth_enabled {
-                                                    // Generate OAuth state token
-                                                    let state_token =
-                                                        format!("{:032x}", rand::random::<u128>());
-
-                                                    // Store pending push reply and state
-                                                    conn.pending_push_reply =
-                                                        Some(reply_str.clone());
-                                                    conn.oauth_state = Some(state_token.clone());
-                                                    conn.negotiated_cipher =
-                                                        Some(negotiated_cipher.clone());
-
-                                                    // Register in shared pending_oauths map
-                                                    {
-                                                        let mut pending =
-                                                            server.pending_oauths.write();
-                                                        pending.insert(
-                                                            state_token.clone(),
-                                                            PendingOAuth {
-                                                                peer_addr,
-                                                                created_at: Instant::now(),
-                                                            },
-                                                        );
-                                                    }
-
-                                                    // Build OAuth URL
-                                                    let oauth_base = build_oauth_base_url(
-                                                        server.config.oauth.as_ref().unwrap(),
-                                                        &server.config.server.public_host,
-                                                    );
-                                                    let auth_url = format!(
-                                                        "{}/auth/start?state={}",
-                                                        oauth_base, state_token
-                                                    );
-
-                                                    // Send AUTH_PENDING and WEB_AUTH as separate control channel messages.
-                                                    // AUTH_PENDING extends the handshake timeout; the URL is delivered
-                                                    // via INFO_PRE so standard clients (Tunnelblick, OpenVPN Connect)
-                                                    // recognise it and open the browser.
-                                                    let auth_pending = "AUTH_PENDING,timeout 120\0";
-                                                    debug!("Sending AUTH_PENDING to {}", peer_addr);
-                                                    if let Err(e) =
-                                                        tls.write_plaintext(auth_pending.as_bytes())
-                                                    {
-                                                        warn!(
-                                                            "Failed to send AUTH_PENDING to {}: {}",
-                                                            peer_addr, e
-                                                        );
-                                                    }
-
-                                                    let web_auth = format!(
-                                                        "INFO_PRE,WEB_AUTH::{}\0",
-                                                        auth_url
-                                                    );
-                                                    debug!(
-                                                        "Sending WEB_AUTH URL to {}: {}",
-                                                        peer_addr, auth_url
-                                                    );
-                                                    if let Err(e) =
-                                                        tls.write_plaintext(web_auth.as_bytes())
-                                                    {
-                                                        warn!(
-                                                            "Failed to send WEB_AUTH to {}: {}",
-                                                            peer_addr, e
-                                                        );
-                                                    }
-
-                                                    // Flush TLS outgoing data for AUTH_PENDING + WEB_AUTH
-                                                    while tls.wants_write() {
-                                                        if let Some(tls_out) =
-                                                            tls.get_outgoing().map_err(|e| {
-                                                                anyhow::anyhow!(
-                                                                    "TLS outgoing failed: {}",
-                                                                    e
-                                                                )
-                                                            })?
+                                                        let reply_bytes =
+                                                            format!("{}\0", reply_str);
+                                                        if let Err(e) = tls
+                                                            .write_plaintext(reply_bytes.as_bytes())
                                                         {
-                                                            let ctrl_packets = conn
-                                                                .protocol
-                                                                .create_control_packets(tls_out)?;
-                                                            pending_packets.extend(ctrl_packets);
-                                                        } else {
-                                                            break;
-                                                        }
-                                                    }
-
-                                                    info!(
-                                                        "Waiting for OAuth authentication from {} (state: {})",
-                                                        peer_addr, state_token
-                                                    );
-                                                } else {
-                                                    // No OAuth - send PUSH_REPLY immediately
-                                                    debug!("Sending PUSH_REPLY to {}", peer_addr);
-                                                    let reply_bytes = format!("{}\0", reply_str);
-                                                    if let Err(e) =
-                                                        tls.write_plaintext(reply_bytes.as_bytes())
-                                                    {
-                                                        warn!(
-                                                            "Failed to send PUSH_REPLY to {}: {}",
-                                                            peer_addr, e
-                                                        );
-                                                    }
-
-                                                    // Store PUSH_REPLY so we can resend on PUSH_REQUEST
-                                                    // (standard OpenVPN clients like Tunnelblick send
-                                                    // PUSH_REQUEST and expect PUSH_REPLY in response)
-                                                    conn.pending_push_reply = Some(reply_str);
-
-                                                    // Flush TLS outgoing data for push reply
-                                                    while tls.wants_write() {
-                                                        if let Some(tls_out) =
-                                                            tls.get_outgoing().map_err(|e| {
-                                                                anyhow::anyhow!(
-                                                                    "TLS outgoing failed: {}",
-                                                                    e
-                                                                )
-                                                            })?
-                                                        {
-                                                            debug!(
-                                                                "Sending {} bytes of push reply TLS data to {}",
-                                                                tls_out.len(),
-                                                                peer_addr
+                                                            warn!(
+                                                                "Failed to send PUSH_REPLY to {}: {}",
+                                                                peer_addr, e
                                                             );
-                                                            let ctrl_packets = conn
-                                                                .protocol
-                                                                .create_control_packets(tls_out)?;
-                                                            pending_packets.extend(ctrl_packets);
-                                                        } else {
-                                                            break;
                                                         }
-                                                    }
 
-                                                    conn.protocol
-                                                        .set_state(ProtocolState::Established);
-                                                    info!(
-                                                        "VPN session established with {} (IP: {})",
-                                                        peer_addr, client_ip
+                                                        // Store PUSH_REPLY so we can resend on PUSH_REQUEST
+                                                        // (standard OpenVPN clients like Tunnelblick send
+                                                        // PUSH_REQUEST and expect PUSH_REPLY in response)
+                                                        conn.pending_push_reply = Some(reply_str);
+
+                                                        // Flush TLS outgoing data for push reply
+                                                        while tls.wants_write() {
+                                                            if let Some(tls_out) =
+                                                                tls.get_outgoing().map_err(|e| {
+                                                                    anyhow::anyhow!(
+                                                                        "TLS outgoing failed: {}",
+                                                                        e
+                                                                    )
+                                                                })?
+                                                            {
+                                                                debug!(
+                                                                    "Sending {} bytes of push reply TLS data to {}",
+                                                                    tls_out.len(),
+                                                                    peer_addr
+                                                                );
+                                                                let ctrl_packets = conn
+                                                                    .protocol
+                                                                    .create_control_packets(
+                                                                        tls_out,
+                                                                    )?;
+                                                                pending_packets
+                                                                    .extend(ctrl_packets);
+                                                            } else {
+                                                                break;
+                                                            }
+                                                        }
+
+                                                        conn.protocol
+                                                            .set_state(ProtocolState::Established);
+                                                        info!(
+                                                            "VPN session established with {} (IP: {})",
+                                                            peer_addr, client_ip
+                                                        );
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    warn!(
+                                                        "Failed to allocate VPN IP for {}: {}",
+                                                        peer_addr, e
                                                     );
                                                 }
-                                            }
-                                            Err(e) => {
-                                                warn!(
-                                                    "Failed to allocate VPN IP for {}: {}",
-                                                    peer_addr, e
-                                                );
                                             }
                                         }
                                     }
@@ -1929,14 +2013,15 @@ async fn handle_control_packet(
             }
             ProcessedPacket::SoftReset => {
                 info!("Key renegotiation from {}", peer_addr);
-
-                // Log renegotiation if configured
-                if server.config.logging.connection_events.renegotiations {
-                    log_events.push(
-                        ConnectionEventBuilder::with_id(conn.connection_id)
-                            .renegotiation(peer_addr, true),
+                // A new TLS session for the new key (the client
+                // authenticates again); answer with our soft reset
+                if let Some(ref tls_config) = server.tls_config {
+                    conn.tls = Some(
+                        TlsHandler::new(tls_config.clone())
+                            .map_err(|e| anyhow::anyhow!("TLS init failed: {}", e))?,
                     );
                 }
+                pending_packets.push(conn.protocol.create_soft_reset_response()?);
             }
             ProcessedPacket::None => {
                 // ACK or no action needed
@@ -1969,9 +2054,13 @@ async fn handle_control_packet(
         server.log_event(event).await;
     }
 
-    // Now send all collected packets without holding the lock
+    // Now send all collected packets without holding the lock. A failed
+    // send is logged, not returned: promotion and refusal reporting below
+    // must still run (the packets are retransmitted)
     for packet in packets_to_send {
-        socket.send_to(&packet, peer_addr).await?;
+        if let Err(e) = socket.send_to(&packet, peer_addr).await {
+            debug!("Control send to {} failed: {}", peer_addr, e);
+        }
     }
 
     promote_successor(server, peer_addr, candidate).await;
@@ -2004,7 +2093,11 @@ async fn handle_data_packet(
         };
 
         // Only process data if established
-        if conn.protocol.state() != ProtocolState::Established {
+        // (Renegotiation keeps the current key working)
+        if !matches!(
+            conn.protocol.state(),
+            ProtocolState::Established | ProtocolState::Rekeying
+        ) {
             debug!("Data packet before established from {}", peer_addr);
             return Ok(());
         }
