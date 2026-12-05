@@ -126,10 +126,25 @@ impl RevocationList {
                 created
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                std::fs::OpenOptions::new().write(true).open(&lock_path)?
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true);
+                // Never through a symlink: root (e.g. `corevpn-server revoke`)
+                // would lock and chmod whatever a planted link points to
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    options.custom_flags(libc::O_NOFOLLOW);
+                }
+                options.open(&lock_path)?
             }
             Err(e) => return Err(e.into()),
         };
+        if !lock.metadata()?.file_type().is_file() {
+            return Err(ConfigError::ValidationError(format!(
+                "{} is not a regular file",
+                lock_path.display()
+            )));
+        }
         #[cfg(unix)]
         {
             // Group-shared, never world-accessible (also tightens a lock
@@ -398,6 +413,22 @@ mod tests {
             "{err}"
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_lock_file_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "x").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        std::os::unix::fs::symlink(&victim, path.with_extension("json.lock")).unwrap();
+
+        assert!(RevocationList::update(&path, |list| list.revoke("alice")).is_err());
+        let mode = std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
     }
 
     #[cfg(unix)]

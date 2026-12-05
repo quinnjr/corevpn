@@ -2156,13 +2156,19 @@ async fn handle_control_packet(
                         let mut plaintext = Vec::new();
                         let mut buf = vec![0u8; 4096];
                         loop {
-                            let n = tls
-                                .read_plaintext(&mut buf)
-                                .map_err(|e| anyhow::anyhow!("TLS read failed: {}", e))?;
-                            if n == 0 {
-                                break;
+                            match tls.read_plaintext(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => plaintext.extend_from_slice(&buf[..n]),
+                                Err(e) => {
+                                    // Held-back TLS bytes failed to process:
+                                    // refuse like any TLS failure, still
+                                    // sending this batch's ACKs and alert
+                                    conn.closing =
+                                        Some((Instant::now(), DisconnectReason::ProtocolError));
+                                    refusal = Some(format!("TLS processing failed: {}", e));
+                                    break;
+                                }
                             }
-                            plaintext.extend_from_slice(&buf[..n]);
                         }
                         let mut push_requested = false;
                         for message in plaintext.split(|&b| b == 0) {
@@ -2588,7 +2594,7 @@ fn set_resource_limits() -> Result<()> {
 
 /// Drop privileges after binding privileged ports
 fn drop_privileges(config: &ServerConfig) -> Result<()> {
-    use nix::unistd::{Gid, Uid, getuid, setgid, setuid};
+    use nix::unistd::{Gid, Uid, getuid, setgid, setgroups, setuid};
     use std::os::unix::fs::MetadataExt;
 
     // Only drop if running as root
@@ -2639,7 +2645,9 @@ fn drop_privileges(config: &ServerConfig) -> Result<()> {
         });
 
     if let (Some(uid), Some(gid)) = (target_uid, target_gid) {
-        // Set group first, then user
+        // Drop root's supplementary groups (e.g. 0, disk, adm), then set
+        // the group, then the user
+        setgroups(&[gid])?;
         setgid(gid)?;
         setuid(uid)?;
         info!("Dropped privileges to UID {} GID {}", uid, gid);

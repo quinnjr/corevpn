@@ -22,6 +22,7 @@ homepage = "https://quinnjr.github.io/corevpn/"
 authors = ["Joseph R. Quinn <quinn.josephr@protonmail.com>"]
 
 [workspace.dependencies]
+libc = "0.2"
 # Internal crates - version required for publishing, path for local development
 corevpn-crypto = { version = "0.6.0", path = "crates/corevpn-crypto" }
 corevpn-core = { version = "0.6.0", path = "crates/corevpn-core" }

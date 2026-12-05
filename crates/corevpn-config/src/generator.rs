@@ -228,29 +228,68 @@ impl GeneratedConfig {
     }
 }
 
-/// Write a file only its owner can read (it holds a private key), atomically
-/// (a device or pipe such as `/dev/stdout` is simply written to).
-///
-/// The content goes to a new temporary file (mode 0600) in the same
-/// directory, which is fsynced and renamed over `path`: a symlink planted at
-/// `path` is replaced, never followed. The new file keeps the owner of the
-/// regular file it replaces, or else takes the directory's owner (e.g. the
-/// service user's data directory when `setup` runs as root), so the service
-/// can still read its keys. Only root can give a file away; for anyone else
-/// it simply stays theirs.
+/// Write a file only its owner can read (it holds a private key); see
+/// [`write_file_atomically`].
 pub fn write_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    use std::io::Write;
-    // A device, FIFO or socket, or anything under /dev or /proc (e.g.
-    // `--output /dev/stdout`, whatever stdout is redirected to), is written
-    // through, not replaced: the path is not a file of ours to keep private
-    let special = path.starts_with("/dev") || path.starts_with("/proc");
-    let not_a_file = std::fs::metadata(path)
-        .map(|m| !m.file_type().is_file() && !m.file_type().is_dir())
-        .unwrap_or(false);
-    if special || not_a_file {
-        let mut out = std::fs::OpenOptions::new().write(true).open(path)?;
-        return out.write_all(content.as_ref());
+    write_file_atomically(path, content.as_ref(), 0o600)
+}
+
+/// Write a world-readable file (e.g. a certificate); see
+/// [`write_file_atomically`].
+pub fn write_public_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    write_file_atomically(path, content.as_ref(), 0o644)
+}
+
+/// Standard output or error, or an inherited descriptor, named as a path
+/// (`/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/proc/self/fd/N`)
+fn is_stream_path(path: &Path) -> bool {
+    if path == Path::new("/dev/stdout") || path == Path::new("/dev/stderr") {
+        return true;
     }
+    let numbered = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    numbered
+        && matches!(
+            path.parent().and_then(Path::to_str),
+            Some("/dev/fd" | "/proc/self/fd")
+        )
+}
+
+/// Write `content` to `path` atomically with the given mode.
+///
+/// The content goes to a new temporary file in the same directory, which is
+/// fsynced and renamed over `path`: a symlink planted at `path` is replaced,
+/// never followed. The new file keeps the owner of the regular file it
+/// replaces, or else takes the directory's owner (e.g. the service user's
+/// data directory when `setup` runs as root), so the service can still read
+/// its keys. Only root can give a file away; for anyone else it simply stays
+/// theirs.
+///
+/// Only a path that is itself a device, FIFO or socket (not a symlink to
+/// one), or names standard output/error or an inherited descriptor (e.g.
+/// `--output /dev/stdout`), is written through instead.
+fn write_file_atomically(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    let device = {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::symlink_metadata(path).is_ok_and(|m| {
+            let kind = m.file_type();
+            kind.is_char_device() || kind.is_fifo() || kind.is_socket()
+        })
+    };
+    #[cfg(not(unix))]
+    let device = false;
+    if device || is_stream_path(path) {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+        return out.write_all(content);
+    }
+
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -274,14 +313,14 @@ pub fn write_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Re
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(mode);
     }
     let mut file = options.open(&temp)?;
     let written = (|| -> std::io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
             let replaced = std::fs::symlink_metadata(path)
                 .ok()
                 .filter(|m| m.file_type().is_file());
@@ -290,7 +329,7 @@ pub fn write_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Re
                 let _ = std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()));
             }
         }
-        file.write_all(content.as_ref())?;
+        file.write_all(content)?;
         file.sync_all()?;
         std::fs::rename(&temp, path)
     })();
@@ -328,7 +367,7 @@ pub fn initialize_pki(
     .map_err(|e| ConfigError::ValidationError(e.to_string()))?;
 
     // Save CA cert and key
-    fs::write(data_dir.join("ca.crt"), ca.certificate_pem())?;
+    write_public_file(&data_dir.join("ca.crt"), ca.certificate_pem())?;
     // Private keys (and the tls-auth key) are readable by their owner only
     write_private_file(&data_dir.join("ca.key"), ca.private_key_pem())?;
 
@@ -343,7 +382,7 @@ pub fn initialize_pki(
         .map_err(|e| ConfigError::ValidationError(e.to_string()))?;
 
     // Save server cert and key
-    fs::write(data_dir.join("server.crt"), &server_cert.cert_pem)?;
+    write_public_file(&data_dir.join("server.crt"), &server_cert.cert_pem)?;
     write_private_file(&data_dir.join("server.key"), &server_cert.key_pem)?;
 
     // Generate tls-auth key
@@ -416,6 +455,24 @@ mod tests {
         write_private_file(Path::new(&fd_path), "key").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "key");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlinks_to_devices_are_replaced_not_followed() {
+        let dir = tempdir().unwrap();
+        // e.g. a link planted in a shared directory, pointing at a device
+        // or a FIFO its owner reads from
+        let link = dir.path().join("alice.ovpn");
+        std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+        write_private_file(&link, "key").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "key");
     }
 
     #[cfg(unix)]

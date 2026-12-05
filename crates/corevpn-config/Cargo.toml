@@ -13,6 +13,7 @@ categories = ["config", "network-programming"]
 readme = "README.md"
 
 [dependencies]
+libc = { workspace = true }
 corevpn-crypto = { workspace = true }
 
 # Serialization
