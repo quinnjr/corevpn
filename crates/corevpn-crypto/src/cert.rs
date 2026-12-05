@@ -81,6 +81,16 @@ impl CertificateAuthority {
     pub fn from_pem(cert_pem: &str, key_pem: &str) -> Result<Self> {
         let key = CaSigningKey::from_pem(key_pem)?;
 
+        // Only keys whose signatures the TLS layer accepts: certificates
+        // from e.g. an ECDSA or RSA CA could never connect
+        if !key.is_post_quantum() && rcgen::PublicKeyData::algorithm(&key) != &rcgen::PKCS_ED25519 {
+            return Err(CryptoError::CertificateError(
+                "unsupported CA key: CoreVPN accepts ML-DSA (or, during migration, Ed25519) \
+                 CAs only; create a new CA with `corevpn-server setup`"
+                    .into(),
+            ));
+        }
+
         // The key must be the certificate's: a mismatched pair (e.g. restored
         // from different backups) would issue certificates nothing verifies
         let der = pem::parse(cert_pem).map_err(|e| {

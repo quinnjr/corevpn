@@ -17,7 +17,6 @@ corevpn-crypto = { workspace = true }
 corevpn-core = { workspace = true }
 
 # Async
-tokio = { workspace = true }
 
 # TLS
 rustls = { workspace = true }

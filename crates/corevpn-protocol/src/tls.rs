@@ -1268,6 +1268,48 @@ mod tests {
     }
 
     fn classical_ca(alg: &'static rcgen::SignatureAlgorithm) -> CertificateAuthority {
+        let (cert, key) = classical_ca_pem(alg);
+        CertificateAuthority::from_pem(&cert, &key).unwrap()
+    }
+
+    /// A PKI whose CA has a classical key, built directly with rcgen (as
+    /// CertificateAuthority refuses such a key), issuing ML-DSA leaves
+    fn classical_ca_unchecked(alg: &'static rcgen::SignatureAlgorithm) -> Pki {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair, KeyUsagePurpose,
+        };
+        let ca_key = KeyPair::generate_for(alg).unwrap();
+        let mut ca_params = CertificateParams::new(vec![]).unwrap();
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "Legacy CA");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, ca_key);
+        let leaf = |name: &str, purpose: ExtendedKeyUsagePurpose| {
+            let key = KeyPair::generate_for(corevpn_crypto::ISSUANCE_ALGORITHM).unwrap();
+            let mut params = CertificateParams::new(vec![name.to_string()]).unwrap();
+            params.distinguished_name.push(DnType::CommonName, name);
+            params.extended_key_usages = vec![purpose];
+            let cert = params.signed_by(&key, &issuer).unwrap();
+            (
+                vec![cert.der().clone()],
+                PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+            )
+        };
+        Pki {
+            ca: vec![ca_cert.der().clone()],
+            server: leaf("vpn.example.com", ExtendedKeyUsagePurpose::ServerAuth),
+            client: leaf("alice", ExtendedKeyUsagePurpose::ClientAuth),
+        }
+    }
+
+    fn classical_ca_pem(alg: &'static rcgen::SignatureAlgorithm) -> (String, String) {
         use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
         let key = KeyPair::generate_for(alg).unwrap();
         let mut params = CertificateParams::new(vec![]).unwrap();
@@ -1280,7 +1322,7 @@ mod tests {
             KeyUsagePurpose::DigitalSignature,
         ];
         let cert = params.self_signed(&key).unwrap();
-        CertificateAuthority::from_pem(&cert.pem(), &key.serialize_pem()).unwrap()
+        (cert.pem(), key.serialize_pem())
     }
 
     #[test]
@@ -1291,7 +1333,20 @@ mod tests {
 
     #[test]
     fn ecdsa_ca_is_refused() {
-        let pki = pki_from(&classical_ca(&rcgen::PKCS_ECDSA_P256_SHA256));
+        // Refused when loaded, so it never issues certificates that TLS
+        // (which accepts only ML-DSA and Ed25519 signatures) would refuse
+        let (cert, key) = classical_ca_pem(&rcgen::PKCS_ECDSA_P256_SHA256);
+        let Err(err) = CertificateAuthority::from_pem(&cert, &key) else {
+            panic!("an ECDSA CA was accepted");
+        };
+        assert!(err.to_string().contains("unsupported CA key"), "{err}");
+    }
+
+    #[test]
+    fn ecdsa_signed_chains_are_refused() {
+        // An ECDSA CA (built directly, as from_pem refuses it) signing an
+        // ML-DSA leaf: the chain signature is refused
+        let pki = classical_ca_unchecked(&rcgen::PKCS_ECDSA_P256_SHA256);
         let err = handshake(client_config(&pki), server_config(&pki)).unwrap_err();
         // ML-DSA leaf signed by an ECDSA CA: the chain signature is refused.
         assert!(

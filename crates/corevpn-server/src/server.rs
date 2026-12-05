@@ -510,7 +510,14 @@ impl VpnServer {
 
     /// Get cipher suite from config
     fn get_cipher_suite(&self) -> CipherSuite {
-        if self.config.security.cipher.contains("chacha") {
+        // (case-insensitive, as ServerConfig::validate accepts it)
+        if self
+            .config
+            .security
+            .cipher
+            .to_ascii_lowercase()
+            .contains("chacha")
+        {
             CipherSuite::ChaCha20Poly1305
         } else {
             CipherSuite::Aes256Gcm
@@ -1430,15 +1437,16 @@ async fn handle_control_packet(
                         peer_addr
                     );
                     if let Err(e) = tls.process_tls_records(records) {
-                        error!(
-                            "TLS processing failed for {}: {} -- this may indicate a tls-auth mismatch or certificate issue (e.g. revoked)",
-                            peer_addr, e
-                        );
+                        // Logged once, as the refusal below (client-driven:
+                        // e.g. a revoked certificate, so not at error level)
                         // rustls queued an alert (e.g. certificate_revoked);
                         // it is sent below with the ACKs, so the client
                         // learns why instead of timing out
                         conn.closing = Some((Instant::now(), DisconnectReason::AuthFailure));
-                        refusal = Some(format!("TLS processing failed: {}", e));
+                        refusal = Some(format!(
+                            "TLS handshake refused (e.g. revoked certificate or tls-auth mismatch): {}",
+                            e
+                        ));
                     }
 
                     // If TLS handler wants to write, get the data and split
@@ -2764,8 +2772,10 @@ async fn handle_auth_completed(
             return Ok(());
         }
 
-        // The reply is committed: the flow is complete
-        conn.pending_push_reply = None;
+        // The reply is committed: the flow is complete. The reply is kept
+        // to answer a repeated PUSH_REQUEST (as for certificate-only
+        // logins); clearing the state makes a repeated completion a no-op.
+        conn.oauth_state = None;
         server.pending_oauths.write().remove(&auth.state);
         conn.username = Some(auth.email.clone());
         conn.auth_method = AuthMethod::OAuth2;

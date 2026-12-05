@@ -16,7 +16,6 @@ readme = "README.md"
 corevpn-crypto = { workspace = true }
 
 # Async
-tokio = { workspace = true }
 async-trait = { workspace = true }
 
 # Serialization
@@ -41,3 +40,6 @@ parking_lot = { workspace = true }
 
 # Security
 secrecy = "0.8"
+
+[dev-dependencies]
+tokio = { workspace = true }

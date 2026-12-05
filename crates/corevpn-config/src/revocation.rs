@@ -65,6 +65,7 @@ impl RevocationList {
     /// safe: a revocation racing with issuance can only leave the new
     /// certificate revoked, never let a revoked one through.
     pub fn with_lock<T>(path: &Path, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let _in_process = in_process_lock();
         let _lock = match Self::lock(path) {
             Ok(lock) => Some(lock),
             Err(e) => {
@@ -79,6 +80,7 @@ impl RevocationList {
     /// concurrent writers (e.g. several web UI replicas) cannot lose an
     /// update
     pub fn update(path: &Path, change: impl FnOnce(&mut Self)) -> Result<Self> {
+        let _in_process = in_process_lock();
         let _lock = Self::lock(path)?;
         let mut list = Self::load(path)?;
         change(&mut list);
@@ -270,6 +272,17 @@ fn share_like_existing(file: &std::fs::File, path: &Path) -> std::io::Result<()>
         let _ = std::os::unix::fs::fchown(file, Some(owner.uid()), Some(owner.gid()));
     }
     Ok(())
+}
+
+/// Serializes list updates within this process. The file lock alone does
+/// not: on NFS, Linux emulates flock() with fcntl locks, which belong to the
+/// whole process, so two threads (e.g. two web UI requests) would both get
+/// it. One lock for every list is enough (updates are rare and short).
+fn in_process_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A panic while holding it leaves no state behind to protect
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
