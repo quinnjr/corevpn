@@ -146,6 +146,8 @@ impl RevocationList {
             .unwrap_or(0);
         let tmp = path.with_extension(format!("json.{}.{nanos}.tmp", std::process::id()));
         let written = std::fs::File::create(&tmp).and_then(|mut file| {
+            #[cfg(unix)]
+            share_like_existing(&file, path)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()
         });
@@ -195,6 +197,36 @@ impl RevocationList {
             .iter()
             .any(|r| r.name == name && generation <= r.revoked_through_generation)
     }
+}
+
+/// Give a new copy of the list the owner of the list it replaces (or of
+/// its directory, for a new list) and a mode every reader can use.
+///
+/// The list is managed by root (`corevpn-server revoke`) and the service
+/// user alike; without this, a file written by root under a restrictive
+/// umask (027, 077) would be unreadable by the service, which would then
+/// keep enforcing a stale list and fail to start.
+#[cfg(unix)]
+fn share_like_existing(file: &std::fs::File, path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let existing = std::fs::metadata(path).ok();
+    let mode = existing
+        .as_ref()
+        .map_or(0o644, |m| (m.mode() & 0o777) | 0o444);
+    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+
+    let owner = existing.or_else(|| {
+        path.parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .and_then(|d| std::fs::metadata(d).ok())
+    });
+    if let Some(owner) = owner {
+        // Only root can give a file away; for anyone else this is a no-op
+        // (the file is already theirs) or not permitted, which is fine.
+        let _ = std::os::unix::fs::fchown(file, Some(owner.uid()), Some(owner.gid()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -248,6 +280,22 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(RevocationList::load(&path).unwrap().revoked.len(), 16);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewritten_list_stays_readable_under_a_strict_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        RevocationList::default().save(&path).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o644);
+
+        // Even if the existing list was made private, rewrites are readable
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        RevocationList::update(&path, |list| list.revoke("alice")).unwrap();
+        assert_eq!(mode(&path), 0o644);
     }
 
     #[test]

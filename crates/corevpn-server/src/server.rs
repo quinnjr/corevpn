@@ -67,6 +67,10 @@ struct Connection {
     negotiated_cipher: Option<String>,
     /// Identity from the verified client certificate
     cert_identity: Option<corevpn_crypto::CertificateIdentity>,
+    /// Set when the peer was refused: the session only delivers the
+    /// refusal (TLS alert or AUTH_FAILED) until it is acknowledged, then
+    /// [`send_control_timers`] removes it
+    closing: Option<(Instant, DisconnectReason)>,
 }
 
 impl Connection {
@@ -87,6 +91,7 @@ impl Connection {
             oauth_state: None,
             negotiated_cipher: None,
             cert_identity: None,
+            closing: None,
         }
     }
 
@@ -156,6 +161,14 @@ struct FileRevocationCheck {
 impl FileRevocationCheck {
     /// Load the list; fails if the file exists but cannot be parsed
     fn load(path: PathBuf) -> Result<Self> {
+        if !path.exists() {
+            warn!(
+                "Revocation list {} does not exist: no client is revoked. If clients \
+                 were revoked before, check the volume or path (security.revocation_list, \
+                 COREVPN_REVOCATION_LIST).",
+                path.display()
+            );
+        }
         let bytes = Self::read(&path)?;
         let list = Self::parse(&path, &bytes)
             .map_err(|e| anyhow::anyhow!("Failed to load revocation list: {}", e))?;
@@ -729,6 +742,9 @@ fn server_key_method(cipher: &str) -> corevpn_protocol::KeyMethodV2 {
     }
 }
 
+/// Longest a refused session is kept to deliver its refusal
+const REFUSAL_LINGER: Duration = Duration::from_secs(10);
+
 /// How often control-channel retransmit timers are checked
 const CONTROL_TIMER_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -739,14 +755,28 @@ async fn send_control_timers(server: &VpnServer, socket: &UdpSocket) {
     let to_send: Vec<(SocketAddr, Bytes)> = {
         let mut map = server.connections.write();
         let mut out = Vec::new();
-        let failed: Vec<_> = map
+        let finished: Vec<_> = map
             .iter()
-            .filter(|(_, conn)| conn.protocol.has_failed())
-            .map(|(addr, conn)| (*addr, conn.connection_id))
+            .filter_map(|(addr, conn)| {
+                if let Some((since, reason)) = &conn.closing {
+                    let delivered = !conn.protocol.has_unacked_control_data();
+                    if delivered || conn.protocol.has_failed() || since.elapsed() > REFUSAL_LINGER {
+                        return Some((*addr, conn.connection_id, reason.clone()));
+                    }
+                    return None;
+                }
+                if conn.protocol.has_failed() {
+                    warn!("Dropping {}: control packets went unacknowledged", addr);
+                    return Some((*addr, conn.connection_id, DisconnectReason::ConnectionReset));
+                }
+                None
+            })
             .collect();
-        for (addr, connection_id) in failed {
-            warn!("Dropping {}: control packets went unacknowledged", addr);
-            dropped.extend(remove_connection_if(server, &mut map, &addr, connection_id));
+        for (addr, connection_id, reason) in finished {
+            dropped.extend(
+                remove_connection_if(server, &mut map, &addr, connection_id)
+                    .map(|conn| (conn, reason)),
+            );
         }
         for (addr, conn) in map.iter_mut() {
             match conn.protocol.take_queued_control_packets() {
@@ -762,8 +792,8 @@ async fn send_control_timers(server: &VpnServer, socket: &UdpSocket) {
         }
         out
     };
-    for conn in &dropped {
-        log_disconnect(server, conn, DisconnectReason::ConnectionReset).await;
+    for (conn, reason) in &dropped {
+        log_disconnect(server, conn, reason.clone()).await;
     }
     for (addr, packet) in to_send {
         if let Err(e) = socket.send_to(&packet, addr).await {
@@ -826,25 +856,6 @@ fn remove_connection_if(
     let conn = map.remove(addr)?;
     server.release_connection(&conn);
     Some(conn)
-}
-
-/// Remove a connection (if it is still `connection_id`) and log its
-/// disconnection
-async fn drop_connection(
-    server: &VpnServer,
-    addr: SocketAddr,
-    connection_id: ConnectionId,
-    reason: DisconnectReason,
-) {
-    let removed = remove_connection_if(
-        server,
-        &mut server.connections.write(),
-        &addr,
-        connection_id,
-    );
-    if let Some(conn) = removed {
-        log_disconnect(server, &conn, reason).await;
-    }
 }
 
 /// Log a removed connection's disconnection event
@@ -1038,6 +1049,23 @@ async fn handle_control_packet(
         let result = conn.protocol.process_packet(data)?;
 
         let mut pending_packets = Vec::new();
+
+        // A refused session only finishes delivering its refusal: the ACKs
+        // in this packet may have freed window room for the rest of it
+        if conn.closing.is_some() {
+            pending_packets.extend(conn.protocol.take_queued_control_packets()?);
+            pending_packets.extend(conn.protocol.create_ack_packet());
+            packets_to_send = pending_packets;
+            break 'locked;
+        }
+
+        // A peer that has not confirmed it receives our packets (its ACK of
+        // our hard reset response may have been lost) gets that response
+        // again: one packet out per packet in, so no amplification, and it
+        // lets the client re-ACK so the handshake can continue
+        if !conn.protocol.peer_confirmed() {
+            pending_packets.extend(conn.hard_reset_response.clone());
+        }
 
         match result {
             ProcessedPacket::TlsData(records) => {
@@ -1780,7 +1808,16 @@ async fn handle_control_packet(
     }
 
     if let Some((connection_id, reason, error)) = refusal {
-        drop_connection(server, peer_addr, connection_id, reason).await;
+        // Keep the session until the refusal is delivered (the control timer
+        // removes it once acknowledged, or after REFUSAL_LINGER)
+        if let Some(conn) = server
+            .connections
+            .write()
+            .get_mut(&peer_addr)
+            .filter(|conn| conn.connection_id == connection_id)
+        {
+            conn.closing = Some((Instant::now(), reason));
+        }
         anyhow::bail!(error);
     }
 
@@ -2885,6 +2922,21 @@ mod revocation_tests {
         cleanup_stale_connections(&server, Duration::ZERO).await;
         assert!(server.connections.read().is_empty());
         assert_eq!(server.address_pool.available_v4(), free);
+        // A refused session lingers only until its refusal is delivered:
+        // with nothing unacknowledged, the control timer removes it
+        add(4);
+        let refused: SocketAddr = ([192, 0, 2, 1], 4).into();
+        server
+            .connections
+            .write()
+            .get_mut(&refused)
+            .unwrap()
+            .closing = Some((Instant::now(), DisconnectReason::AuthFailure));
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        send_control_timers(&server, &socket).await;
+        assert!(!server.connections.read().contains_key(&refused));
+        assert_eq!(server.address_pool.available_v4(), free);
+
         // A connection that replaced the selected one is left alone
         add(3);
         let addr: SocketAddr = ([192, 0, 2, 1], 3).into();

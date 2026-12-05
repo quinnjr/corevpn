@@ -622,6 +622,17 @@ impl ProtocolSession {
             .collect()
     }
 
+    /// Whether the peer has acknowledged one of our packets with our
+    /// session ID (see [`Self::get_timer_retransmits`])
+    pub fn peer_confirmed(&self) -> bool {
+        self.peer_confirmed
+    }
+
+    /// Whether sent control packets await ACKs or TLS data awaits window room
+    pub fn has_unacked_control_data(&self) -> bool {
+        self.reliable.has_pending() || !self.send_queue.is_empty()
+    }
+
     /// Retransmits to send on a timer (with no packet from the peer to
     /// answer). Empty until the peer has confirmed it receives our packets:
     /// otherwise one spoofed hard reset would make the server send its

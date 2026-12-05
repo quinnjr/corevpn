@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Client revocation: `corevpn-server revoke --user <name>` and the web UI's revoke endpoint (previously a no-op) record the client in the revoked-clients list (`security.revocation_list`, default `revoked-clients.json` in the data directory). Every certificate issued to that name so far is refused, and a later reissue is valid (certificates carry a revocation generation in their serial number, so this does not depend on clocks agreeing between hosts). Running servers re-read the list every few seconds and disconnect revoked sessions; TLS session resumption is disabled so a saved session cannot skip the check. `COREVPN_REVOCATION_LIST` overrides the list's location.
+- The revoked-clients list keeps its owner and stays world-readable when rewritten (e.g. by root under a strict umask), and the server warns at startup if the list does not exist.
 - Helm: `revocation.persistence` adds a shared volume for the revoked-clients list (the PKI Secret is read-only). The plain Kubernetes manifests offer the same as the optional `components/revocation` kustomize component (needs ReadWriteMany storage).
 
 ### Fixed
@@ -35,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Disconnected sessions never returned their VPN address to the pool.
 - Control-channel reliability: hard resets were retransmitted as empty P_CONTROL_V1 packets; a packet dropped for a full reorder buffer was still acknowledged; a session whose packets ran out of retransmits hung instead of being dropped.
 - Control-channel ACKs that do not echo the server's session ID are ignored (forged ACKs could cancel retransmits). Until a client proves it receives the server's packets, the server sends it no TLS data and no timer retransmits, so spoofed source addresses cannot be used for reflection.
-- A client refused during the TLS handshake (e.g. revoked) now receives the TLS alert instead of timing out; a client offering no 256-bit cipher gets its key-method message followed by `AUTH_FAILED`, so OpenVPN stops instead of reconnecting. Refused and unresponsive sessions are logged as disconnections.
+- A client refused during the TLS handshake (e.g. revoked) now receives the TLS alert instead of timing out; a client offering no 256-bit cipher gets its key-method message followed by `AUTH_FAILED`, so OpenVPN stops instead of reconnecting. The refused session is kept until the refusal is acknowledged (at most 10 s). Refused and unresponsive sessions are logged as disconnections.
 
 ## [0.1.0] - 2026-01-02
 
