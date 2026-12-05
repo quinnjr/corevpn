@@ -69,6 +69,13 @@ struct Connection {
     /// refusal (TLS alert or AUTH_FAILED) until it is acknowledged, then
     /// [`send_control_timers`] removes it
     closing: Option<(Instant, DisconnectReason)>,
+    /// A new session from the same address (a hard reset with another
+    /// session ID: a restarted client, or a spoofed or replayed packet).
+    /// Control packets with its session ID go to it, and it replaces this
+    /// session only once its TLS handshake has authenticated a client
+    /// certificate ([`promote_successor`]), so such a packet cannot end a
+    /// live session.
+    successor: Option<Box<Connection>>,
 }
 
 impl Connection {
@@ -89,7 +96,22 @@ impl Connection {
             negotiated_cipher: None,
             cert_identity: None,
             closing: None,
+            successor: None,
         }
+    }
+
+    /// The session a control packet belongs to: the successor if the packet
+    /// carries its session ID, otherwise this one
+    fn route(&mut self, session_id: Option<&[u8; 8]>) -> &mut Connection {
+        let to_successor = session_id.is_some()
+            && self
+                .successor
+                .as_ref()
+                .is_some_and(|s| s.protocol.remote_session_id() == session_id);
+        if to_successor {
+            return self.successor.as_deref_mut().expect("checked above");
+        }
+        self
     }
 
     fn touch(&mut self) {
@@ -151,11 +173,9 @@ const REVOCATION_REFRESH: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 struct FileRevocationCheck {
     path: PathBuf,
-    /// Raw file contents last parsed, and the list parsed from them
+    /// Raw file contents last read, and the list enforced: every revocation
+    /// seen since startup (see [`Self::refresh`])
     state: parking_lot::RwLock<(Vec<u8>, corevpn_config::RevocationList)>,
-    /// Whether the file being missing or empty (after having entries) was
-    /// already reported, so it is logged once rather than every refresh
-    warned_missing: std::sync::atomic::AtomicBool,
 }
 
 impl FileRevocationCheck {
@@ -175,7 +195,6 @@ impl FileRevocationCheck {
         Ok(Self {
             path,
             state: parking_lot::RwLock::new((bytes, list)),
-            warned_missing: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -188,15 +207,18 @@ impl FileRevocationCheck {
     }
 
     fn parse(path: &Path, bytes: &[u8]) -> Result<corevpn_config::RevocationList> {
-        if bytes.is_empty() {
+        if bytes.trim_ascii().is_empty() {
             return Ok(corevpn_config::RevocationList::default());
         }
         serde_json::from_slice(bytes).map_err(|e| anyhow::anyhow!("{}: {}", path.display(), e))
     }
 
-    /// Re-read the file (blocking I/O; call off the async runtime). On a
-    /// read or parse error the previous list is kept, so a damaged file
-    /// does not lock everyone out.
+    /// Re-read the file (blocking I/O; call off the async runtime) and add
+    /// its revocations to the enforced list. Revocations are never lifted
+    /// (the tools only add to the list), so a missing, emptied or recreated
+    /// file cannot un-revoke anyone; the server warns, once per change of
+    /// the file, while the file lacks revocations it still enforces. On a
+    /// read or parse error the enforced list is kept.
     fn refresh(&self) {
         let bytes = match Self::read(&self.path) {
             Ok(bytes) => bytes,
@@ -205,31 +227,34 @@ impl FileRevocationCheck {
                 return;
             }
         };
-        let previous_had_entries = {
-            let state = self.state.read();
-            if bytes == state.0 {
-                return;
-            }
-            !state.1.revoked.is_empty()
-        };
-        // Missing or empty after the list had entries: the file was removed
-        // or the volume is unavailable, not an un-revocation (the tools
-        // never empty the list). Keep enforcing the last good list.
-        use std::sync::atomic::Ordering;
-        if bytes.is_empty() && previous_had_entries {
-            if !self.warned_missing.swap(true, Ordering::Relaxed) {
-                warn!(
-                    "Revocation list {} is missing or empty; keeping the previous list",
-                    self.path.display()
-                );
-            }
+        if bytes == self.state.read().0 {
             return;
         }
-        self.warned_missing.store(false, Ordering::Relaxed);
-        match Self::parse(&self.path, &bytes) {
-            Ok(list) => *self.state.write() = (bytes, list),
-            Err(e) => warn!("Keeping previous revocation list: {}", e),
+        let file = match Self::parse(&self.path, &bytes) {
+            Ok(list) => list,
+            Err(e) => {
+                warn!("Keeping previous revocation list: {}", e);
+                return;
+            }
+        };
+        let mut state = self.state.write();
+        let mut enforced = state.1.clone();
+        enforced.merge(&file);
+        let missing = enforced.revoked.len() - file.revoked.len();
+        let lowered = enforced
+            .revoked
+            .iter()
+            .any(|e| !file.is_revoked(&e.name, e.revoked_through_generation));
+        if missing > 0 || lowered {
+            warn!(
+                "Revocation list {} lacks revocations this server enforces ({} \
+                 client(s) missing); they stay revoked until restart. If the file \
+                 was lost, revoke those clients again.",
+                self.path.display(),
+                missing
+            );
         }
+        *state = (bytes, enforced);
     }
 
     /// Whether a certificate with this identity is revoked
@@ -289,6 +314,9 @@ impl VpnServer {
         // Lock order: `connections` (held by callers) before `pending_oauths`
         if let Some(state) = &conn.oauth_state {
             self.pending_oauths.write().remove(state);
+        }
+        if let Some(successor) = &conn.successor {
+            self.release_connection(successor);
         }
     }
 
@@ -760,21 +788,38 @@ async fn send_control_timers(server: &VpnServer, socket: &UdpSocket) {
     let to_send: Vec<(SocketAddr, Bytes)> = {
         let mut map = server.connections.write();
         let mut out = Vec::new();
+        // Why a session is done: its refusal was delivered (or given up
+        // on), or its control packets went unacknowledged
+        let finished_reason = |addr: &SocketAddr, conn: &Connection| {
+            if let Some((since, reason)) = &conn.closing {
+                let delivered = !conn.protocol.has_unacked_control_data();
+                if delivered || conn.protocol.has_failed() || since.elapsed() > REFUSAL_LINGER {
+                    return Some(reason.clone());
+                }
+                return None;
+            }
+            if conn.protocol.has_failed() {
+                warn!("Dropping {}: control packets went unacknowledged", addr);
+                return Some(DisconnectReason::ConnectionReset);
+            }
+            None
+        };
+        for (addr, conn) in map.iter_mut() {
+            let reason = conn
+                .successor
+                .as_deref()
+                .and_then(|successor| finished_reason(addr, successor));
+            if let Some(reason) = reason {
+                if let Some(successor) = conn.successor.take() {
+                    server.release_connection(&successor);
+                    dropped.push((*successor, reason));
+                }
+            }
+        }
         let finished: Vec<_> = map
             .iter()
             .filter_map(|(addr, conn)| {
-                if let Some((since, reason)) = &conn.closing {
-                    let delivered = !conn.protocol.has_unacked_control_data();
-                    if delivered || conn.protocol.has_failed() || since.elapsed() > REFUSAL_LINGER {
-                        return Some((*addr, conn.connection_id, reason.clone()));
-                    }
-                    return None;
-                }
-                if conn.protocol.has_failed() {
-                    warn!("Dropping {}: control packets went unacknowledged", addr);
-                    return Some((*addr, conn.connection_id, DisconnectReason::ConnectionReset));
-                }
-                None
+                finished_reason(addr, conn).map(|reason| (*addr, conn.connection_id, reason))
             })
             .collect();
         for (addr, connection_id, reason) in finished {
@@ -784,16 +829,15 @@ async fn send_control_timers(server: &VpnServer, socket: &UdpSocket) {
             );
         }
         for (addr, conn) in map.iter_mut() {
-            match conn.protocol.take_queued_control_packets() {
-                Ok(packets) => out.extend(packets.into_iter().map(|p| (*addr, p))),
-                Err(e) => warn!("Control packets for {}: {}", addr, e),
+            let sessions = std::iter::once(&mut conn.protocol)
+                .chain(conn.successor.as_deref_mut().map(|s| &mut s.protocol));
+            for protocol in sessions {
+                match protocol.take_queued_control_packets() {
+                    Ok(packets) => out.extend(packets.into_iter().map(|p| (*addr, p))),
+                    Err(e) => warn!("Control packets for {}: {}", addr, e),
+                }
+                out.extend(protocol.get_retransmits().into_iter().map(|p| (*addr, p)));
             }
-            out.extend(
-                conn.protocol
-                    .get_retransmits()
-                    .into_iter()
-                    .map(|p| (*addr, p)),
-            );
         }
         out
     };
@@ -832,15 +876,28 @@ fn remove_connections_where(
     selected: impl Fn(&Connection) -> bool,
 ) -> Vec<Connection> {
     let mut map = server.connections.write();
+    // Successors first, so a selected session is not replaced by a
+    // successor that is itself selected
+    let mut removed = Vec::new();
+    for conn in map.values_mut() {
+        if conn.successor.as_deref().is_some_and(&selected) {
+            if let Some(successor) = conn.successor.take() {
+                server.release_connection(&successor);
+                removed.push(*successor);
+            }
+        }
+    }
     let addrs: Vec<_> = map
         .iter()
         .filter(|(_, conn)| selected(conn))
         .map(|(addr, conn)| (*addr, conn.connection_id))
         .collect();
-    addrs
-        .into_iter()
-        .filter_map(|(addr, id)| remove_connection_if(server, &mut map, &addr, id))
-        .collect()
+    removed.extend(
+        addrs
+            .into_iter()
+            .filter_map(|(addr, id)| remove_connection_if(server, &mut map, &addr, id)),
+    );
+    removed
 }
 
 /// Remove the connection at `addr` if it is still the one identified by
@@ -858,9 +915,65 @@ fn remove_connection_if(
     {
         return None;
     }
-    let conn = map.remove(addr)?;
+    take_connection(server, map, addr)
+}
+
+/// Remove the session at `addr` and release its resources. A provisional
+/// successor (see [`Connection::successor`]) takes its place: the old
+/// session is gone, so it has nothing left to protect.
+fn take_connection(
+    server: &VpnServer,
+    map: &mut HashMap<SocketAddr, Connection>,
+    addr: &SocketAddr,
+) -> Option<Connection> {
+    let mut conn = map.remove(addr)?;
+    let successor = conn.successor.take();
     server.release_connection(&conn);
+    if let Some(successor) = successor {
+        map.insert(*addr, *successor);
+    }
     Some(conn)
+}
+
+/// Replace the session at `peer_addr` with its successor `successor_id`
+/// once the successor's TLS handshake has completed (a verified, unrevoked
+/// client certificate)
+async fn promote_successor(server: &VpnServer, peer_addr: SocketAddr, successor_id: ConnectionId) {
+    let old = {
+        let mut map = server.connections.write();
+        let Some(existing) = map.get_mut(&peer_addr) else {
+            return;
+        };
+        let ready = existing.successor.as_ref().is_some_and(|s| {
+            s.connection_id == successor_id
+                && s.closing.is_none()
+                && s.tls
+                    .as_ref()
+                    .is_some_and(|tls| tls.is_handshake_complete())
+        });
+        if !ready {
+            return;
+        }
+        let Some(successor) = existing.successor.take() else {
+            return;
+        };
+        let Some(old) = map.insert(peer_addr, *successor) else {
+            return;
+        };
+        server.release_connection(&old);
+        old
+    };
+    info!(
+        "New session from {} authenticated; it replaces the previous one",
+        peer_addr
+    );
+    log_disconnect(server, &old, DisconnectReason::ConnectionReset).await;
+}
+
+/// Session ID of a control packet (it follows the opcode in every control
+/// packet format, with or without tls-auth)
+fn control_session_id(data: &[u8]) -> Option<[u8; 8]> {
+    data.get(1..9)?.try_into().ok()
 }
 
 /// Log a removed connection's disconnection event
@@ -944,45 +1057,64 @@ async fn handle_hard_reset(
     peer_addr: SocketAddr,
     data: &[u8],
 ) -> Result<()> {
-    // A hard reset from an address with a live session is either the
-    // client retrying (our response or its ACK was lost: re-ACK and resend
-    // the response, freshly wrapped so tls-auth peers do not drop it as a
-    // replay) or a restarted client with a new session ID (replace the
-    // session below; only for a tls-auth verified hard reset no older than
-    // the session, so a spoofed or replayed packet cannot end a live session
-    // — without tls-auth the restarted client waits until it goes stale). The reply is built under the lock and sent after it
-    // is released (no sync lock across .await).
-    let reply: Option<Option<Bytes>> = {
+    // A hard reset from an address with a live session is either a retry
+    // of that session's (or its successor's) hard reset — our response or
+    // its ACK was lost: re-ACK and resend the response, freshly wrapped so
+    // tls-auth peers do not drop it as a replay — or one with a new session
+    // ID. That may be a restarted client or a spoofed or replayed packet, so
+    // it starts a provisional successor that replaces the live session only
+    // once it authenticates (see `Connection::successor`). The reply is
+    // built under the lock and sent after it is released (no sync lock
+    // across .await).
+    enum Action {
+        Reply(Option<Bytes>),
+        StartSuccessor,
+        Replace,
+    }
+    let session_id = control_session_id(data);
+    let action = {
         let mut connections = server.connections.write();
         match connections.get_mut(&peer_addr) {
             Some(existing) if !existing.is_stale(Duration::from_secs(30)) => {
-                match existing.protocol.process_packet(data) {
-                    Ok(ProcessedPacket::RepeatedHardReset) => Some(
-                        existing
+                let target = existing.route(session_id.as_ref());
+                match target.protocol.process_packet(data) {
+                    Ok(ProcessedPacket::RepeatedHardReset) => Action::Reply(
+                        target
                             .protocol
                             .resend_hard_reset_response()
-                            .or_else(|| existing.protocol.create_ack_packet()),
+                            .or_else(|| target.protocol.create_ack_packet()),
                     ),
-                    Ok(ProcessedPacket::NewSessionHardReset) => None,
-                    Ok(_) => Some(None),
+                    Ok(ProcessedPacket::NewSessionHardReset) => Action::StartSuccessor,
+                    Ok(_) => Action::Reply(None),
                     Err(e) => {
                         debug!("Ignoring hard reset from {}: {}", peer_addr, e);
-                        Some(None)
+                        Action::Reply(None)
                     }
                 }
             }
-            _ => None,
+            _ => Action::Replace,
         }
     };
-    if let Some(reply) = reply {
-        if let Some(packet) = reply {
-            debug!("Answering repeated hard reset from {}", peer_addr);
-            socket.send_to(&packet, peer_addr).await?;
+    let as_successor = match action {
+        Action::Reply(reply) => {
+            if let Some(packet) = reply {
+                debug!("Answering repeated hard reset from {}", peer_addr);
+                socket.send_to(&packet, peer_addr).await?;
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
+        Action::StartSuccessor => true,
+        Action::Replace => false,
+    };
 
-    info!("New connection from {}", peer_addr);
+    if as_successor {
+        info!(
+            "New session from {} (replaces the current one once authenticated)",
+            peer_addr
+        );
+    } else {
+        info!("New connection from {}", peer_addr);
+    }
 
     // Create connection ID for logging
     let event_builder = ConnectionEventBuilder::new();
@@ -1026,9 +1158,17 @@ async fn handle_hard_reset(
 
     debug!("Sent hard reset response to {}", peer_addr);
 
-    // Store connection (a new hard reset from the same address replaces a
-    // stale session)
-    let replaced = server.connections.write().insert(peer_addr, conn);
+    // Store the session: as the live session's successor, or replacing a
+    // stale session (or none)
+    let replaced = {
+        let mut connections = server.connections.write();
+        match connections.get_mut(&peer_addr) {
+            Some(existing) if as_successor => {
+                existing.successor.replace(Box::new(conn)).map(|old| *old)
+            }
+            _ => connections.insert(peer_addr, conn),
+        }
+    };
     if let Some(old) = replaced {
         server.release_connection(&old);
         log_disconnect(server, &old, DisconnectReason::ConnectionReset).await;
@@ -1050,22 +1190,30 @@ async fn handle_control_packet(
     // connection is marked closing right away (under the lock), so it only
     // delivers the refusal and is removed once that is acknowledged.
     let mut refusal: Option<String> = None;
+    let session_id = control_session_id(data);
+    // The session this packet went to: if it is a successor whose TLS
+    // handshake just completed, it replaces the live session
+    let candidate: ConnectionId;
 
     'locked: {
         // Scope for the write lock - release before any awaits
         let mut connections = server.connections.write();
         let conn = match connections.get_mut(&peer_addr) {
-            Some(c) => c,
+            Some(c) => c.route(session_id.as_ref()),
             None => {
                 debug!("No session for {}", peer_addr);
                 return Ok(());
             }
         };
 
-        conn.touch();
-
         // Process control packet
         let result = conn.protocol.process_packet(data)?;
+        // Only a packet the session accepted, from its own peer, keeps it
+        // alive (forged packets must not stop it from going stale)
+        if session_id.as_ref() == conn.protocol.remote_session_id() {
+            conn.touch();
+        }
+        candidate = conn.connection_id;
 
         let mut pending_packets = Vec::new();
 
@@ -1826,6 +1974,8 @@ async fn handle_control_packet(
         socket.send_to(&packet, peer_addr).await?;
     }
 
+    promote_successor(server, peer_addr, candidate).await;
+
     if let Some(error) = refusal {
         // The session stays (marked closing) until the refusal is delivered;
         // the control timer removes it, at the latest after REFUSAL_LINGER
@@ -1852,8 +2002,6 @@ async fn handle_data_packet(
                 return Ok(());
             }
         };
-
-        conn.touch();
 
         // Only process data if established
         if conn.protocol.state() != ProtocolState::Established {
@@ -1894,6 +2042,9 @@ async fn handle_data_packet(
 
         // Process data packet (decrypt)
         let result = conn.protocol.process_packet(data)?;
+        // Only authenticated data keeps the session alive (forged packets
+        // must not stop it from going stale)
+        conn.touch();
 
         let mut tun_data: Option<Vec<u8>> = None;
         let mut response_packets: Vec<Bytes> = Vec::new();
@@ -2959,6 +3110,62 @@ mod revocation_tests {
         );
         assert!(server.connections.read().contains_key(&addr));
         assert_eq!(server.address_pool.available_v4(), free - 1);
+    }
+
+    #[tokio::test]
+    async fn new_session_id_is_provisional_until_authenticated() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path()).await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = socket.local_addr().unwrap();
+        let mut first = ProtocolSession::new_client(CipherSuite::default());
+        let hard_reset = first.create_hard_reset_client().unwrap();
+        handle_hard_reset(&server, &socket, peer, &hard_reset)
+            .await
+            .unwrap();
+        let live = server.connections.read()[&peer].connection_id;
+
+        // A hard reset with another session ID (a restart, or a spoofed or
+        // replayed packet) starts a successor; the live session stays
+        let mut second = ProtocolSession::new_client(CipherSuite::default());
+        let hard_reset = second.create_hard_reset_client().unwrap();
+        handle_hard_reset(&server, &socket, peer, &hard_reset)
+            .await
+            .unwrap();
+        let successor_id = {
+            let map = server.connections.read();
+            let successor = map[&peer].successor.as_ref().expect("successor");
+            assert_eq!(map[&peer].connection_id, live);
+            assert_eq!(
+                successor.protocol.remote_session_id(),
+                Some(second.local_session_id())
+            );
+            successor.connection_id
+        };
+
+        // Its retry is answered by the successor, not treated as yet
+        // another session
+        handle_hard_reset(&server, &socket, peer, &hard_reset)
+            .await
+            .unwrap();
+        assert_eq!(
+            server.connections.read()[&peer]
+                .successor
+                .as_ref()
+                .unwrap()
+                .connection_id,
+            successor_id
+        );
+
+        // Not authenticated (no completed TLS handshake): not promoted
+        promote_successor(&server, peer, successor_id).await;
+        assert_eq!(server.connections.read()[&peer].connection_id, live);
+
+        // Once the live session is removed, the successor takes its place
+        assert!(
+            remove_connection_if(&server, &mut server.connections.write(), &peer, live).is_some()
+        );
+        assert_eq!(server.connections.read()[&peer].connection_id, successor_id);
     }
 
     #[test]

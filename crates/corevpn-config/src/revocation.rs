@@ -45,9 +45,10 @@ pub struct RevocationList {
 }
 
 impl RevocationList {
-    /// Load the list; a missing file is an empty list
+    /// Load the list; a missing or empty file is an empty list
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
+            Ok(text) if text.trim().is_empty() => Ok(Self::default()),
             Ok(text) => serde_json::from_str(&text)
                 .map_err(|e| ConfigError::SerializationError(format!("{}: {e}", path.display()))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -202,6 +203,23 @@ impl RevocationList {
         }
     }
 
+    /// Add every revocation in `other`, keeping the later generation where
+    /// both revoke a name. Nothing is ever un-revoked: the tools only add
+    /// to the list, so a list lacking an entry (e.g. recreated after the
+    /// file was lost) must not lift that revocation.
+    pub fn merge(&mut self, other: &Self) {
+        for entry in &other.revoked {
+            match self.revoked.iter_mut().find(|r| r.name == entry.name) {
+                Some(existing) => {
+                    existing.revoked_through_generation = existing
+                        .revoked_through_generation
+                        .max(entry.revoked_through_generation);
+                }
+                None => self.revoked.push(entry.clone()),
+            }
+        }
+    }
+
     /// Whether a certificate for `name` issued in `generation` is revoked
     pub fn is_revoked(&self, name: &str, generation: u64) -> bool {
         self.revoked
@@ -243,6 +261,37 @@ fn share_like_existing(file: &std::fs::File, path: &Path) -> std::io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_never_unrevokes() {
+        let mut enforced = RevocationList::default();
+        enforced.revoke("alice");
+        enforced.revoke("alice");
+        // The file was lost and recreated with only bob in it
+        let mut file = RevocationList::default();
+        file.revoke("bob");
+        enforced.merge(&file);
+        assert!(enforced.is_revoked("alice", 1));
+        assert!(enforced.is_revoked("bob", 0));
+        // An older generation for alice does not lower hers
+        let mut older = RevocationList::default();
+        older.revoke("alice");
+        enforced.merge(&older);
+        assert!(enforced.is_revoked("alice", 1));
+    }
+
+    #[test]
+    fn empty_file_is_an_empty_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked.json");
+        std::fs::write(&path, " \n").unwrap();
+        assert_eq!(
+            RevocationList::load(&path).unwrap(),
+            RevocationList::default()
+        );
+        RevocationList::update(&path, |list| list.revoke("carol")).unwrap();
+        assert!(RevocationList::load(&path).unwrap().is_revoked("carol", 0));
+    }
 
     #[test]
     fn revocation_covers_issued_generations_only() {
