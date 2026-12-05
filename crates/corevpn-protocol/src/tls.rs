@@ -873,7 +873,7 @@ mod tests {
         let name = ServerName::try_from("corevpn").unwrap();
         let mut client = ClientConnection::new(client_config(&pki), name).unwrap();
         let mut server = TlsHandler::new(server_config(&pki)).unwrap();
-        let mut to_server = |client: &mut ClientConnection, server: &mut TlsHandler| {
+        let to_server = |client: &mut ClientConnection, server: &mut TlsHandler| {
             let mut buf = Vec::new();
             while client.wants_write() {
                 client.write_tls(&mut buf).unwrap();
