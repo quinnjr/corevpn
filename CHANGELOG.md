@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Generated `.ovpn` files set `tls-groups`, `tls-ciphersuites` and `data-ciphers`. Clients need OpenSSL 3.5+.
 - The server now requires a client certificate that chains to its CA. Unexpired client certificates issued before this release still connect, including those whose issuer name was wrong (see Fixed). **Expired client certificates, which the server used to accept, must be reissued.**
 - The connection's username comes from the verified client certificate's Common Name, not from the name the client claims.
-- A client whose `IV_CIPHERS` list has no 256-bit cipher is refused instead of being pushed a cipher it never offered.
+- A client whose `IV_CIPHERS` list has no 256-bit cipher is refused instead of being pushed a cipher it never offered. A client that cannot get a VPN address (full pool) or renegotiates with a different certificate is likewise told `AUTH_FAILED` instead of being left waiting.
 - Outbound HTTPS (e.g. to identity providers) uses aws-lc-rs and prefers `X25519MLKEM768`, falling back to classical groups. rustls deprecated its ring provider because ring has no post-quantum support.
 
 ### Added
@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Control packets that arrived ahead of a lost or reordered one were dropped when the gap filled, corrupting the TLS stream.
 - Control packets were only retransmitted when a packet from the peer arrived, so losing the last packet of a flight stalled the handshake. The server and CLI now retransmit on a timer.
 - Disconnected sessions never returned their VPN address to the pool.
+- An OAuth login whose PUSH_REPLY could not be sent was lost (the pending login was discarded first); it now stays retryable until the reply is committed. Forged data packets no longer count towards a session's traffic statistics, and key_method messages over 4 KB are read whole.
 - Certificates are issued valid from an hour before issuance, so a server whose clock lags the issuing host does not reject a fresh client certificate (the server now checks client certificates).
 - Sessions whose TLS handshake does not finish within 60 s, or that are not carrying data 10 minutes after connecting (including an OAuth login never completed), are dropped even with no idle timeout; a malformed key_method is refused, and packets anyone can forge (wrong session, replay, bad HMAC) are logged at debug level instead of warn.
 - Data-channel decryption printed part of each key and its IV to stderr for the first packets of every key.

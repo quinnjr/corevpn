@@ -182,6 +182,8 @@ struct FileRevocationCheck {
     /// Raw file contents last read, and the list enforced: every revocation
     /// seen since startup (see [`Self::refresh`])
     state: parking_lot::RwLock<(Vec<u8>, corevpn_config::RevocationList)>,
+    /// Last read error reported, so a lasting one is logged once
+    read_error: parking_lot::Mutex<Option<String>>,
 }
 
 impl FileRevocationCheck {
@@ -201,6 +203,7 @@ impl FileRevocationCheck {
         Ok(Self {
             path,
             state: parking_lot::RwLock::new((bytes, list)),
+            read_error: parking_lot::Mutex::new(None),
         })
     }
 
@@ -227,9 +230,17 @@ impl FileRevocationCheck {
     /// read or parse error the enforced list is kept.
     fn refresh(&self) {
         let bytes = match Self::read(&self.path) {
-            Ok(bytes) => bytes,
+            Ok(bytes) => {
+                *self.read_error.lock() = None;
+                bytes
+            }
             Err(e) => {
-                warn!("Keeping previous revocation list: {}", e);
+                let message = e.to_string();
+                let mut last = self.read_error.lock();
+                if last.as_deref() != Some(message.as_str()) {
+                    warn!("Keeping previous revocation list: {}", message);
+                    *last = Some(message);
+                }
                 return;
             }
         };
@@ -739,6 +750,9 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
                                     corevpn_protocol::ProtocolError::InvalidSessionId
                                         | corevpn_protocol::ProtocolError::ReplayDetected
                                         | corevpn_protocol::ProtocolError::CryptoError(_)
+                                        | corevpn_protocol::ProtocolError::KeyNotAvailable(_)
+                                        | corevpn_protocol::ProtocolError::InvalidPacket(_)
+                                        | corevpn_protocol::ProtocolError::PacketTooShort { .. }
                                 )
                             );
                             if forgeable {
@@ -794,6 +808,29 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
 
 /// The server's key_method_v2 message (fresh randoms; the server sends no
 /// pre-master secret)
+/// Control packets refusing a client after its key exchange: our key_method
+/// first if not sent yet (OpenVPN reads the first plaintext as one), then
+/// `AUTH_FAILED,<reason>`, which makes OpenVPN stop instead of reconnecting
+fn auth_failed_packets(
+    tls: &mut TlsHandler,
+    protocol: &mut ProtocolSession,
+    key_method: Option<corevpn_protocol::KeyMethodV2>,
+    reason: &str,
+) -> Vec<Bytes> {
+    if let Some(km) = key_method {
+        let _ = tls.write_plaintext(&km.encode(true));
+    }
+    let _ = tls.write_plaintext(format!("AUTH_FAILED,{}\0", reason).as_bytes());
+    let mut packets = Vec::new();
+    while let Ok(Some(out)) = tls.get_outgoing() {
+        match protocol.create_control_packets(out) {
+            Ok(ctrl) => packets.extend(ctrl),
+            Err(_) => break,
+        }
+    }
+    packets
+}
+
 fn server_key_method(cipher: &str) -> corevpn_protocol::KeyMethodV2 {
     corevpn_protocol::KeyMethodV2 {
         pre_master: [0u8; 48], // not sent on wire (is_server=true)
@@ -1463,6 +1500,12 @@ async fn handle_control_packet(
                                     peer_addr,
                                     identity.and_then(|id| id.common_name)
                                 ));
+                                pending_packets.extend(auth_failed_packets(
+                                    tls,
+                                    &mut conn.protocol,
+                                    Some(server_key_method(&server.config.security.cipher)),
+                                    "client certificate changed",
+                                ));
                                 pending_packets.extend(conn.protocol.create_ack_packet());
                                 packets_to_send = pending_packets;
                                 break 'locked;
@@ -1496,7 +1539,9 @@ async fn handle_control_packet(
                         }
 
                         // Read client's key_method_v2 from TLS plaintext
-                        let mut buf = vec![0u8; 4096];
+                        // (with peer-info it can exceed 4 KB; nothing else
+                        // follows it before our reply)
+                        let mut buf = vec![0u8; 65536];
                         match tls.read_plaintext(&mut buf) {
                             Err(e) => {
                                 warn!(
@@ -1584,17 +1629,12 @@ async fn handle_control_packet(
                                             // AUTH_FAILED (as a refused PUSH_REQUEST
                                             // would get), which makes clients stop
                                             // instead of reconnecting
-                                            let km = server_key_method(&server_cipher);
-                                            let _ = tls.write_plaintext(&km.encode(true));
-                                            let _ = tls.write_plaintext(
-                                                b"AUTH_FAILED,no supported 256-bit data cipher\0",
-                                            );
-                                            while let Ok(Some(out)) = tls.get_outgoing() {
-                                                match conn.protocol.create_control_packets(out) {
-                                                    Ok(packets) => pending_packets.extend(packets),
-                                                    Err(_) => break,
-                                                }
-                                            }
+                                            pending_packets.extend(auth_failed_packets(
+                                                tls,
+                                                &mut conn.protocol,
+                                                Some(server_key_method(&server_cipher)),
+                                                "no supported 256-bit data cipher",
+                                            ));
                                             pending_packets
                                                 .extend(conn.protocol.create_ack_packet());
                                             conn.closing = Some((
@@ -2024,10 +2064,27 @@ async fn handle_control_packet(
                                                     }
                                                 }
                                                 Err(e) => {
+                                                    // Tell the client (our
+                                                    // key_method is sent) instead
+                                                    // of leaving it waiting
                                                     warn!(
                                                         "Failed to allocate VPN IP for {}: {}",
                                                         peer_addr, e
                                                     );
+                                                    pending_packets.extend(auth_failed_packets(
+                                                        tls,
+                                                        &mut conn.protocol,
+                                                        None,
+                                                        "no VPN address available",
+                                                    ));
+                                                    conn.closing = Some((
+                                                        Instant::now(),
+                                                        DisconnectReason::ProtocolError,
+                                                    ));
+                                                    refusal = Some(format!(
+                                                        "no VPN address for {}: {}",
+                                                        peer_addr, e
+                                                    ));
                                                 }
                                             }
                                         }
@@ -2232,9 +2289,6 @@ async fn handle_data_packet(
             return Ok(());
         }
 
-        // Track incoming bytes
-        conn.add_bytes_rx(data.len() as u64);
-
         // Debug: hex dump first data packets
         if conn.stats.packets_rx <= 5 {
             let hex: String = data
@@ -2265,9 +2319,11 @@ async fn handle_data_packet(
 
         // Process data packet (decrypt)
         let result = conn.protocol.process_packet(data)?;
-        // Only authenticated data keeps the session alive (forged packets
-        // must not stop it from going stale)
+        // Only authenticated data keeps the session alive and counts as
+        // traffic (forged packets must not stop it from going stale or
+        // inflate its statistics)
         conn.touch();
+        conn.add_bytes_rx(data.len() as u64);
 
         let mut tun_data: Option<Vec<u8>> = None;
         let mut response_packets: Vec<Bytes> = Vec::new();
@@ -2641,12 +2697,6 @@ async fn handle_auth_completed(
         }
     };
 
-    // Remove from pending
-    {
-        let mut pending = server.pending_oauths.write();
-        pending.remove(&auth.state);
-    }
-
     // Mutate the connection under the lock and collect outgoing packets, then
     // release the guard before awaiting the UDP sends (no sync lock across .await).
     let packets = {
@@ -2662,11 +2712,15 @@ async fn handle_auth_completed(
             }
             _ => {
                 warn!("OAuth completed but its session is gone for {}", peer_addr);
+                // Lock order: `connections` before `pending_oauths`
+                server.pending_oauths.write().remove(&auth.state);
                 return Ok(());
             }
         };
 
-        let push_reply_str = match conn.pending_push_reply.take() {
+        // Taken (with the pending entry) only once the reply is committed
+        // to TLS below, so a failure before that leaves it to retry
+        let push_reply_str = match conn.pending_push_reply.clone() {
             Some(s) => s,
             None => {
                 warn!(
@@ -2676,10 +2730,6 @@ async fn handle_auth_completed(
                 return Ok(());
             }
         };
-
-        // Set authenticated user
-        conn.username = Some(auth.email.clone());
-        conn.auth_method = AuthMethod::OAuth2;
 
         // Send PUSH_REPLY through TLS
         let tls = match conn.tls.as_mut() {
@@ -2697,18 +2747,39 @@ async fn handle_auth_completed(
             return Ok(());
         }
 
-        // Flush TLS outgoing data
+        // The reply is committed: the flow is complete
+        conn.pending_push_reply = None;
+        server.pending_oauths.write().remove(&auth.state);
+        conn.username = Some(auth.email.clone());
+        conn.auth_method = AuthMethod::OAuth2;
+
+        // Flush TLS outgoing data. If that fails the reply is lost, so the
+        // session is ended (the client reconnects) rather than left waiting
         let mut packets = Vec::new();
+        let mut failure = None;
         while tls.wants_write() {
-            if let Some(tls_out) = tls
-                .get_outgoing()
-                .map_err(|e| anyhow::anyhow!("TLS outgoing failed: {}", e))?
-            {
-                let ctrl_packets = conn.protocol.create_control_packets(tls_out)?;
-                packets.extend(ctrl_packets);
-            } else {
-                break;
+            match tls.get_outgoing() {
+                Ok(Some(tls_out)) => match conn.protocol.create_control_packets(tls_out) {
+                    Ok(ctrl_packets) => packets.extend(ctrl_packets),
+                    Err(e) => {
+                        failure = Some(e.to_string());
+                        break;
+                    }
+                },
+                Ok(None) => break,
+                Err(e) => {
+                    failure = Some(e.to_string());
+                    break;
+                }
             }
+        }
+        if let Some(e) = failure {
+            warn!(
+                "Failed to queue PUSH_REPLY for {}: {}; ending the session",
+                peer_addr, e
+            );
+            conn.closing = Some((Instant::now(), DisconnectReason::ProtocolError));
+            return Ok(());
         }
 
         conn.protocol.set_state(ProtocolState::Established);
