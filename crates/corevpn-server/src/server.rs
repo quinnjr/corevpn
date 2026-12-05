@@ -61,6 +61,10 @@ struct Connection {
     pending_push_reply: Option<String>,
     /// OAuth state token for this connection
     oauth_state: Option<String>,
+    /// TLS records from a peer that has not yet shown it receives our
+    /// packets: buffered, not processed, so spoofed sources cannot make the
+    /// server run (post-quantum) handshakes
+    unconfirmed_tls: Vec<Bytes>,
     /// Negotiated cipher name (stored for deferred PUSH_REPLY)
     negotiated_cipher: Option<String>,
     /// Identity from the verified client certificate
@@ -100,6 +104,7 @@ impl Connection {
             stats: TransferStats::default(),
             pending_push_reply: None,
             oauth_state: None,
+            unconfirmed_tls: Vec::new(),
             negotiated_cipher: None,
             cert_identity: None,
             closing: None,
@@ -1130,6 +1135,10 @@ fn source_is_client_address(packet: &[u8], address: Option<&corevpn_core::VpnAdd
     }
 }
 
+/// Most TLS data buffered for a peer that has not confirmed it receives our
+/// packets (a ClientHello, even with post-quantum key shares, is far less)
+const UNCONFIRMED_TLS_LIMIT: usize = 64 * 1024;
+
 /// Session ID of a control packet (it follows the opcode in every control
 /// packet format, with or without tls-auth)
 fn control_session_id(data: &[u8]) -> Option<[u8; 8]> {
@@ -1372,16 +1381,27 @@ async fn handle_control_packet(
     // (keys or an address but no PUSH_REPLY) until its setup deadline, it is
     // closed, and the control timer removes it and releases its address
     if let Err(e) = &result {
+        // (Also a refused soft reset: one before the session carries data)
         if matches!(
             e.downcast_ref::<corevpn_protocol::ProtocolError>(),
-            Some(corevpn_protocol::ProtocolError::ControlChannelFull(_))
+            Some(
+                corevpn_protocol::ProtocolError::ControlChannelFull(_)
+                    | corevpn_protocol::ProtocolError::Refused(_)
+            )
         ) {
-            let mut connections = server.connections.write();
-            if let Some(c) = connections.get_mut(&peer_addr) {
-                let conn = c.route(control_session_id(data).as_ref());
-                if conn.closing.is_none() {
-                    conn.closing = Some((Instant::now(), DisconnectReason::ProtocolError));
-                }
+            let ack = {
+                let mut connections = server.connections.write();
+                connections.get_mut(&peer_addr).and_then(|c| {
+                    let conn = c.route(control_session_id(data).as_ref());
+                    if conn.closing.is_none() {
+                        conn.closing = Some((Instant::now(), DisconnectReason::ProtocolError));
+                    }
+                    // The ACKs this packet earned still go out
+                    conn.protocol.create_ack_packet()
+                })
+            };
+            if let Some(ack) = ack {
+                let _ = socket.send_to(&ack, peer_addr).await;
             }
         }
     }
@@ -1436,6 +1456,40 @@ async fn handle_control_packet_locked(
 
         // Process control packet
         let result = conn.protocol.process_packet(data)?;
+        // TLS work only for a confirmed peer (a real client's first TLS
+        // packet normally carries the confirming ACK); records buffered
+        // before then are processed once it is confirmed, even by a packet
+        // that carries no TLS data
+        let result = if !conn.protocol.peer_confirmed() {
+            match result {
+                ProcessedPacket::TlsData(records) => {
+                    let buffered: usize = conn.unconfirmed_tls.iter().map(Bytes::len).sum();
+                    let incoming: usize = records.iter().map(Bytes::len).sum();
+                    if buffered + incoming <= UNCONFIRMED_TLS_LIMIT {
+                        conn.unconfirmed_tls.extend(records);
+                    } else {
+                        debug!("Dropping TLS data from unconfirmed peer {}", peer_addr);
+                    }
+                    ProcessedPacket::None
+                }
+                other => other,
+            }
+        } else if !conn.unconfirmed_tls.is_empty() {
+            let mut records = std::mem::take(&mut conn.unconfirmed_tls);
+            match result {
+                ProcessedPacket::TlsData(more) => {
+                    records.extend(more);
+                    ProcessedPacket::TlsData(records)
+                }
+                ProcessedPacket::None => ProcessedPacket::TlsData(records),
+                other => {
+                    conn.unconfirmed_tls = records;
+                    other
+                }
+            }
+        } else {
+            result
+        };
         // Only a packet the session accepted, from its own peer, keeps it
         // alive (forged packets must not stop it from going stale)
         if session_id.as_ref() == conn.protocol.remote_session_id() {
@@ -3624,6 +3678,92 @@ mod revocation_tests {
             remove_connection_if(&server, &mut server.connections.write(), &peer, live).is_some()
         );
         assert_eq!(server.connections.read()[&peer].connection_id, successor_id);
+    }
+
+    /// Next datagram the server sent to the test socket, if any soon
+    async fn next_datagram(socket: &UdpSocket) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; 4096];
+        tokio::time::timeout(Duration::from_millis(200), socket.recv(&mut buf))
+            .await
+            .ok()
+            .map(|n| buf[..n.unwrap()].to_vec())
+    }
+
+    #[tokio::test]
+    async fn tls_from_an_unconfirmed_peer_waits_for_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, _) =
+            corevpn_config::generator::initialize_pki(dir.path(), "vpn.example.com", "Org")
+                .unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.path().to_path_buf();
+        config.logging.connection_mode = ConnectionLogMode::None;
+        config.security.tls_auth = false;
+        let server = VpnServer::new(config).await.unwrap();
+        assert!(server.tls_config.is_some());
+        // The server answers the test socket itself
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = socket.local_addr().unwrap();
+
+        let mut client = ProtocolSession::new_client(CipherSuite::default());
+        let hard_reset = client.create_hard_reset_client().unwrap();
+        handle_hard_reset(&server, &socket, peer, &hard_reset)
+            .await
+            .unwrap();
+        let response = next_datagram(&socket).await.expect("hard reset response");
+        client.process_packet(&response).unwrap();
+        // Withhold the ACK that would confirm us
+        let confirming_ack = client.create_ack_packet().expect("ACK of the response");
+
+        let client_cert = ca.issue_client_certificate("alice", None, 30).unwrap();
+        let tls_config = corevpn_protocol::create_client_config(
+            load_certs_from_pem(ca.certificate_pem()).unwrap(),
+            Some((
+                load_certs_from_pem(&client_cert.cert_pem).unwrap(),
+                load_key_from_pem(&client_cert.key_pem).unwrap(),
+            )),
+        )
+        .unwrap();
+        let mut tls = corevpn_protocol::TlsClientHandler::new(
+            tls_config,
+            rustls::pki_types::ServerName::try_from("vpn.example.com")
+                .unwrap()
+                .to_owned(),
+        )
+        .unwrap();
+        let mut hello = Vec::new();
+        while let Some(out) = tls.get_outgoing().unwrap() {
+            hello.extend(client.create_control_packets(out).unwrap());
+        }
+        hello.extend(client.take_queued_control_packets().unwrap());
+        assert!(!hello.is_empty());
+
+        // Unconfirmed: buffered, no TLS work and no TLS data sent back
+        for packet in &hello {
+            handle_control_packet(&server, &socket, peer, packet)
+                .await
+                .unwrap();
+        }
+        assert!(!server.connections.read()[&peer].unconfirmed_tls.is_empty());
+        while let Some(packet) = next_datagram(&socket).await {
+            assert_ne!(
+                OpCode::from_byte(packet[0]).unwrap(),
+                OpCode::ControlV1,
+                "TLS data sent to an unconfirmed peer"
+            );
+        }
+
+        // The ACK alone confirms the peer: the buffered ClientHello is
+        // processed and the server's TLS flight goes out
+        handle_control_packet(&server, &socket, peer, &confirming_ack)
+            .await
+            .unwrap();
+        assert!(server.connections.read()[&peer].unconfirmed_tls.is_empty());
+        let mut tls_sent = false;
+        while let Some(packet) = next_datagram(&socket).await {
+            tls_sent |= OpCode::from_byte(packet[0]).unwrap() == OpCode::ControlV1;
+        }
+        assert!(tls_sent, "no TLS data after confirmation");
     }
 
     #[tokio::test]
