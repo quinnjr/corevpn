@@ -143,6 +143,10 @@ pub struct ProtocolSession {
     /// Opcode of reliable packets that are not P_CONTROL_V1 (hard resets),
     /// so a retransmit resends the same packet type
     reliable_opcodes: std::collections::HashMap<u32, OpCode>,
+    /// Whether the peer has sent anything beyond its first hard reset,
+    /// i.e. shown that it receives our packets (see
+    /// [`Self::get_timer_retransmits`])
+    peer_confirmed: bool,
 }
 
 impl ProtocolSession {
@@ -171,6 +175,7 @@ impl ProtocolSession {
             cipher_suite,
             send_queue: std::collections::VecDeque::new(),
             reliable_opcodes: std::collections::HashMap::new(),
+            peer_confirmed: false,
         }
     }
 
@@ -178,6 +183,8 @@ impl ProtocolSession {
     pub fn new_client(cipher_suite: CipherSuite) -> Self {
         let mut session = Self::new_server(cipher_suite);
         session.state = ProtocolState::Initial;
+        // The client chose the server; it may retransmit freely
+        session.peer_confirmed = true;
         session
     }
 
@@ -274,6 +281,15 @@ impl ProtocolSession {
         // Process ACKs
         if !ctrl.acks.is_empty() {
             self.reliable.process_acks(&ctrl.acks);
+            for id in &ctrl.acks {
+                self.reliable_opcodes.remove(id);
+            }
+        }
+        if !matches!(
+            ctrl.header.opcode,
+            OpCode::HardResetClientV2 | OpCode::HardResetClientV3
+        ) {
+            self.peer_confirmed = true;
         }
 
         // Handle different opcodes
@@ -605,6 +621,20 @@ impl ProtocolSession {
             .collect()
     }
 
+    /// Retransmits to send on a timer (with no packet from the peer to
+    /// answer). Empty until the peer has confirmed it receives our packets:
+    /// otherwise one spoofed hard reset would make the server send its
+    /// response to the forged address again and again (reflection). An
+    /// unconfirmed peer that retransmits its hard reset gets the cached
+    /// response instead.
+    pub fn get_timer_retransmits(&mut self) -> Vec<Bytes> {
+        if self.peer_confirmed {
+            self.get_retransmits()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Whether a control packet went unacknowledged through every
     /// retransmit: the peer is gone and the session should be dropped
     pub fn has_failed(&self) -> bool {
@@ -721,6 +751,32 @@ pub enum ProcessedPacket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_does_not_timer_retransmit_to_an_unconfirmed_peer() {
+        let config = ReliableConfig {
+            initial_rto: Duration::ZERO,
+            max_rto: Duration::ZERO,
+            ..ReliableConfig::default()
+        };
+        let mut client = ProtocolSession::new_client(CipherSuite::default());
+        let mut server = ProtocolSession::with_reliable_config(CipherSuite::default(), config);
+        server
+            .process_packet(&client.create_hard_reset_client().unwrap())
+            .unwrap();
+        let response = server.create_hard_reset_response().unwrap();
+        assert!(server.get_timer_retransmits().is_empty(), "reflection");
+
+        // Once the client answers (here: ACKs the response), the server
+        // retransmits on its timer
+        client.process_packet(&response).unwrap();
+        let ack = client.create_ack_packet().unwrap();
+        server.process_packet(&ack).unwrap();
+        server
+            .create_control_packets(Bytes::from_static(b"tls"))
+            .unwrap();
+        assert_eq!(server.get_timer_retransmits().len(), 1);
+    }
 
     #[test]
     fn retransmits_keep_the_packet_type_and_give_up_eventually() {

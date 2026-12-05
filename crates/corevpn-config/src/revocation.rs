@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ConfigError, Result};
 
+/// How long to wait for another process holding the list's lock
+const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// A revoked client
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokedClient {
@@ -78,6 +81,10 @@ impl RevocationList {
     /// it is created world-writable, and opened read-only if write access is
     /// denied anyway (flock does not need it on local filesystems).
     fn lock(path: &Path) -> Result<std::fs::File> {
+        Self::lock_within(path, LOCK_TIMEOUT)
+    }
+
+    fn lock_within(path: &Path, timeout: std::time::Duration) -> Result<std::fs::File> {
         let lock_path = path.with_extension("json.lock");
         let lock = match std::fs::OpenOptions::new()
             .write(true)
@@ -105,8 +112,25 @@ impl RevocationList {
             }
             Err(e) => return Err(e.into()),
         };
-        fs4::FileExt::lock(&lock)?;
-        Ok(lock)
+        // Bounded wait: a stuck holder (e.g. a stale NFS lock) must not hang
+        // every config download and revocation forever
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match fs4::FileExt::try_lock(&lock) {
+                Ok(()) => return Ok(lock),
+                Err(fs4::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(fs4::TryLockError::WouldBlock) => {
+                    return Err(ConfigError::ValidationError(format!(
+                        "{} is locked by another process (waited {:?})",
+                        lock_path.display(),
+                        timeout
+                    )));
+                }
+                Err(fs4::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
     }
 
     /// Save the list atomically and durably (write and fsync a uniquely
@@ -224,6 +248,21 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(RevocationList::load(&path).unwrap().revoked.len(), 16);
+    }
+
+    #[test]
+    fn lock_wait_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        let _held = RevocationList::lock(&path).unwrap();
+        let started = std::time::Instant::now();
+        let err =
+            RevocationList::lock_within(&path, std::time::Duration::from_millis(200)).unwrap_err();
+        assert!(
+            err.to_string().contains("locked by another process"),
+            "{err}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[cfg(unix)]

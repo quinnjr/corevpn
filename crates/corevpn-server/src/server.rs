@@ -191,7 +191,21 @@ impl FileRevocationCheck {
                 return;
             }
         };
-        if bytes == self.state.read().0 {
+        let previous_had_entries = {
+            let state = self.state.read();
+            if bytes == state.0 {
+                return;
+            }
+            !state.1.revoked.is_empty()
+        };
+        // Missing or empty after the list had entries: the file was removed
+        // or the volume is unavailable, not an un-revocation (the tools
+        // never empty the list). Keep enforcing the last good list.
+        if bytes.is_empty() && previous_had_entries {
+            warn!(
+                "Revocation list {} is missing or empty; keeping the previous list",
+                self.path.display()
+            );
             return;
         }
         match Self::parse(&self.path, &bytes) {
@@ -253,6 +267,10 @@ impl VpnServer {
     fn release_connection(&self, conn: &Connection) {
         if let Some(addr) = &conn.vpn_address {
             self.address_pool.release(addr);
+        }
+        // Lock order: `connections` (held by callers) before `pending_oauths`
+        if let Some(state) = &conn.oauth_state {
+            self.pending_oauths.write().remove(state);
         }
     }
 
@@ -700,6 +718,7 @@ const CONTROL_TIMER_INTERVAL: Duration = Duration::from_millis(500);
 /// Send due control-channel retransmits, and queued control packets that
 /// now fit in the send window, for every connection
 async fn send_control_timers(server: &VpnServer, socket: &UdpSocket) {
+    let mut dropped = Vec::new();
     let to_send: Vec<(SocketAddr, Bytes)> = {
         let mut map = server.connections.write();
         let mut out = Vec::new();
@@ -710,7 +729,7 @@ async fn send_control_timers(server: &VpnServer, socket: &UdpSocket) {
             .collect();
         for (addr, connection_id) in failed {
             warn!("Dropping {}: control packets went unacknowledged", addr);
-            remove_connection_if(server, &mut map, &addr, connection_id);
+            dropped.extend(remove_connection_if(server, &mut map, &addr, connection_id));
         }
         for (addr, conn) in map.iter_mut() {
             match conn.protocol.take_queued_control_packets() {
@@ -719,13 +738,16 @@ async fn send_control_timers(server: &VpnServer, socket: &UdpSocket) {
             }
             out.extend(
                 conn.protocol
-                    .get_retransmits()
+                    .get_timer_retransmits()
                     .into_iter()
                     .map(|p| (*addr, p)),
             );
         }
         out
     };
+    for conn in &dropped {
+        log_disconnect(server, conn, DisconnectReason::ConnectionReset).await;
+    }
     for (addr, packet) in to_send {
         if let Err(e) = socket.send_to(&packet, addr).await {
             debug!("Control retransmit to {} failed: {}", addr, e);
@@ -786,15 +808,47 @@ fn remove_connection_if(
     map: &mut HashMap<SocketAddr, Connection>,
     addr: &SocketAddr,
     connection_id: ConnectionId,
-) {
-    if map
+) -> Option<Connection> {
+    if !map
         .get(addr)
         .is_some_and(|conn| conn.connection_id == connection_id)
     {
-        if let Some(conn) = map.remove(addr) {
-            server.release_connection(&conn);
-        }
+        return None;
     }
+    let conn = map.remove(addr)?;
+    server.release_connection(&conn);
+    Some(conn)
+}
+
+/// Remove a connection (if it is still `connection_id`) and log its
+/// disconnection
+async fn drop_connection(
+    server: &VpnServer,
+    addr: SocketAddr,
+    connection_id: ConnectionId,
+    reason: DisconnectReason,
+) {
+    let removed = remove_connection_if(
+        server,
+        &mut server.connections.write(),
+        &addr,
+        connection_id,
+    );
+    if let Some(conn) = removed {
+        log_disconnect(server, &conn, reason).await;
+    }
+}
+
+/// Log a removed connection's disconnection event
+async fn log_disconnect(server: &VpnServer, conn: &Connection, reason: DisconnectReason) {
+    let event = ConnectionEventBuilder::with_id(conn.connection_id).disconnected(
+        conn.peer_addr,
+        conn.username.clone(),
+        reason,
+        conn.duration(),
+        Some(conn.stats.clone()),
+    );
+    server.log_event(event).await;
 }
 
 /// Cleanup stale connections
@@ -984,11 +1038,11 @@ async fn handle_control_packet(
     // Collect data we need to send while holding the lock
     let packets_to_send: Vec<Bytes>;
     let mut log_events: Vec<ConnectionEvent> = Vec::new();
-    // Set when TLS refuses the peer: send what is queued (the alert), then
-    // drop the connection
-    let mut tls_failure: Option<(ConnectionId, String)> = None;
+    // Set when the peer is refused (TLS failure, no acceptable cipher):
+    // send what is queued (alert, ACKs), then drop the connection
+    let mut refusal: Option<(ConnectionId, DisconnectReason, String)> = None;
 
-    {
+    'locked: {
         // Scope for the write lock - release before any awaits
         let mut connections = server.connections.write();
         let conn = match connections.get_mut(&peer_addr) {
@@ -1047,7 +1101,11 @@ async fn handle_control_packet(
                         // rustls queued an alert (e.g. certificate_revoked);
                         // it is sent below with the ACKs, so the client
                         // learns why instead of timing out
-                        tls_failure = Some((conn.connection_id, e.to_string()));
+                        refusal = Some((
+                            conn.connection_id,
+                            DisconnectReason::AuthFailure,
+                            format!("TLS processing failed: {}", e),
+                        ));
                     }
 
                     // If TLS handler wants to write, get the data and split
@@ -1185,14 +1243,32 @@ async fn handle_control_packet(
                                         }) {
                                             c.clone()
                                         } else {
-                                            if let Some(old) = connections.remove(&peer_addr) {
-                                                server.release_connection(&old);
-                                            }
-                                            anyhow::bail!(
+                                            // Tell the client why (OpenVPN shows
+                                            // AUTH_FAILED), ACK what it sent, and
+                                            // stop processing this connection
+                                            let reason = format!(
                                                 "{} offered no 256-bit data cipher ({}); refusing",
                                                 peer_addr,
                                                 client_ciphers.join(":")
                                             );
+                                            let _ = tls.write_plaintext(
+                                                b"AUTH_FAILED,no supported 256-bit data cipher\0",
+                                            );
+                                            while let Ok(Some(out)) = tls.get_outgoing() {
+                                                match conn.protocol.create_control_packets(out) {
+                                                    Ok(packets) => pending_packets.extend(packets),
+                                                    Err(_) => break,
+                                                }
+                                            }
+                                            pending_packets
+                                                .extend(conn.protocol.create_ack_packet());
+                                            refusal = Some((
+                                                conn.connection_id,
+                                                DisconnectReason::AuthFailure,
+                                                reason,
+                                            ));
+                                            packets_to_send = pending_packets;
+                                            break 'locked;
                                         };
                                         debug!(
                                             "Negotiated cipher: {} for {}",
@@ -1731,14 +1807,9 @@ async fn handle_control_packet(
         socket.send_to(&packet, peer_addr).await?;
     }
 
-    if let Some((connection_id, error)) = tls_failure {
-        remove_connection_if(
-            server,
-            &mut server.connections.write(),
-            &peer_addr,
-            connection_id,
-        );
-        anyhow::bail!("TLS processing failed: {}", error);
+    if let Some((connection_id, reason, error)) = refusal {
+        drop_connection(server, peer_addr, connection_id, reason).await;
+        anyhow::bail!(error);
     }
 
     Ok(())
@@ -2892,6 +2963,14 @@ mod revocation_tests {
 
         // A damaged file keeps the last good list
         std::fs::write(&path, "{ not json").unwrap();
+        check.refresh();
+        assert!(check.is_revoked(&der));
+
+        // So does a file that disappears or is emptied
+        std::fs::remove_file(&path).unwrap();
+        check.refresh();
+        assert!(check.is_revoked(&der));
+        std::fs::write(&path, "").unwrap();
         check.refresh();
         assert!(check.is_revoked(&der));
     }
