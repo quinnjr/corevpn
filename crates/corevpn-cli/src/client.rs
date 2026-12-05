@@ -451,8 +451,6 @@ impl VpnClient {
             corevpn_crypto::openvpn_prf(&pre_master, b"OpenVPN master secret", &seed1, 48)
                 .map_err(|e| anyhow::anyhow!("PRF master secret failed: {}", e))?;
 
-        debug!("PRF master_secret[..8]={:02x?}", &master_secret[..8]);
-
         // Step 2: key_block = PRF(master_secret, "OpenVPN key expansion",
         //                         client_r2 || server_r2 || client_sid || server_sid, 256)
         let mut seed2 = Vec::with_capacity(64 + 16);

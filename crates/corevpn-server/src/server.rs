@@ -76,6 +76,9 @@ struct Connection {
     /// certificate ([`promote_successor`]), so such a packet cannot end a
     /// live session.
     successor: Option<Box<Connection>>,
+    /// Whether the client's key_method for the current key is still to
+    /// come: the plaintext after it (e.g. PUSH_REQUEST) is not key_method
+    awaiting_key_method: bool,
     /// This successor uses its predecessor's VPN address (the pool was
     /// full): it takes the address over on promotion, and releasing the
     /// successor alone must not return the address to the pool
@@ -101,6 +104,7 @@ impl Connection {
             cert_identity: None,
             closing: None,
             successor: None,
+            awaiting_key_method: true,
             shares_predecessor_address: false,
         }
     }
@@ -156,9 +160,6 @@ pub struct AuthCompleted {
 /// Pending OAuth auth info (shared between HTTP server and VPN)
 pub struct PendingOAuth {
     pub peer_addr: SocketAddr,
-    // Retained for future expiry of stale pending OAuth entries.
-    #[allow(dead_code)]
-    pub created_at: Instant,
 }
 
 /// Shared OAuth state between HTTP handler and VPN server
@@ -819,6 +820,10 @@ const SUCCESSOR_GRACE: Duration = Duration::from_secs(5);
 /// hand-window)
 const HANDSHAKE_WINDOW: Duration = Duration::from_secs(60);
 
+/// Longest a session may take from its hard reset to carrying data: the key
+/// exchange plus an OAuth login in the user's browser
+const SETUP_WINDOW: Duration = Duration::from_secs(600);
+
 /// Longest a refused session is kept to deliver its refusal
 const REFUSAL_LINGER: Duration = Duration::from_secs(10);
 
@@ -846,16 +851,22 @@ async fn send_control_timers(server: &VpnServer, socket: &UdpSocket) {
                 warn!("Dropping {}: control packets went unacknowledged", addr);
                 return Some(DisconnectReason::ConnectionReset);
             }
-            // A TLS handshake that does not finish (spoofed hard resets,
-            // vanished clients) ends the session, whatever the idle timeout
-            if conn
-                .tls
-                .as_ref()
-                .is_some_and(|tls| !tls.is_handshake_complete())
-                && conn.connected_at.elapsed() > HANDSHAKE_WINDOW
-            {
-                debug!("Dropping {}: TLS handshake did not complete", addr);
-                return Some(DisconnectReason::ProtocolError);
+            // Session setup that does not finish ends the session, whatever
+            // the idle timeout: an initial TLS handshake (spoofed hard
+            // resets, vanished clients) within HANDSHAKE_WINDOW, the key
+            // exchange and any OAuth login within SETUP_WINDOW. Sessions
+            // carrying data are past setup (renegotiation has its own
+            // window).
+            if !conn.protocol.carries_data() {
+                let age = conn.connected_at.elapsed();
+                let tls_pending = conn
+                    .tls
+                    .as_ref()
+                    .is_some_and(|tls| !tls.is_handshake_complete());
+                if (tls_pending && age > HANDSHAKE_WINDOW) || age > SETUP_WINDOW {
+                    debug!("Dropping {}: session setup did not complete", addr);
+                    return Some(DisconnectReason::ProtocolError);
+                }
             }
             if conn
                 .protocol
@@ -1416,6 +1427,7 @@ async fn handle_control_packet(
                     // Not for a session refused just above: it only delivers
                     // the alert
                     let should_try_km = conn.closing.is_none()
+                        && conn.awaiting_key_method
                         && tls.is_handshake_complete()
                         && matches!(
                             conn.protocol.state(),
@@ -1504,6 +1516,7 @@ async fn handle_control_packet(
                                 // Parse client's key_method_v2
                                 match corevpn_protocol::KeyMethodV2::parse(&buf[..n]) {
                                     Ok(client_km) => {
+                                        conn.awaiting_key_method = false;
                                         debug!("Client options: {}", client_km.options);
                                         if let Some(ref pi) = client_km.peer_info {
                                             let summary: Vec<&str> = pi
@@ -1877,10 +1890,7 @@ async fn handle_control_packet(
                                                                 server.pending_oauths.write();
                                                             pending.insert(
                                                                 state_token.clone(),
-                                                                PendingOAuth {
-                                                                    peer_addr,
-                                                                    created_at: Instant::now(),
-                                                                },
+                                                                PendingOAuth { peer_addr },
                                                             );
                                                         }
 
@@ -2023,10 +2033,15 @@ async fn handle_control_packet(
                                         }
                                     }
                                     Err(e) => {
+                                        // The client's first plaintext must
+                                        // be its key_method: refuse it
                                         warn!(
                                             "Failed to parse key_method_v2 from {}: {}",
                                             peer_addr, e
                                         );
+                                        conn.closing =
+                                            Some((Instant::now(), DisconnectReason::ProtocolError));
+                                        refusal = Some(format!("invalid key_method_v2: {}", e));
                                     }
                                 }
                             }
@@ -2137,6 +2152,7 @@ async fn handle_control_packet(
                             .map_err(|e| anyhow::anyhow!("TLS init failed: {}", e))?,
                     );
                 }
+                conn.awaiting_key_method = true;
                 pending_packets.push(conn.protocol.create_soft_reset_response()?);
             }
             ProcessedPacket::None => {
@@ -3380,6 +3396,32 @@ mod revocation_tests {
             remove_connection_if(&server, &mut server.connections.write(), &peer, live).is_some()
         );
         assert_eq!(server.connections.read()[&peer].connection_id, successor_id);
+    }
+
+    #[tokio::test]
+    async fn setup_deadline_spares_sessions_carrying_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path()).await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let long_ago = Instant::now() - SETUP_WINDOW - Duration::from_secs(1);
+        let add = |port: u16, state: ProtocolState| {
+            let addr: SocketAddr = ([192, 0, 2, 7], port).into();
+            let mut conn = Connection::new(addr, CipherSuite::default(), ConnectionId::new());
+            conn.connected_at = long_ago;
+            conn.protocol.set_state(state);
+            server.connections.write().insert(addr, conn);
+            addr
+        };
+        // Stuck in key exchange (e.g. an OAuth login never finished)
+        let stuck = add(1, ProtocolState::KeyExchange);
+        // Old sessions that carry data, including one renegotiating
+        let established = add(2, ProtocolState::Established);
+        let rekeying = add(3, ProtocolState::Rekeying);
+        send_control_timers(&server, &socket).await;
+        let map = server.connections.read();
+        assert!(!map.contains_key(&stuck));
+        assert!(map.contains_key(&established));
+        assert!(map.contains_key(&rekeying));
     }
 
     #[tokio::test]

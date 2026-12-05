@@ -158,8 +158,14 @@ pub struct GeneratedConfig {
 
 impl GeneratedConfig {
     /// Get filename for the .ovpn file
+    ///
+    /// Client names are kept exactly (they are the certificate name), so
+    /// path separators are replaced here: the name never becomes a path.
     pub fn filename(&self) -> String {
-        format!("{}.ovpn", self.username.replace(['@', '.', ' '], "_"))
+        format!(
+            "{}.ovpn",
+            self.username.replace(['@', '.', ' ', '/', '\\'], "_")
+        )
     }
 
     /// Save to file
@@ -283,6 +289,23 @@ mod tests {
         assert!(dir.path().join("server.key").exists());
         assert!(dir.path().join("ta.key").exists());
         assert!(!ta_key.is_empty());
+    }
+
+    #[test]
+    fn test_client_names_never_become_paths() {
+        let dir = tempdir().unwrap();
+        let (ca, ta_key) = initialize_pki(dir.path(), "vpn.example.com", "Test Org").unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.path().to_path_buf();
+        let generator = ConfigGenerator::new(config, ca, Some(ta_key));
+        let generated = generator
+            .generate_client_config("team/../alice", None)
+            .unwrap();
+        let filename = generated.filename();
+        assert!(
+            !filename.contains('/') && !filename.contains(".."),
+            "{filename}"
+        );
     }
 
     #[test]
