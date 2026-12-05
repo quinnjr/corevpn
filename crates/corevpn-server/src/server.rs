@@ -2140,74 +2140,70 @@ async fn handle_control_packet(
                         }
                     }
 
-                    // Handle post-handshake TLS data (PUSH_REQUEST, etc.)
-                    if tls.is_handshake_complete()
-                        && conn.protocol.state() == ProtocolState::Established
-                    {
+                    // Handle post-handshake plaintext (PUSH_REQUEST, etc.):
+                    // read all of it (also during an OAuth wait, so it cannot
+                    // pile up) and handle each NUL-terminated message
+                    if tls.is_handshake_complete() && !conn.awaiting_key_method {
+                        let mut plaintext = Vec::new();
                         let mut buf = vec![0u8; 4096];
-                        // Process a single post-handshake plaintext message (e.g. PUSH_REQUEST).
-                        if let Ok(n) = tls.read_plaintext(&mut buf) {
-                            if n != 0 {
-                                let msg = String::from_utf8_lossy(&buf[..n]);
-                                let msg_trimmed = msg.trim_end_matches('\0').trim();
-                                debug!(
-                                    "Post-handshake plaintext from {}: {:?}",
-                                    peer_addr, msg_trimmed
-                                );
-
-                                // Handle PUSH_REQUEST from standard OpenVPN clients
-                                // (e.g. Tunnelblick, OpenVPN Connect) which send
-                                // PUSH_REQUEST and expect PUSH_REPLY in response
-                                if msg_trimmed == "PUSH_REQUEST" {
-                                    if let Some(ref reply_str) = conn.pending_push_reply {
-                                        debug!(
-                                            "Responding to PUSH_REQUEST from {} with stored PUSH_REPLY",
-                                            peer_addr
-                                        );
-                                        let reply_bytes = format!("{}\0", reply_str);
-                                        if let Err(e) = tls.write_plaintext(reply_bytes.as_bytes())
-                                        {
-                                            warn!(
-                                                "Failed to send PUSH_REPLY to {}: {}",
-                                                peer_addr, e
-                                            );
-                                        } else {
-                                            // Flush TLS outgoing data
-                                            while tls.wants_write() {
-                                                if let Some(tls_out) =
-                                                    tls.get_outgoing().map_err(|e| {
-                                                        anyhow::anyhow!(
-                                                            "TLS outgoing failed: {}",
-                                                            e
-                                                        )
-                                                    })?
-                                                {
-                                                    debug!(
-                                                        "Sending {} bytes of PUSH_REPLY TLS data to {}",
-                                                        tls_out.len(),
-                                                        peer_addr
-                                                    );
-                                                    let ctrl_packets = conn
-                                                        .protocol
-                                                        .create_control_packets(tls_out)?;
-                                                    pending_packets.extend(ctrl_packets);
-                                                } else {
-                                                    break;
-                                                }
-                                            }
-                                            info!(
-                                                "Sent PUSH_REPLY in response to PUSH_REQUEST from {}",
-                                                peer_addr
-                                            );
-                                        }
-                                    } else {
-                                        warn!(
-                                            "Received PUSH_REQUEST from {} but no PUSH_REPLY available",
-                                            peer_addr
-                                        );
-                                    }
-                                }
+                        loop {
+                            let n = tls
+                                .read_plaintext(&mut buf)
+                                .map_err(|e| anyhow::anyhow!("TLS read failed: {}", e))?;
+                            if n == 0 {
+                                break;
                             }
+                            plaintext.extend_from_slice(&buf[..n]);
+                        }
+                        let mut push_requested = false;
+                        for message in plaintext.split(|&b| b == 0) {
+                            let msg = String::from_utf8_lossy(message);
+                            let msg = msg.trim();
+                            if msg.is_empty() {
+                                continue;
+                            }
+                            debug!("Post-handshake plaintext from {}: {:?}", peer_addr, msg);
+                            // Standard OpenVPN clients send PUSH_REQUEST and
+                            // repeat it until they get a PUSH_REPLY
+                            if msg == "PUSH_REQUEST" {
+                                push_requested = true;
+                            }
+                        }
+
+                        if push_requested && conn.protocol.state() == ProtocolState::Established {
+                            if let Some(ref reply_str) = conn.pending_push_reply {
+                                debug!(
+                                    "Responding to PUSH_REQUEST from {} with stored PUSH_REPLY",
+                                    peer_addr
+                                );
+                                let reply_bytes = format!("{}\0", reply_str);
+                                if let Err(e) = tls.write_plaintext(reply_bytes.as_bytes()) {
+                                    warn!("Failed to send PUSH_REPLY to {}: {}", peer_addr, e);
+                                } else {
+                                    while let Some(tls_out) = tls.get_outgoing().map_err(|e| {
+                                        anyhow::anyhow!("TLS outgoing failed: {}", e)
+                                    })? {
+                                        pending_packets
+                                            .extend(conn.protocol.create_control_packets(tls_out)?);
+                                    }
+                                    info!(
+                                        "Sent PUSH_REPLY in response to PUSH_REQUEST from {}",
+                                        peer_addr
+                                    );
+                                }
+                            } else {
+                                warn!(
+                                    "Received PUSH_REQUEST from {} but no PUSH_REPLY available",
+                                    peer_addr
+                                );
+                            }
+                        } else if push_requested {
+                            // During an OAuth login: the reply is sent when
+                            // the login completes
+                            debug!(
+                                "PUSH_REQUEST from {} before authentication completed",
+                                peer_addr
+                            );
                         }
                     }
                 } else {

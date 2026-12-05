@@ -103,6 +103,10 @@ fn feed_tls<D>(conn: &mut rustls::ConnectionCommon<D>, incoming: &mut BytesMut) 
         let n = match conn.read_tls(&mut reader) {
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::WouldBlock => 0,
+            // Backpressure, not an error: rustls's received-plaintext buffer
+            // is full ("received plaintext buffer full", ErrorKind::Other).
+            // The rest stays in `incoming` until the plaintext is read.
+            Err(_) if !conn.is_handshaking() && !conn.wants_read() => break,
             Err(e) => return Err(ProtocolError::TlsError(e.to_string())),
         };
         let _ = incoming.split_to(n);
@@ -115,6 +119,15 @@ fn feed_tls<D>(conn: &mut rustls::ConnectionCommon<D>, incoming: &mut BytesMut) 
     conn.process_new_packets()
         .map_err(|e| ProtocolError::TlsError(e.to_string()))?;
     Ok(!conn.is_handshaking())
+}
+
+/// Read received plaintext (0 if none is buffered)
+fn read_available<D>(conn: &mut rustls::ConnectionCommon<D>, buf: &mut [u8]) -> Result<usize> {
+    match conn.reader().read(buf) {
+        Ok(n) => Ok(n),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(0),
+        Err(e) => Err(ProtocolError::TlsError(e.to_string())),
+    }
 }
 
 /// TLS handler for OpenVPN connections
@@ -192,12 +205,15 @@ impl TlsHandler {
 
     /// Read decrypted application data
     pub fn read_plaintext(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let mut reader = self.conn.reader();
-        match reader.read(buf) {
-            Ok(n) => Ok(n),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(0),
-            Err(e) => Err(ProtocolError::TlsError(e.to_string())),
+        let mut n = read_available(&mut self.conn, buf)?;
+        // Reading made room: feed TLS bytes held back by a full buffer
+        if !self.incoming.is_empty() {
+            feed_tls(&mut self.conn, &mut self.incoming)?;
+            if n == 0 {
+                n = read_available(&mut self.conn, buf)?;
+            }
         }
+        Ok(n)
     }
 
     /// Write plaintext data (will be encrypted)
@@ -481,12 +497,15 @@ impl TlsClientHandler {
 
     /// Read decrypted application data
     pub fn read_plaintext(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let mut reader = self.conn.reader();
-        match reader.read(buf) {
-            Ok(n) => Ok(n),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(0),
-            Err(e) => Err(ProtocolError::TlsError(e.to_string())),
+        let mut n = read_available(&mut self.conn, buf)?;
+        // Reading made room: feed TLS bytes held back by a full buffer
+        if !self.incoming.is_empty() {
+            feed_tls(&mut self.conn, &mut self.incoming)?;
+            if n == 0 {
+                n = read_available(&mut self.conn, buf)?;
+            }
         }
+        Ok(n)
     }
 
     /// Write plaintext data (will be encrypted)
@@ -844,6 +863,52 @@ mod tests {
                 | rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
         ));
         assert!(server.peer_certificates().is_some());
+    }
+
+    /// More plaintext than rustls buffers (16 KB) arriving before the
+    /// server reads it is held back, not a TLS failure
+    #[test]
+    fn unread_plaintext_applies_backpressure() {
+        let pki = new_pki();
+        let name = ServerName::try_from("corevpn").unwrap();
+        let mut client = ClientConnection::new(client_config(&pki), name).unwrap();
+        let mut server = TlsHandler::new(server_config(&pki)).unwrap();
+        let mut to_server = |client: &mut ClientConnection, server: &mut TlsHandler| {
+            let mut buf = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut buf).unwrap();
+            }
+            server.process_incoming(&buf)
+        };
+        for _ in 0..20 {
+            to_server(&mut client, &mut server).unwrap();
+            while let Some(out) = server.get_outgoing().unwrap() {
+                let mut rd = &out[..];
+                while !rd.is_empty() {
+                    client.read_tls(&mut rd).unwrap();
+                }
+                client.process_new_packets().unwrap();
+            }
+            if !client.is_handshaking() && server.is_handshake_complete() {
+                break;
+            }
+        }
+        assert!(server.is_handshake_complete());
+
+        let sent = vec![b'x'; 40 * 1024];
+        client.writer().write_all(&sent).unwrap();
+        to_server(&mut client, &mut server).unwrap();
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = server.read_plaintext(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(received, sent);
     }
 
     #[test]

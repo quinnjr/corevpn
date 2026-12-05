@@ -123,6 +123,9 @@ pub struct ProtocolSession {
     /// The key replaced by a renegotiation and when: it still decrypts for
     /// [`LAME_DUCK_WINDOW`] (packets in flight), then it is dropped
     lame_duck: Option<(KeyId, Instant)>,
+    /// Packet IDs to acknowledge on a key a renegotiation replaced (the
+    /// peer still retransmits what it sent on it), with that key
+    stale_acks: Option<(KeyId, Vec<u32>)>,
     /// Reliable transport for control channel (one sequence per key, as in
     /// OpenVPN: a renegotiation starts a new one)
     reliable: ReliableTransport,
@@ -177,6 +180,7 @@ impl ProtocolSession {
             pending_data_key: None,
             rekey_started: None,
             lame_duck: None,
+            stale_acks: None,
             reliable: ReliableTransport::new(config.clone()),
             reliable_config: config,
             tls_reassembler: TlsRecordReassembler::new(65536),
@@ -389,7 +393,23 @@ impl ProtocolSession {
                 Ok(ProcessedPacket::HardResetAck)
             }
             OpCode::ControlV1 if ctrl.header.key_id != self.current_key_id => {
-                // A late packet for a key that a renegotiation replaced
+                // A late packet for a key that a renegotiation replaced: its
+                // payload is no longer needed, but the peer retransmits it
+                // until it is acknowledged (with that key's ID)
+                let old_key = ctrl.header.key_id;
+                let recent = old_key == self.data_key_id
+                    || self.lame_duck.is_some_and(|(k, _)| k == old_key);
+                if let (true, Some(packet_id)) = (recent, ctrl.message_packet_id) {
+                    let acks = match &mut self.stale_acks {
+                        Some((key, acks)) if *key == old_key => acks,
+                        other => &mut other.insert((old_key, Vec::new())).1,
+                    };
+                    if !acks.contains(&packet_id)
+                        && acks.len() < ReliableTransport::MAX_ACKS_PER_PACKET
+                    {
+                        acks.push(packet_id);
+                    }
+                }
                 Ok(ProcessedPacket::None)
             }
             OpCode::ControlV1 => {
@@ -632,15 +652,19 @@ impl ProtocolSession {
 
     /// Create an ACK packet
     pub fn create_ack_packet(&mut self) -> Option<Bytes> {
-        let acks = self.reliable.get_acks();
+        let mut key_id = self.current_key_id;
+        let mut acks = self.reliable.get_acks();
         if acks.is_empty() {
-            return None;
+            // Then any ACKs owed on a replaced key
+            let (key, stale) = self.stale_acks.take()?;
+            key_id = key;
+            acks = stale;
         }
 
         let packet = crate::packet::ControlPacketData {
             header: crate::PacketHeader {
                 opcode: OpCode::AckV1,
-                key_id: self.current_key_id,
+                key_id,
                 session_id: Some(self.local_session_id),
                 hmac: None,
                 packet_id: None,
@@ -835,7 +859,7 @@ impl ProtocolSession {
 
     /// Check if we should send an ACK
     pub fn should_send_ack(&self) -> bool {
-        self.reliable.should_send_ack()
+        self.reliable.should_send_ack() || self.stale_acks.is_some()
     }
 
     /// Get next timeout
@@ -1082,6 +1106,41 @@ mod tests {
         client.set_state(ProtocolState::Established);
         server.set_state(ProtocolState::Established);
         (client, server)
+    }
+
+    #[test]
+    fn late_control_packets_on_the_old_key_are_acked_with_that_key() {
+        let (mut client, mut server) = established_pair();
+        // Sent on key 0 just before the renegotiation (and still pending)
+        let late = client
+            .create_control_packets(Bytes::from_static(b"late"))
+            .unwrap();
+        assert_eq!(late.len(), 1);
+
+        client.current_key_id = KeyId(1);
+        client.reliable = ReliableTransport::new(ReliableConfig::default());
+        let soft_reset = client.create_soft_reset_response().unwrap();
+        server.process_packet(&soft_reset).unwrap();
+        let _ = server.create_soft_reset_response().unwrap();
+
+        assert!(matches!(
+            server.process_packet(&late[0]).unwrap(),
+            ProcessedPacket::None
+        ));
+        assert!(server.should_send_ack());
+        let late_id = match Packet::parse(&late[0], false).unwrap() {
+            Packet::Control(ctrl) => ctrl.message_packet_id.unwrap(),
+            _ => unreachable!(),
+        };
+        match Packet::parse(&server.create_ack_packet().unwrap(), false).unwrap() {
+            Packet::Control(ack) => {
+                assert_eq!(ack.header.opcode, OpCode::AckV1);
+                assert_eq!(ack.header.key_id, KeyId(0));
+                assert_eq!(ack.acks, vec![late_id]);
+            }
+            _ => panic!("expected an ACK"),
+        }
+        assert!(server.create_ack_packet().is_none());
     }
 
     #[test]

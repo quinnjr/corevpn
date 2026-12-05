@@ -228,7 +228,8 @@ impl GeneratedConfig {
     }
 }
 
-/// Write a file only its owner can read (it holds a private key), atomically.
+/// Write a file only its owner can read (it holds a private key), atomically
+/// (a device or pipe such as `/dev/stdout` is simply written to).
 ///
 /// The content goes to a new temporary file (mode 0600) in the same
 /// directory, which is fsynced and renamed over `path`: a symlink planted at
@@ -239,6 +240,15 @@ impl GeneratedConfig {
 /// it simply stays theirs.
 pub fn write_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
+    // A device, FIFO or socket (e.g. `--output /dev/stdout`) is written
+    // through, not replaced: there is no file to keep private
+    if let Ok(target) = std::fs::metadata(path) {
+        let kind = target.file_type();
+        if !kind.is_file() && !kind.is_dir() {
+            let mut out = std::fs::OpenOptions::new().write(true).open(path)?;
+            return out.write_all(content.as_ref());
+        }
+    }
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -380,6 +390,19 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "key");
         // No temporary files left behind
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_private_files_can_be_written_to_devices() {
+        // Written through, not replaced (as root, replacing would work)
+        write_private_file(Path::new("/dev/null"), "key").unwrap();
+        assert!(
+            !std::fs::metadata("/dev/null")
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
     }
 
     #[cfg(unix)]
