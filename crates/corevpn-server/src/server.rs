@@ -815,11 +815,11 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
         for suffix in [".corevpn-old", ".new"] {
             let mut other = path.clone().into_os_string();
             other.push(suffix);
-            warn_if_ca_key_readable(Path::new(&other));
+            warn_if_leftover_readable(Path::new(&other));
         }
         warn_if_ca_key_readable(&path);
         for temp in staged_temporaries(&path) {
-            warn_if_ca_key_readable(&temp);
+            warn_if_leftover_readable(&temp);
         }
     }
     if server.config.security.tls_auth {
@@ -3321,19 +3321,7 @@ fn set_resource_limits() -> Result<()> {
 /// never needs it, and a server that can read it could issue client
 /// certificates if compromised. Returns whether it is readable.
 fn warn_if_ca_key_readable(ca_key: &Path) -> bool {
-    // (a regular file: on Linux a directory opens too; non-blocking, so a
-    // FIFO at the path cannot hang startup)
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NONBLOCK);
-    }
-    let readable = options
-        .open(ca_key)
-        .and_then(|f| f.metadata())
-        .is_ok_and(|m| m.is_file());
+    let readable = readable_regular_file(ca_key);
     if readable {
         warn!(
             "The VPN server can read the CA private key {}: only issuing (the web UI, \
@@ -3344,6 +3332,39 @@ fn warn_if_ca_key_readable(ca_key: &Path) -> bool {
         );
     }
     readable
+}
+
+/// Warns if the server can read `path`, a staged or backup copy of a CA key
+/// an interrupted `setup` left: to be removed, never used as the key (it
+/// may not match ca.crt)
+fn warn_if_leftover_readable(path: &Path) -> bool {
+    let readable = readable_regular_file(path);
+    if readable {
+        warn!(
+            "The VPN server can read {}, a copy of a CA private key an interrupted \
+             `setup` left (staged or backed up): remove it (keep it elsewhere only if \
+             you still need that CA). Never point security.ca_key at it: it may not \
+             match ca.crt.",
+            path.display()
+        );
+    }
+    readable
+}
+
+/// Whether `path` opens as a regular file (on Linux a directory opens too;
+/// non-blocking, so a FIFO at the path cannot hang startup)
+fn readable_regular_file(path: &Path) -> bool {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    options
+        .open(path)
+        .and_then(|f| f.metadata())
+        .is_ok_and(|m| m.is_file())
 }
 
 /// The service group's id (`corevpn`), if the system has one

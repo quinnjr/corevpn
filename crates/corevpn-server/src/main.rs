@@ -492,12 +492,18 @@ async fn run_doctor(
             match config.client_ta_key() {
                 Ok(Some(_)) => println!("{} Found", CHECK),
                 Ok(None) if config.ta_key_path().exists() => {
-                    println!("{} Empty or not a text file (tls_auth enabled)", WARN);
-                    issues.push(
-                        "TLS auth key is empty or not a text file: the server runs, and \
-                         clients are issued, without tls-auth"
-                            .to_string(),
-                    );
+                    // (why: the reader's own reason, else empty)
+                    let why = corevpn_config::generator::read_regular_file(
+                        &config.ta_key_path(),
+                        corevpn_config::TA_KEY_LIMIT,
+                    )
+                    .err()
+                    .map_or_else(|| "empty".to_string(), |e| e.to_string());
+                    println!("{} Unusable: {why} (tls_auth enabled)", WARN);
+                    issues.push(format!(
+                        "TLS auth key unusable ({why}): the server runs, and clients are \
+                         issued, without tls-auth"
+                    ));
                 }
                 Ok(None) => {
                     println!("{} Not found (tls_auth enabled)", WARN);

@@ -412,9 +412,9 @@ set_env() {
                 esac
                 unlink "${k}.corevpn-tmp" 2>/dev/null
             done
-            end_critical
             IFS="${old_ifs}"
             set +f
+            end_critical
             if [ -n "${unrestored}" ]; then
                 warn "could not rename over ${w}, nor put back${unrestored}: they name" \
                      "$2 for $1; their originals are beside them, as .corevpn-orig:" \
@@ -436,9 +436,9 @@ set_env() {
     for w in ${written}; do
         unlink "${w}.corevpn-orig"
     done
-    end_critical
     IFS="${old_ifs}"
     set +f
+    end_critical
 }
 
 # clear_old_backup FILE: a backup an interrupted `setup` left (a hard link
@@ -856,7 +856,8 @@ interrupted() {
             # (with the copy already written at the new place, which a
             # later run would otherwise find beside it, and refuse)
             if [ -n "${take_to:-}" ]; then
-                as_user "${WEB_USER}" 'unlink "$0"' "${take_to}" 2>/dev/null
+                as_user "${WEB_USER}" 'unlink "$0"; unlink "$0.corevpn-tmp"' "${take_to}" \
+                    2>/dev/null
             fi
             # (the original still in place, e.g. interrupted between link
             # and unlink, or while copying: the staged file is a link to
@@ -1260,6 +1261,9 @@ take_file() {
         # original unlinked only once the config names the copy, and only
         # if its name still leads to that file (see commit_take); within a
         # timeout, as a FIFO swapped in would block the open)
+        # (marked a copy before it starts: interrupted, whatever is staged,
+        # whole or partial, is never taken for the original)
+        take_copied=1
         if [ ! -e "${stage}/file" ] \
             && take_id="$(in_dir "${from}" timeout 10 sh -c '
                 [ -L "./$0" ] && exit 1
@@ -1276,8 +1280,9 @@ take_file() {
                 (umask 077 && cat <&3 > "$1") || exit 1
                 printf "%s\n" "${s#*:*:}"
             ' "${name}" "${stage}/file" 2>/dev/null </dev/null)"; then
-            take_copied=1
+            :
         else
+            take_copied=""
             unlink "${stage}/file" 2>/dev/null
             if ! rmdir "${stage}"; then
                 warn "could not move $1; a link to it is in ${stage}: remove it"
@@ -1352,7 +1357,7 @@ commit_take() {
 # ORIG: NEW goes (removed by the web UI's user, in whose directory it is)
 # and the original back to ORIG, which the config still names
 undo_take() {
-    as_user "${WEB_USER}" 'unlink "$0"' "$1"
+    as_user "${WEB_USER}" 'unlink "$0"; unlink "$0.corevpn-tmp" 2>/dev/null; true' "$1"
     put_back "$2" "the config could not be updated"
 }
 

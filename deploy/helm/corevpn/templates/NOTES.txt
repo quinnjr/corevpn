@@ -74,7 +74,8 @@ Generate certificates:
      Secret; setup also writes /etc/corevpn/config.toml, and refuses on a
      host with its own CoreVPN install):
      docker run --rm -it -v /tmp/pki:/tmp/pki -e COREVPN_CA_KEY=/tmp/pki/ca.key \
-       corevpn:latest setup --data-dir /tmp/pki
+       {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }} \
+       setup --data-dir /tmp/pki
   2. Create the secret:
      kubectl create secret generic {{ include "corevpn.fullname" . }}-pki \
        --from-file=ca.crt=/tmp/pki/ca.crt \
