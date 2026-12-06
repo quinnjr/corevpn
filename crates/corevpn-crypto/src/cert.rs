@@ -565,36 +565,60 @@ pub fn format_static_key(key: &[u8; 256]) -> String {
     output
 }
 
-/// Parse OpenVPN static key format
+/// Parse OpenVPN static key format: optional `#` comments, then exactly
+/// 256 bytes of hex between the BEGIN and END lines, nothing but comments
+/// after (anything else, e.g. another hex secret, is not a static key)
 pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
+    const BEGIN: &str = "-----BEGIN OpenVPN Static key V1-----";
+    const END: &str = "-----END OpenVPN Static key V1-----";
+    let invalid =
+        |what: &str| CryptoError::InvalidPem(format!("Not an OpenVPN static key: {what}"));
     let mut key = [0u8; 256];
     let mut offset = 0;
+    // 0: before BEGIN, 1: inside, 2: after END
+    let mut state = 0;
 
     for line in pem.lines() {
         let line = line.trim();
-        if line.starts_with('#') || line.starts_with('-') || line.is_empty() {
-            continue;
-        }
-        // (sliced by byte below: a multi-byte character would split)
-        if !line.is_ascii() {
-            return Err(CryptoError::InvalidPem("Invalid hex in static key".into()));
-        }
-
-        // Parse hex line
-        for i in (0..line.len()).step_by(2) {
-            if offset >= 256 {
-                break;
+        match state {
+            0 | 2 => {
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if state == 0 && line == BEGIN {
+                    state = 1;
+                    continue;
+                }
+                return Err(invalid(if state == 0 {
+                    "no BEGIN line"
+                } else {
+                    "text after END"
+                }));
             }
-            if i + 2 > line.len() {
-                break;
+            _ => {
+                if line == END {
+                    state = 2;
+                    continue;
+                }
+                // (sliced by byte below: only ASCII hex, in whole bytes)
+                if !line.is_ascii() || line.len() % 2 != 0 {
+                    return Err(CryptoError::InvalidPem("Invalid hex in static key".into()));
+                }
+                for i in (0..line.len()).step_by(2) {
+                    if offset >= 256 {
+                        return Err(invalid("more than 256 bytes"));
+                    }
+                    key[offset] = u8::from_str_radix(&line[i..i + 2], 16)
+                        .map_err(|_| CryptoError::InvalidPem("Invalid hex in static key".into()))?;
+                    offset += 1;
+                }
             }
-            let byte = u8::from_str_radix(&line[i..i + 2], 16)
-                .map_err(|_| CryptoError::InvalidPem("Invalid hex in static key".into()))?;
-            key[offset] = byte;
-            offset += 1;
         }
     }
 
+    if state != 2 {
+        return Err(invalid("no END line"));
+    }
     if offset != 256 {
         return Err(CryptoError::InvalidPem(format!(
             "Static key wrong length: expected 256, got {}",
@@ -882,6 +906,27 @@ mod tests {
         text = text.replacen("\n", "\naé", 2);
         assert!(parse_static_key(&text).is_err());
         assert!(parse_static_key("aé").is_err());
+    }
+
+    #[test]
+    fn only_a_whole_static_key_is_one() {
+        let text = format_static_key(&generate_static_key());
+        let commented = format!("#\n# 2048 bit OpenVPN static key\n#\n{text}\n# end\n");
+        assert!(parse_static_key(&commented).is_ok());
+        let hex = text
+            .lines()
+            .filter(|l| !l.starts_with('-'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(parse_static_key(&hex).is_err(), "no markers");
+        assert!(
+            parse_static_key(&format!("{text}deadbeef\n")).is_err(),
+            "text after END"
+        );
+        let longer = text.replacen("-----END", "00\n-----END", 1);
+        assert!(parse_static_key(&longer).is_err(), "more than 256 bytes");
+        let odd = text.replacen("-----END", "0\n-----END", 1);
+        assert!(parse_static_key(&odd).is_err(), "half a byte");
     }
 
     #[test]

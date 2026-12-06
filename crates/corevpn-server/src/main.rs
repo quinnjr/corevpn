@@ -386,8 +386,11 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
                  configs are issued without tls-auth, as the server runs",
                 config.ta_key_path().display()
             ),
-            Err(e) => error!(
-                "Cannot read {}: {e}. Client configs cannot be issued until this user can",
+            // (the server makes its own ta.key readable by the group as it
+            // starts, maybe just after this: issuing is checked again then)
+            Err(e) => warn!(
+                "Cannot read {} yet: {e}. The VPN server shares it with the corevpn group \
+                 as it starts; until this user can read it, client configs cannot be issued",
                 config.ta_key_path().display()
             ),
         }

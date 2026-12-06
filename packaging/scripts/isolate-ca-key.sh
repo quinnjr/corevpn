@@ -325,8 +325,9 @@ clear_old_backup() {
 # user's, and names NEW there instead; CONSEQUENCE says what fails until
 # OLD is moved
 move_env_item() {
+    # (refused before anything moves, as set_env would refuse it after)
     case "$3" in
-        *\"* | *\\* | *[[:space:]]*)
+        *\"* | *\'* | *\\* | *[[:space:]]*)
             warn "not naming $3 in ${env_files}: a quote, backslash or blank in the path"
             return 1
             ;;
@@ -1218,7 +1219,12 @@ if [ "$#" -gt 0 ]; then
     # instance's directory, would name no instance)
     # (its directory only: a linked config, e.g. from configuration
     # management, keeps the name it is used by)
-    config_arg="$(cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")" || exit 1
+    config_dir="$(cd -- "$(dirname -- "$1")" && pwd)" || exit 1
+    config_arg="${config_dir}/$(basename -- "$1")"
+    if [ ! -f "${config_arg}" ]; then
+        warn "${config_arg}: no such config"
+        exit 1
+    fi
     # (the main config by any name, e.g. through a linked /etc/corevpn)
     if [ "${config_arg}" -ef /etc/corevpn/config.toml ]; then
         config_arg=/etc/corevpn/config.toml
