@@ -379,21 +379,32 @@ set_env() {
         fi
     done
     done_renames=""
+    # (no signal between the first rename and the last: the files never
+    # left disagreeing; see on_signal)
+    begin_critical
     for w in ${written}; do
         if ! mv -f "${w}.corevpn-tmp" "${w}"; then
             unrestored=""
             for d in ${done_renames}; do
-                mv -f "${d}.corevpn-orig" "${d}" || unrestored="${unrestored} ${d}"
+                if ! mv -f "${d}.corevpn-orig" "${d}"; then
+                    unrestored="${unrestored} ${d}"
+                fi
             done
+            # (an original not put back is kept, for the admin to)
             for k in ${written}; do
-                unlink "${k}.corevpn-orig" 2>/dev/null
+                case " ${unrestored} " in
+                    *" ${k} "*) ;;
+                    *) unlink "${k}.corevpn-orig" 2>/dev/null ;;
+                esac
                 unlink "${k}.corevpn-tmp" 2>/dev/null
             done
+            end_critical
             IFS="${old_ifs}"
             set +f
             if [ -n "${unrestored}" ]; then
                 warn "could not rename over ${w}, nor put back${unrestored}: they name" \
-                     "$2 for $1; set it back yourself"
+                     "$2 for $1; their originals are beside them, as .corevpn-orig:" \
+                     "move each back yourself"
             else
                 warn "could not rename over ${w} (all left as they were)"
             fi
@@ -401,6 +412,9 @@ set_env() {
         fi
         done_renames="${done_renames}${w}${nl}"
     done
+    # (the environment names the new place: see interrupted)
+    take_named=1
+    end_critical
     for w in ${written}; do
         unlink "${w}.corevpn-orig"
     done
@@ -780,7 +794,33 @@ pause_web() {
     trap resume_web EXIT
     # (dash and BusyBox sh skip the EXIT trap on a signal: an interrupted
     # upgrade must not leave the web UI stopped)
-    trap 'interrupted; resume_web; trap - EXIT; exit 1' INT TERM HUP
+    trap on_signal INT TERM HUP
+}
+
+# on_signal: an interrupted run cleans up and stops, unless in a critical
+# section (renames that name a new place, and committing it), which then
+# finishes first: see begin_critical
+on_signal() {
+    if [ -n "${critical:-}" ]; then
+        signal_pending=1
+        return 0
+    fi
+    interrupted
+    resume_web
+    trap - EXIT
+    exit 1
+}
+
+begin_critical() {
+    critical=1
+}
+
+end_critical() {
+    critical=""
+    if [ -n "${signal_pending:-}" ]; then
+        signal_pending=""
+        on_signal
+    fi
 }
 
 # interrupted: a file staged by take_file and not yet committed goes back
@@ -793,6 +833,11 @@ interrupted() {
         if [ -n "${take_named:-}" ]; then
             commit_take
         else
+            # (with the copy already written at the new place, which a
+            # later run would otherwise find beside it, and refuse)
+            if [ -n "${take_to:-}" ]; then
+                as_user "${WEB_USER}" 'unlink "$0"' "${take_to}" 2>/dev/null
+            fi
             put_back "${take_from}" "interrupted while being moved"
         fi
     fi
@@ -1114,7 +1159,15 @@ set_security() {
             }
             if (!keyline && !header) { print ""; print "[security]"; print line }
         }
-    ' "$1" > "${tmp}" && sync && mv -f "${tmp}" "$1" && return 0
+    ' "$1" > "${tmp}" && sync && begin_critical && if mv -f "${tmp}" "$1"; then
+        # (the config names the new place: see interrupted)
+        take_named=1
+        end_critical
+        return 0
+    else
+        end_critical
+        false
+    fi && return 0
     unlink "${tmp}" 2>/dev/null
     warn "could not rewrite $1 (left as it was)"
     return 1
@@ -1137,7 +1190,7 @@ take_file() {
     # (moved from inside its real directory: a data directory the server's
     # user swapped for a link, e.g. to another instance's or the CA's,
     # cannot steer root to another file)
-    from="$(dirname "$1")" name="$(basename "$1")" take_from="$1" take_named=""
+    from="$(dirname "$1")" name="$(basename "$1")" take_from="$1" take_to="$2" take_named=""
     if ! in_dir "${from}" true; then
         warn "${from} is not a plain directory (a link?): $1 left in place;" \
              "move its contents to $2 yourself and run $0 again"
@@ -1168,6 +1221,10 @@ take_file() {
                 [ -L "./$0" ] && exit 1
                 exec 3< "./$0" || exit 1
                 s="$(stat -L -c "%F:%h:%d:%i" /dev/fd/3)" || exit 1
+                # (the very file the name, not a link swapped in before the
+                # open, leads to)
+                [ -L "./$0" ] && exit 1
+                [ "$(stat -c "%d:%i" "./$0")" = "${s#*:*:}" ] || exit 1
                 case "${s}" in
                     "regular file:1:"* | "regular empty file:1:"*) ;;
                     *) exit 1 ;;
@@ -1224,6 +1281,7 @@ put_back() {
 
 # The config names the file take_file wrote: the staged original goes
 commit_take() {
+    begin_critical
     # (the new place is named: see interrupted)
     take_named=1
     # (the new copy on disk before the original goes)
@@ -1238,7 +1296,8 @@ commit_take() {
     fi
     unlink "${stage}/file"
     rmdir "${stage}"
-    stage="" take_named=""
+    stage="" take_named="" take_to=""
+    end_critical
 }
 
 # The config could not be made to name NEW, which take_file wrote from
