@@ -357,8 +357,10 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
     // Issuing needs the CA key: say at once if this user cannot read it
     // (e.g. a key an upgrade could not move to where the web UI's user
     // owns it), rather than only on each request
+    // (only opened: reading the key here would leave a copy of it in freed
+    // memory)
     let ca_key = config.ca_key_path();
-    if let Err(e) = corevpn_config::generator::read_regular_file(&ca_key, 1 << 20) {
+    if let Err(e) = corevpn_config::generator::open_regular_file(&ca_key) {
         if e.kind() != std::io::ErrorKind::NotFound {
             error!(
                 "Cannot read the CA key {}: {e}. Client configs cannot be issued until this \
@@ -366,6 +368,22 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
                  or <prefix>/lib/corevpn, and run it again)",
                 ca_key.display()
             );
+        }
+    }
+
+    // (once here, not on every config issued)
+    if config.security.tls_auth {
+        match config.client_ta_key() {
+            Ok(Some(_)) => {}
+            Ok(None) => warn!(
+                "tls-auth is on, but {} is missing or not an OpenVPN static key: client \
+                 configs are issued without tls-auth, as the server runs",
+                config.ta_key_path().display()
+            ),
+            Err(e) => error!(
+                "Cannot read {}: {e}. Client configs cannot be issued until this user can",
+                config.ta_key_path().display()
+            ),
         }
     }
 

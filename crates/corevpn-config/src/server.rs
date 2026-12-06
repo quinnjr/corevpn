@@ -82,11 +82,21 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    Ok(env_text_value(
+        &text,
+        var,
+        Path::new("/run/openrc").is_dir(),
+    ))
+}
+
+/// The value environment file `text` gives `var`, as `env_file_value`;
+/// with `openrc`, as the OpenRC services' shell reads it (an unquoted value
+/// ends at a blank before `#`)
+fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
     let mut value = None;
     for line in text.lines() {
         let line = line.trim();
         // (`export` and any blank, as a shell reads it)
-        let openrc = Path::new("/run/openrc").is_dir();
         let line = line
             .strip_prefix("export")
             .filter(|rest| rest.starts_with(char::is_whitespace))
@@ -102,7 +112,12 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
         // (under OpenRC the services source the file: a blank and `#` end
         // an unquoted value there)
         if openrc && !rest.starts_with(['"', '\'']) {
-            if let Some(at) = rest.find(" #").or_else(|| rest.find("\t#")) {
+            // (the first blank, space or tab, before a `#`)
+            let comment = rest
+                .char_indices()
+                .zip(rest.chars().skip(1))
+                .find(|((_, c), next)| c.is_whitespace() && *next == '#');
+            if let Some(((at, _), _)) = comment {
                 rest = rest[..at].trim_end();
             }
         }
@@ -112,7 +127,7 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
             .unwrap_or(rest);
         value = Some(unquoted.to_string());
     }
-    Ok(value.filter(|v| !v.is_empty()))
+    value.filter(|v| !v.is_empty())
 }
 
 /// `path` resolved where it can be: `./data` and `data`, or a link and its
@@ -1233,7 +1248,7 @@ impl ServerConfig {
             // not text, too large): it runs without tls-auth, so its
             // clients must too
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                tracing::warn!("{e}; issuing without tls-auth, as the server runs");
+                tracing::debug!("{e}; issuing without tls-auth, as the server runs");
                 return Ok(None);
             }
             Err(e) => return Err(e),
@@ -1241,7 +1256,8 @@ impl ServerConfig {
         // Not a static key (e.g. empty): the server, reading the same file,
         // runs without tls-auth, so its clients must too
         let Ok(key) = corevpn_crypto::cert::parse_static_key(&text) else {
-            tracing::warn!(
+            // (debug: the web UI warns once, at startup)
+            tracing::debug!(
                 "{}: not an OpenVPN static key; issuing without tls-auth, as the \
                  server runs",
                 path.display()
@@ -1551,6 +1567,22 @@ mod tests {
         assert_eq!(
             env_file_value(&env, "COREVPN_CA_KEY").unwrap().as_deref(),
             Some("/c")
+        );
+        let comment = "COREVPN_CA_KEY=/k/ca.key\t#old #note\n";
+        assert_eq!(
+            env_text_value(comment, "COREVPN_CA_KEY", true).as_deref(),
+            Some("/k/ca.key"),
+            "openrc"
+        );
+        assert_eq!(
+            env_text_value(comment, "COREVPN_CA_KEY", false).as_deref(),
+            Some("/k/ca.key\t#old #note"),
+            "systemd"
+        );
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY=\"/k # x\"\n", "COREVPN_CA_KEY", true).as_deref(),
+            Some("/k # x"),
+            "quoted"
         );
         std::fs::write(&env, "COREVPN_CA_KEY=/a\n").unwrap();
         assert_eq!(

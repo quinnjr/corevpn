@@ -239,6 +239,22 @@ impl GeneratedConfig {
 /// `limit` bytes (a larger file is an error).
 pub fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<String> {
     use std::io::Read;
+    let file = open_regular_file(path)?;
+    let mut text = String::new();
+    file.take(limit.saturating_add(1))
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: larger than {limit} bytes", path.display()),
+        ));
+    }
+    Ok(text)
+}
+
+/// Open `path` for reading only if it is a regular file, without blocking
+/// on a FIFO (see [`read_regular_file`]); `InvalidData` for anything else
+pub fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -253,16 +269,7 @@ pub fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<String> {
             format!("{}: not a regular file", path.display()),
         ));
     }
-    let mut text = String::new();
-    file.take(limit.saturating_add(1))
-        .read_to_string(&mut text)?;
-    if text.len() as u64 > limit {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{}: larger than {limit} bytes", path.display()),
-        ));
-    }
-    Ok(text)
+    Ok(file)
 }
 
 /// Write a file only its owner can read (it holds a private key), e.g. a

@@ -68,16 +68,19 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
             .collect();
     }
     for var in ["COREVPN_CA_KEY", "COREVPN_REVOCATION_LIST"] {
-        let own = std::env::var(var).ok().filter(|v| !v.is_empty());
+        // (as read below, a value that is not UTF-8 included; compared as
+        // paths, so `a//b` and `a/b` agree)
+        let own = std::env::var_os(var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         let theirs = services
             .iter()
             .map(|files| service_env_value(files, var))
             .collect::<Result<Vec<_>>>()?;
         // (the services must agree, or no one place serves them all)
-        if theirs
-            .windows(2)
-            .any(|pair| pair[0].as_ref().map(|v| &v.1) != pair[1].as_ref().map(|v| &v.1))
-        {
+        if theirs.windows(2).any(|pair| {
+            pair[0].as_ref().map(|v| Path::new(&v.1)) != pair[1].as_ref().map(|v| Path::new(&v.1))
+        }) {
             anyhow::bail!(
                 "The services get different {var} values from their environment \
                  files ({}): make them the same first",
@@ -93,10 +96,11 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
             continue;
         };
         if let Some(own) = own {
-            if own != theirs {
+            if own != Path::new(&theirs) {
                 anyhow::bail!(
-                    "{var} is {own} here but {theirs} in {} for the services: \
+                    "{var} is {} here but {theirs} in {} for the services: \
                      make them the same, so the new PKI goes where they look",
+                    own.display(),
                     file.display()
                 );
             }

@@ -792,8 +792,17 @@ if [ "$#" -gt 0 ]; then
         name="$(basename "$(dirname "$1")")"
         ca_dir="${CA_ROOT}/${name}" rev_dir="${REV_ROOT}/${name}"
     fi
+    # (an instance compared with the main config, as when all run: the main
+    # key it may name and the main CA certificate)
+    inherited_key="" main_cert=""
+    if [ "$1" != /etc/corevpn/config.toml ] && [ -f /etc/corevpn/config.toml ]; then
+        main_dir="$(data_dir_of /etc/corevpn/config.toml)"
+        inherited_key="$(resolved /etc/corevpn/config.toml "${main_dir}" ca_key ca.key)"
+        main_cert="${main_dir}/ca.crt"
+    fi
     status=0
-    isolate "$1" "${2:-${ca_dir}}" "${3:-${rev_dir}}" "${4:-}" "${5:-}" || status=1
+    isolate "$1" "${2:-${ca_dir}}" "${3:-${rev_dir}}" "${4:-${inherited_key}}" \
+        "${5:-${main_cert}}" || status=1
     exit "${status}"
 fi
 
