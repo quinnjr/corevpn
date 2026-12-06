@@ -426,6 +426,12 @@ mask_held() {
         if systemctl is-active --quiet "${unit}" \
             && systemctl mask --runtime "${unit}" >/dev/null 2>&1; then
             printf '%s\n' "${unit}" >> "${HOLD}.masked"
+            # (a unit file in /etc/systemd/system outranks the mask in /run)
+            if [ "$(systemctl show -p LoadState --value "${unit}" 2>/dev/null)" != masked ]; then
+                warn "${unit} could not be kept from restarting (a copy of its unit" \
+                     "file in /etc/systemd/system outranks the mask): the upgrade" \
+                     "may restart it, and it will not start until its ta.key is fixed"
+            fi
         fi
     done < "${HOLD}"
 }
@@ -445,6 +451,35 @@ unmask_held() {
     rm -f "${HOLD}.masked"
 }
 
+
+# start_enabled: starts the enabled VPN server and web UI (except a held
+# server, and the web UI bound to it), for an upgrade from a package that
+# stopped them first (which were running is not known)
+start_enabled() {
+    if [ ! -d /run/systemd/system ]; then
+        return 0
+    fi
+    for unit in corevpn-server.service corevpn-web.service; do
+        if ! systemctl is-enabled --quiet "${unit}" 2>/dev/null; then
+            continue
+        fi
+        if [ -f "${HOLD}" ] && grep -qxF "${unit}" "${HOLD}"; then
+            warn "${unit} was stopped for the upgrade and cannot start until its" \
+                 "ta.key is fixed (see above): the VPN it serves is down until then"
+            continue
+        fi
+        # (the web UI's unit binds to the main server's: starting it would
+        # start a held server too, and fail with it)
+        if [ "${unit}" = corevpn-web.service ] && [ -f "${HOLD}" ] \
+            && grep -qxF corevpn-server.service "${HOLD}" \
+            && ! systemctl is-active --quiet corevpn-server.service; then
+            warn "corevpn-web.service cannot start before corevpn-server.service" \
+                 "(held, see above): start it once that one runs"
+            continue
+        fi
+        systemctl start "${unit}" >/dev/null 2>&1 || true
+    done
+}
 
 # main_list_held MAIN_DATA_DIR MAIN_LIST: the unit of an instance reading
 # the main list (through the main data directory, by any name, or by
@@ -1175,6 +1210,7 @@ chmod 0750 "${REV_ROOT}"
 case "${1:-}" in
     --restart-running) restart_running; exit 0 ;;
     --mask-held) mask_held; exit 0 ;;
+    --start-enabled) start_enabled; exit 0 ;;
     --unmask-held) unmask_held; exit 0 ;;
 esac
 if [ "$#" -gt 0 ]; then

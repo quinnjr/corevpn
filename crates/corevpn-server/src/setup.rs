@@ -28,6 +28,14 @@ struct PkiLocations {
     revocation_list: Option<PathBuf>,
 }
 
+/// Whether `key` is the revocation list `list` or its lock file
+fn key_is_list(key: &Path, list: &Path) -> bool {
+    let mut lock = list.as_os_str().to_owned();
+    lock.push(".lock");
+    corevpn_config::server::same_place(key, list)
+        || corevpn_config::server::same_place(key, Path::new(&lock))
+}
+
 /// Whether `key` is in `data_dir`, both resolved (a relative or linked
 /// spelling of either, or `..`, as the kernel opens them)
 fn key_in_data_dir(key: &Path, data_dir: &Path) -> bool {
@@ -184,6 +192,18 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
              copy): set COREVPN_CA_KEY (or security.ca_key) to another place",
             key_path.display()
         );
+    }
+    // (nor the revocation list, or its lock: the first revocation would
+    // write over the key)
+    if let Some(list) = &revocation_list {
+        if key_is_list(&key_path, &data_dir.join(list)) {
+            anyhow::bail!(
+                "The CA key {} cannot be the revocation list {} (or its lock): set \
+                 COREVPN_CA_KEY and COREVPN_REVOCATION_LIST to different places",
+                key_path.display(),
+                data_dir.join(list).display()
+            );
+        }
     }
     // (one under the data directory is made with it)
     if let Some(dir) = key_path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -742,6 +762,17 @@ mod tests {
             Path::new("/srv/ca/ca.key"),
             Path::new("data")
         ));
+    }
+
+    #[test]
+    fn the_ca_key_is_never_the_revocation_list() {
+        let list = Path::new("/var/lib/corevpn-revocation/revoked-clients.json");
+        assert!(key_is_list(list, list));
+        assert!(key_is_list(
+            Path::new("/var/lib/corevpn-revocation/revoked-clients.json.lock"),
+            list
+        ));
+        assert!(!key_is_list(Path::new("/var/lib/corevpn-ca/ca.key"), list));
     }
 
     #[test]

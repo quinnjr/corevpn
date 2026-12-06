@@ -56,14 +56,13 @@ case "$1" in
             # again; isolate-ca-key said how to fix it)
             /usr/lib/corevpn/isolate-ca-key --restart-running || true
             # (an older package's prerm stopped them first: which were
-            # running is not known here, so the admin is told)
+            # running is not known, so the enabled ones are started)
             if [ -e /run/corevpn-stopped-for-upgrade ]; then
                 rm -f /run/corevpn-stopped-for-upgrade
+                /usr/lib/corevpn/isolate-ca-key --start-enabled || true
                 echo "corevpn: the previous package stopped corevpn-server and" \
-                     "corevpn-web for this upgrade: start again those you run" \
-                     "(systemctl start corevpn-server corevpn-web); a server named" \
-                     "above as unable to read its ta.key cannot start until that" \
-                     "is fixed" >&2
+                     "corevpn-web for this upgrade; the enabled ones were started" \
+                     "again: start any other you run" >&2
             fi
         fi
 

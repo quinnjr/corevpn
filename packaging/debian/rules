@@ -38,5 +38,9 @@ override_dh_auto_clean:
 	rm -rf $(CARGO_HOME)
 
 override_dh_installsystemd:
-	dh_installsystemd --name=corevpn-server --no-enable --no-start
-	dh_installsystemd --name=corevpn-web --no-enable --no-start
+	# (no stop or restart around upgrades either: postinst restarts the
+	# running services itself, except a server that would not start again)
+	dh_installsystemd --name=corevpn-server --no-enable --no-start \
+		--no-stop-on-upgrade --no-restart-after-upgrade
+	dh_installsystemd --name=corevpn-web --no-enable --no-start \
+		--no-stop-on-upgrade --no-restart-after-upgrade
