@@ -562,6 +562,27 @@ pub fn initialize_pki(
     initialize_pki_with_ca_key(data_dir, &data_dir.join("ca.key"), server_cn, organization)
 }
 
+/// Whether `ca_key` (already joined to `data_dir`, which may be relative) is
+/// another PKI file in `data_dir`, or a name setup stages or backs one up
+/// at: both would be written at one name, and one lost. Compared resolved:
+/// `..` or a linked directory can lead to one too.
+pub fn clashes_with_pki_file(ca_key: &Path, data_dir: &Path) -> bool {
+    let Some(name) = ca_key.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return false;
+    };
+    let dir = ca_key.parent().unwrap_or(Path::new(""));
+    let in_data_dir = crate::server::same_place(dir, data_dir);
+    ["ca.crt", "server.crt", "server.key", "ta.key"]
+        .iter()
+        .any(|other| {
+            crate::server::same_place(ca_key, &data_dir.join(other))
+                || in_data_dir
+                    && (name == format!("{other}.new")
+                        || name == format!("{other}.corevpn-old")
+                        || name.starts_with(&format!(".{other}.new.")))
+        })
+}
+
 /// Like [`initialize_pki`], with the CA's private key written to `ca_key`
 /// (e.g. outside the VPN server's reach; see `security.ca_key`). A new
 /// key file is given its directory's owner. That directory must exist
@@ -575,18 +596,12 @@ pub fn initialize_pki_with_ca_key(
 ) -> Result<(CertificateAuthority, String)> {
     use std::fs;
 
-    // (the CA key never shares a name with another PKI file: both would be
-    // staged at one name, and one lost)
-    // (compared resolved: `..` or a linked directory can lead to one too)
-    // (ca_key is already joined to data_dir, which may be relative)
-    for other in ["ca.crt", "server.crt", "server.key", "ta.key"] {
-        if crate::server::same_place(ca_key, &data_dir.join(other)) {
-            return Err(ConfigError::ValidationError(format!(
-                "The CA key cannot be {}, another PKI file: name another place \
-                 (e.g. ca.key, or /var/lib/corevpn-ca/ca.key)",
-                ca_key.display()
-            )));
-        }
+    if clashes_with_pki_file(ca_key, data_dir) {
+        return Err(ConfigError::ValidationError(format!(
+            "The CA key cannot be {}, another PKI file (or its staged or backup \
+             copy): name another place (e.g. ca.key, or /var/lib/corevpn-ca/ca.key)",
+            ca_key.display()
+        )));
     }
     // (checked before the data directory is made, so a refusal leaves
     // nothing; the data directory itself is made here, and a key directory
@@ -745,6 +760,19 @@ pub fn initialize_pki_with_ca_key(
     };
     let mut existed = [false; 5];
     let mut backed = [false; 5];
+    // (an old file that can be neither linked nor read, e.g. a root-only key
+    // an older root-run setup left for a non-root run, is moved aside
+    // instead: it must be put back, never removed, if the run stops)
+    let mut moved = [false; 5];
+    let undo = |moved: &[bool; 5], upto: usize| {
+        for (j, (path, _, _)) in files[..upto].iter().enumerate() {
+            if moved[j] {
+                let _ = restore_backup(&backup(path), path);
+            } else {
+                let _ = fs::remove_file(backup(path));
+            }
+        }
+    };
     for (i, (path, _, _)) in files.iter().enumerate() {
         // A leftover backup is removed only if it is this very file (a hard
         // link an interrupted setup left); anything else there may be the
@@ -754,9 +782,7 @@ pub fn initialize_pki_with_ca_key(
                 let _ = fs::remove_file(backup(path));
             } else {
                 remove_staged(&files);
-                for (path, _, _) in &files[..i] {
-                    let _ = fs::remove_file(backup(path));
-                }
+                undo(&moved, i);
                 return Err(std::io::Error::other(format!(
                     "{} exists (left by an interrupted setup?) and may be the only \
                      copy of an old file: move it away, then run setup again",
@@ -767,12 +793,14 @@ pub fn initialize_pki_with_ca_key(
         }
         existed[i] = fs::symlink_metadata(path).is_ok();
         backed[i] = existed[i] && keep_copy(path, &backup(path)).is_ok();
+        if existed[i] && !backed[i] && move_aside(path, &backup(path)).is_ok() {
+            moved[i] = true;
+            backed[i] = true;
+        }
         if existed[i] && !backed[i] {
             // (no way to put it back if a later rename failed)
             remove_staged(&files);
-            for (path, _, _) in &files[..i] {
-                let _ = fs::remove_file(backup(path));
-            }
+            undo(&moved, i);
             return Err(std::io::Error::other(format!(
                 "could not keep a copy of {} while replacing it ({} is in the \
                  way?): nothing was replaced",
@@ -805,10 +833,19 @@ pub fn initialize_pki_with_ca_key(
                 }
             }
             remove_staged(&files);
+            // (old files moved aside and not yet replaced go back too)
+            for &j in &ORDER[n..] {
+                if moved[j] && restore_backup(&backup(&files[j].0), &files[j].0).is_err() {
+                    lost.push(j);
+                }
+            }
             // (the backups of files that could not be put back stay: they
             // are the only copies of the old ones)
             let mut kept = Vec::new();
             for (j, (path, _, _)) in files.iter().enumerate() {
+                if moved[j] && !lost.contains(&j) {
+                    continue;
+                }
                 if lost.contains(&j) {
                     kept.push(format!(
                         "{} (in {})",
@@ -852,12 +889,29 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// Whether hard links fail, as on filesystems without them
     static NO_HARD_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether no copy can be kept at all, as of a file this user cannot read
+    static NO_COPIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Moves `path` aside to `to`, for an old file no copy of can be kept
+fn move_aside(path: &Path, to: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(to).is_ok() {
+        return Err(std::io::Error::other(format!(
+            "{} is in the way",
+            to.display()
+        )));
+    }
+    std::fs::rename(path, to)
 }
 
 /// Keep a copy of `path` (a file or link) at `copy`, to put back: a hard
 /// link, else (no hard links here, e.g. vfat or some network mounts) a
 /// private copy with its mode and owner, or for a link the link itself
 fn keep_copy(path: &Path, copy: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if NO_COPIES.get() {
+        return Err(std::io::Error::other("no copies"));
+    }
     #[cfg(test)]
     let linked = if NO_HARD_LINKS.get() {
         Err(std::io::Error::other("no hard links"))
@@ -1283,6 +1337,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_old_file_no_copy_can_be_kept_of_is_moved_aside_and_put_back() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        initialize_pki(&data, "old.example.com", "Test Org").unwrap();
+        let old_crt = std::fs::read_to_string(data.join("ca.crt")).unwrap();
+        let old_ta = std::fs::read_to_string(data.join("ta.key")).unwrap();
+        NO_COPIES.set(true);
+        FAIL_RENAME.set(Some("ca.key"));
+        let failed = initialize_pki(&data, "new.example.com", "Test Org");
+        FAIL_RENAME.set(None);
+        // (every old file back, also those not yet replaced)
+        let crt_after = std::fs::read_to_string(data.join("ca.crt")).unwrap();
+        let ta_after = std::fs::read_to_string(data.join("ta.key")).unwrap();
+        let made = initialize_pki(&data, "new.example.com", "Test Org");
+        NO_COPIES.set(false);
+        assert!(failed.is_err());
+        assert_eq!(crt_after, old_crt);
+        assert_eq!(ta_after, old_ta);
+        made.unwrap();
+        assert_ne!(
+            std::fs::read_to_string(data.join("ca.crt")).unwrap(),
+            old_crt
+        );
+        for name in ["ca.crt", "ca.key", "server.crt", "server.key", "ta.key"] {
+            assert!(!data.join(format!("{name}.corevpn-old")).exists(), "{name}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_copy_is_only_ever_of_a_regular_file() {
@@ -1428,6 +1512,15 @@ mod tests {
                 Ok(_) => false,
             };
         assert!(refused(&data.join("keys/../ta.key")));
+        // (nor a staged or backup copy's name)
+        assert!(refused(&data.join("ca.crt.new")));
+        assert!(refused(&data.join("ta.key.corevpn-old")));
+        assert!(refused(&data.join(".server.key.new.1.a.tmp")));
+        assert!(!clashes_with_pki_file(&data.join("ca.key"), &data));
+        assert!(!clashes_with_pki_file(
+            &dir.path().join("ca.crt.new"),
+            &data
+        ));
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&data, data.join("here")).unwrap();
