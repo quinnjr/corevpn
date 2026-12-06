@@ -1645,16 +1645,20 @@ mod tests {
             Ok(Some(PathBuf::from("keys/ca.key"))),
             "inside"
         );
-        let key = PathBuf::from("/var/lib/corevpn-ca/ca.key");
-        let same = "[server]\ndata_dir = \"/var/lib/corevpn\"\n\
-                    [security]\nca_key = \"/var/lib/corevpn-ca/ca.key\"\n";
-        assert_eq!(read(same, data), Ok(Some(key.clone())));
+        // (a place apart that is never there, whatever this host has
+        // installed, e.g. the packaged /var/lib/corevpn-ca/ca.key)
+        let key = dir.path().join("pkg-ca/ca.key");
+        let same = format!(
+            "[server]\ndata_dir = \"/var/lib/corevpn\"\n[security]\nca_key = {:?}\n",
+            key.display().to_string()
+        );
+        assert_eq!(read(&same, data), Ok(Some(key.clone())));
         // Without data_dir, the config is for the default one
-        let default = "[security]\nca_key = \"/var/lib/corevpn-ca/ca.key\"\n";
-        assert_eq!(read(default, &default_data_dir()), Ok(Some(key.clone())));
+        let default = format!("[security]\nca_key = {:?}\n", key.display().to_string());
+        assert_eq!(read(&default, &default_data_dir()), Ok(Some(key.clone())));
         // A key that does not exist yet (e.g. the packaged default on a
         // fresh install) belongs to no CA: a new PKI anywhere uses it
-        assert_eq!(read(same, Path::new("/srv/new")), Ok(Some(key.clone())));
+        assert_eq!(read(&same, Path::new("/srv/new")), Ok(Some(key.clone())));
         // An existing CA's key, for another directory: a new PKI elsewhere
         // neither takes it over nor silently puts its own in the server's
         // reach

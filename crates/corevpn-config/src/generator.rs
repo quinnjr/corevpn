@@ -329,33 +329,6 @@ pub fn write_new_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io
     write_file_atomically(path, content.as_ref(), 0o600, None, false, true)
 }
 
-/// Like [`write_private_file`], for the service's own files in its data
-/// directory: a new file is given the directory's owner (the service user,
-/// also when `setup` runs as root), so the service can read its keys.
-pub fn write_service_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(
-        path,
-        content.as_ref(),
-        0o600,
-        Some((path, true)),
-        true,
-        true,
-    )
-}
-
-/// A world-readable service file (e.g. a certificate), owned like
-/// [`write_service_private_file`]'s.
-pub fn write_service_public_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(
-        path,
-        content.as_ref(),
-        0o644,
-        Some((path, true)),
-        true,
-        true,
-    )
-}
-
 /// Create `path` (never an existing file, nor through a symlink) with
 /// `content` and `mode`; a partly written file is removed
 fn create_new_file(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {

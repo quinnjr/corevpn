@@ -31,7 +31,7 @@ LockPersonality=yes
 CapabilityBoundingSet=
 
 # Writable directories
-ReadWritePaths=-/var/lib/corevpn-revocation /var/log/corevpn
+ReadWritePaths=-/var/lib/corevpn-revocation
 
 # Environment
 Environment=RUST_LOG=info
