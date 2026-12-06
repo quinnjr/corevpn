@@ -28,6 +28,25 @@ struct PkiLocations {
     revocation_list: Option<PathBuf>,
 }
 
+/// The value a service reading `files` in order gets for `var` (the first
+/// that sets it), with that file. One that cannot be read may set it: an
+/// error, not "unset".
+fn service_env_value(files: &[PathBuf], var: &str) -> Result<Option<(PathBuf, String)>> {
+    for file in files {
+        let value = corevpn_config::server::env_file_value(file, var).with_context(|| {
+            format!(
+                "Cannot read {}, which may set {var} for the services: run setup as \
+                 a user that can (e.g. root)",
+                file.display()
+            )
+        })?;
+        if let Some(value) = value {
+            return Ok(Some((file.clone(), value)));
+        }
+    }
+    Ok(None)
+}
+
 /// Where `setup` puts a new PKI in `data_dir`'s CA key and revocation list:
 /// where COREVPN_CA_KEY and COREVPN_REVOCATION_LIST say, else where the
 /// config being replaced (in `config_dir`) put them for this data directory
@@ -38,31 +57,39 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
     // The services take these from their environment files over the
     // config: a new PKI placed by the config alone would land where they do
     // not look (and the key perhaps in the server's reach)
-    let mut env_files = vec![config_dir.join("environment")];
-    if config_dir == Path::new("/etc/corevpn") {
-        env_files.push(PathBuf::from("/etc/conf.d/corevpn-server"));
-        env_files.push(PathBuf::from("/etc/conf.d/corevpn-web"));
+    // Each service's files, in the order it reads them: the environment
+    // file, else (under OpenRC, for the main config) its own conf.d file
+    let environment = config_dir.join("environment");
+    let mut services = vec![vec![environment.clone()]];
+    if config_dir == Path::new("/etc/corevpn") && Path::new("/run/openrc").is_dir() {
+        services = ["corevpn-server", "corevpn-web"]
+            .iter()
+            .map(|name| vec![environment.clone(), Path::new("/etc/conf.d").join(name)])
+            .collect();
     }
     for var in ["COREVPN_CA_KEY", "COREVPN_REVOCATION_LIST"] {
         let own = std::env::var(var).ok().filter(|v| !v.is_empty());
-        // (the first file that sets it, as `env_overrides` in the packages'
-        // isolate-ca-key reads them)
-        let mut found = None;
-        for file in &env_files {
-            // (one that cannot be read may set it: refused, not skipped)
-            let value = corevpn_config::server::env_file_value(file, var).with_context(|| {
-                format!(
-                    "Cannot read {}, which may set {var} for the services: run setup as \
-                     a user that can (e.g. root)",
-                    file.display()
-                )
-            })?;
-            if let Some(value) = value {
-                found = Some((file, value));
-                break;
-            }
+        let theirs = services
+            .iter()
+            .map(|files| service_env_value(files, var))
+            .collect::<Result<Vec<_>>>()?;
+        // (the services must agree, or no one place serves them all)
+        if theirs
+            .windows(2)
+            .any(|pair| pair[0].as_ref().map(|v| &v.1) != pair[1].as_ref().map(|v| &v.1))
+        {
+            anyhow::bail!(
+                "The services get different {var} values from their environment \
+                 files ({}): make them the same first",
+                theirs
+                    .iter()
+                    .flatten()
+                    .map(|(file, value)| format!("{value} in {}", file.display()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
-        let Some((file, theirs)) = found else {
+        let Some((file, theirs)) = theirs.into_iter().flatten().next() else {
             continue;
         };
         if let Some(own) = own {
@@ -103,8 +130,9 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
     let key_path = ca_key
         .as_ref()
         .map_or_else(|| data_dir.join("ca.key"), |key| data_dir.join(key));
+    // (one under the data directory is made with it)
     if let Some(dir) = key_path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        if dir != data_dir && !dir.is_dir() {
+        if !dir.starts_with(data_dir) && !dir.is_dir() {
             anyhow::bail!(
                 "The CA key's directory {} does not exist: create it, owned by the \
                  user that issues certificates (e.g. the web UI's) and mode 0700",
@@ -630,4 +658,29 @@ fn setup_okta_oauth(theme: &ColorfulTheme) -> Result<corevpn_config::server::OAu
         external_url: None,
         session_lifetime_sec: 86400,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_service_gets_the_first_value_its_files_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("environment");
+        let confd = dir.path().join("corevpn-web");
+        // (an empty value sets nothing: the next file's counts)
+        std::fs::write(&env, "COREVPN_CA_KEY=\n").unwrap();
+        std::fs::write(&confd, "COREVPN_CA_KEY=/b/ca.key\n").unwrap();
+        let files = [env.clone(), confd.clone()];
+        let got = service_env_value(&files, "COREVPN_CA_KEY").unwrap();
+        assert_eq!(got, Some((confd, "/b/ca.key".to_string())));
+        std::fs::write(&env, "COREVPN_CA_KEY=/a/ca.key\n").unwrap();
+        let got = service_env_value(&files, "COREVPN_CA_KEY").unwrap();
+        assert_eq!(got, Some((env, "/a/ca.key".to_string())));
+        assert_eq!(
+            service_env_value(&files, "COREVPN_REVOCATION_LIST").unwrap(),
+            None
+        );
+    }
 }

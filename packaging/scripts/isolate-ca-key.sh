@@ -91,21 +91,24 @@ env_value() {
 }
 
 # Whether the services of CONFIG (with data directory DATA_DIR) get VAR
-# from their environment: its environment file, and for the main config
-# the OpenRC conf.d files. Warns if it names a path in DATA_DIR (which the
-# move leaves).
+# from their environment: its environment file, else (the main config,
+# under OpenRC) each service's own conf.d file. Warns if it names a path in
+# DATA_DIR (which the move leaves), or if the services would get different
+# values (then nothing is moved for VAR either).
 env_overrides() {
-    files="$(dirname "$1")/environment"
-    if [ "$1" = /etc/corevpn/config.toml ]; then
-        files="${files} /etc/conf.d/corevpn-server /etc/conf.d/corevpn-web"
-    fi
-    value=""
-    for file in ${files}; do
-        value="$(env_value "${file}" "$3")"
-        if [ -n "${value}" ]; then
-            break
+    file="$(dirname "$1")/environment"
+    value="$(env_value "${file}" "$3")"
+    if [ -z "${value}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
+        server_value="$(env_value /etc/conf.d/corevpn-server "$3")"
+        web_value="$(env_value /etc/conf.d/corevpn-web "$3")"
+        if [ "${server_value}" != "${web_value}" ]; then
+            warn "/etc/conf.d/corevpn-server and /etc/conf.d/corevpn-web give the" \
+                 "server and the web UI different $3 values: make them the same (or" \
+                 "set it in ${file}) and run $0 again"
+            return 0
         fi
-    done
+        value="${server_value}" file=/etc/conf.d/corevpn-server
+    fi
     if [ -z "${value}" ]; then
         return 1
     fi
@@ -447,6 +450,15 @@ isolate() {
     isolate_revocations "${config}" "${data_dir}" "${rev_dir}" || status=1
 
     if env_overrides "${config}" "${data_dir}" COREVPN_CA_KEY; then
+        # (the environment names the key, but one left in the data
+        # directory is still within the server's reach)
+        for leftover in "${data_dir}/ca.key" "${data_dir}/ca.key.corevpn-old"; do
+            if [ -e "${leftover}" ] || [ -L "${leftover}" ]; then
+                warn "${leftover} is a CA key the VPN server can read, besides the" \
+                     "one the environment names: remove it (or keep it elsewhere if" \
+                     "you still need that CA)"
+            fi
+        done
         return 0
     fi
     # The main config's key, moved already: followed by an instance sharing

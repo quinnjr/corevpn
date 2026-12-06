@@ -3,12 +3,6 @@
 # Configuration file path
 #COREVPN_CONFIG="/etc/corevpn/config.toml"
 
-# User to run as: its own, the only one that can read the CA private key
-# (/var/lib/corevpn-ca). Its group is the server's, to read the server's
-# certificates and ta.key and update the revocation list.
-# (COREVPN_USER, the former setting, no longer applies). Another user must
-# own /var/lib/corevpn-ca and the CA key in it.
-#COREVPN_WEB_USER="corevpn-web"
 #COREVPN_GROUP="corevpn"
 
 # Web UI listen address

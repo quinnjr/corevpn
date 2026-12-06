@@ -6,9 +6,9 @@ description="Web-based administration interface for CoreVPN"
 
 command="/usr/bin/corevpn-server"
 command_args="web --config ${COREVPN_CONFIG:-/etc/corevpn/config.toml} --listen ${COREVPN_WEB_LISTEN:-127.0.0.1:8080}"
-# Its own user, the only one that can read the CA private key
-# (another user must own /var/lib/corevpn-ca, where the CA key is)
-command_user="${COREVPN_WEB_USER:-corevpn-web}:${COREVPN_GROUP:-corevpn}"
+# Its own user, the only one that can read the CA private key (the
+# packages keep /var/lib/corevpn-ca and /var/lib/corevpn-revocation its)
+command_user="corevpn-web:${COREVPN_GROUP:-corevpn}"
 command_background=true
 
 # Its own directories, writable by its user
@@ -45,7 +45,7 @@ start_pre() {
     # Create necessary directories
     if [ -n "${COREVPN_USER:-}" ]; then
         ewarn "COREVPN_USER no longer applies to ${RC_SVCNAME}: it runs as ${command_user%%:*}"
-        ewarn "(COREVPN_WEB_USER), the owner of the CA key in /var/lib/corevpn-ca"
+        ewarn "the owner of the CA key in /var/lib/corevpn-ca"
     fi
 
     checkpath -d -m 0750 -o ${command_user} /run/corevpn-web
@@ -53,8 +53,11 @@ start_pre() {
 
     # Check for admin password
     if [ -z "${COREVPN_ADMIN_PASSWORD}" ]; then
+        # (only the password: sourcing the whole file here would undo the
+        # CA key's and revocation list's places chosen above)
         if [ -f /etc/corevpn/environment ]; then
-            . /etc/corevpn/environment
+            COREVPN_ADMIN_PASSWORD="$(. /etc/corevpn/environment
+                printf '%s' "${COREVPN_ADMIN_PASSWORD:-}")"
         fi
     fi
 

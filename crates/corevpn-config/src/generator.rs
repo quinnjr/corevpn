@@ -519,8 +519,9 @@ pub fn initialize_pki_with_ca_key(
 
     // (checked before the data directory is made, so a refusal leaves
     // nothing; the data directory itself is made here)
+    // (one under the data directory is made with it, below)
     if let Some(dir) = ca_key.parent().filter(|d| !d.as_os_str().is_empty()) {
-        if dir != data_dir && !dir.is_dir() {
+        if !dir.starts_with(data_dir) && !dir.is_dir() {
             return Err(ConfigError::ValidationError(format!(
                 "The CA key's directory {} does not exist: create it, owned by the \
                  user that issues certificates (e.g. the web UI's) and mode 0700",
@@ -529,6 +530,9 @@ pub fn initialize_pki_with_ca_key(
         }
     }
     fs::create_dir_all(data_dir)?;
+    if let Some(dir) = ca_key.parent().filter(|d| d.starts_with(data_dir)) {
+        fs::create_dir_all(dir)?;
+    }
 
     // Generate CA
     let ca = CertificateAuthority::new(
@@ -1248,6 +1252,15 @@ mod tests {
             old_crt
         );
         assert!(!data.join("ca.crt.corevpn-old").exists());
+    }
+
+    #[test]
+    fn a_key_directory_under_a_new_data_directory_is_made_with_it() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("new");
+        let key = data.join("ca").join("ca.key");
+        initialize_pki_with_ca_key(&data, &key, "vpn.example.com", "Test Org").unwrap();
+        assert!(key.is_file());
     }
 
     #[test]

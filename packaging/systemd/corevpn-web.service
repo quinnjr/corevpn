@@ -10,9 +10,8 @@ Type=simple
 # Its own user, the only one that can read the CA private key
 # (/var/lib/corevpn-ca, security.ca_key); in the corevpn group to read the
 # server's certificates and ta.key (it writes the revocation list in
-# /var/lib/corevpn-revocation, which the server reads). To run it as another
-# user, also give that user /var/lib/corevpn-ca, its key and
-# /var/lib/corevpn-revocation.
+# /var/lib/corevpn-revocation, which the server reads). The packages keep
+# /var/lib/corevpn-ca and /var/lib/corevpn-revocation this user's.
 User=corevpn-web
 Group=corevpn
 
