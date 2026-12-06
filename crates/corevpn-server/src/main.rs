@@ -354,6 +354,21 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
         );
     }
 
+    // Issuing needs the CA key: say at once if this user cannot read it
+    // (e.g. a key an upgrade could not move to where the web UI's user
+    // owns it), rather than only on each request
+    let ca_key = config.ca_key_path();
+    if let Err(e) = corevpn_config::generator::read_regular_file(&ca_key, 1 << 20) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            error!(
+                "Cannot read the CA key {}: {e}. Client configs cannot be issued until this \
+                 user can (packages: see the warnings of /usr/lib/corevpn/isolate-ca-key, \
+                 and run it again)",
+                ca_key.display()
+            );
+        }
+    }
+
     info!("Dashboard: http://{}", listen);
     info!("Username: {}", webui::ADMIN_USERNAME);
     info!("Password: (from {} env var)", webui::ADMIN_PASSWORD_ENV);

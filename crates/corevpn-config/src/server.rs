@@ -1215,6 +1215,11 @@ impl ServerConfig {
         if within(&list, &configured_dir) {
             return Ok(None);
         }
+        // (a list that does not exist yet, e.g. the packaged default on a
+        // fresh install, holds nothing to keep apart: it is used)
+        if !list.exists() {
+            return Ok(Some(list));
+        }
         Err(format!(
             "{} keeps its revocation list apart, in {}, for the data directory {}. \
              Set COREVPN_REVOCATION_LIST to where the list for {} goes (e.g. \
@@ -1266,6 +1271,11 @@ impl ServerConfig {
         // In the old data directory, not kept apart: the new one's default
         if within(&key, &configured_dir) {
             return Ok(None);
+        }
+        // (a key that does not exist yet, e.g. the packaged default on a
+        // fresh install, belongs to no CA: the new one's goes there)
+        if !key.exists() {
+            return Ok(Some(key));
         }
         Err(format!(
             "{} keeps its CA key apart, in {}, for the data directory {}. Set \
@@ -1337,9 +1347,19 @@ mod tests {
         // Without data_dir, the config is for the default one
         let default = "[security]\nca_key = \"/var/lib/corevpn-ca/ca.key\"\n";
         assert_eq!(read(default, &default_data_dir()), Ok(Some(key.clone())));
-        // A new PKI elsewhere neither takes over this CA's key nor silently
-        // puts its own in the server's reach
-        assert!(read(same, Path::new("/srv/new")).is_err());
+        // A key that does not exist yet (e.g. the packaged default on a
+        // fresh install) belongs to no CA: a new PKI anywhere uses it
+        assert_eq!(read(same, Path::new("/srv/new")), Ok(Some(key.clone())));
+        // An existing CA's key, for another directory: a new PKI elsewhere
+        // neither takes it over nor silently puts its own in the server's
+        // reach
+        let existing = dir.path().join("kept.key");
+        std::fs::write(&existing, "key").unwrap();
+        let kept = format!(
+            "[server]\ndata_dir = \"/var/lib/corevpn\"\n[security]\nca_key = {:?}\n",
+            existing.display().to_string()
+        );
+        assert!(read(&kept, Path::new("/srv/new")).is_err());
         // A key in the old data directory (even spelled out) was not kept
         // apart: the new directory's default
         let inside = "[server]\ndata_dir = \"/var/lib/corevpn\"\n\
@@ -1381,7 +1401,20 @@ mod tests {
             ServerConfig::revocation_list_for_new_pki(&path, data),
             Ok(Some(PathBuf::from("/var/lib/corevpn-revocation/r.json")))
         );
-        // Kept apart for another directory: the caller must choose
+        // Not there yet: used, for a new PKI anywhere
+        assert_eq!(
+            ServerConfig::revocation_list_for_new_pki(&path, Path::new("/srv/new")),
+            Ok(Some(PathBuf::from("/var/lib/corevpn-revocation/r.json")))
+        );
+        // An existing list kept apart for another directory: the caller
+        // must choose
+        let existing = dir.path().join("kept.json");
+        std::fs::write(&existing, "{}").unwrap();
+        let kept = format!(
+            "[server]\ndata_dir = \"/var/lib/corevpn\"\n[security]\nrevocation_list = {:?}\n",
+            existing.display().to_string()
+        );
+        std::fs::write(&path, kept).unwrap();
         assert!(ServerConfig::revocation_list_for_new_pki(&path, Path::new("/srv/new")).is_err());
         // In the old data directory: the new one's default
         let inside = "[server]\ndata_dir = \"/var/lib/corevpn\"\n\

@@ -109,7 +109,9 @@ env_overrides() {
         "$2"/* | [!/]*)
             warn "${file} sets $3=${value}, in the VPN server's data directory," \
                  "which the web UI (${WEB_USER}) cannot write and the server can" \
-                 "read: move it (e.g. under ${CA_ROOT} or ${REV_ROOT}) and update ${file}"
+                 "read: move it (e.g. under ${CA_ROOT} or ${REV_ROOT}) and update ${file}" \
+                 "(until then the web UI cannot issue client configs or record" \
+                 "revocations)"
             ;;
     esac
     return 0
@@ -294,7 +296,8 @@ isolate_revocations() {
     # it), named by an instance
     at="$(resolved "$1" "$2" revocation_list revoked-clients.json)"
     if [ -n "${MAIN_NEW_LIST:-}" ] && { [ "${at}" = "${MAIN_NEW_LIST}" ] \
-        || [ "${at}" = "${MAIN_OLD_LIST}" ]; }; then
+        || [ "${at}" = "${MAIN_OLD_LIST}" ] || { [ "${at}" = "${main_data_dir}/revoked-clients.json" ] \
+            && [ ! -e "${at}" ] && [ ! -L "${at}" ]; }; }; then
         if same_ca_cert "$2"; then
             # Sharing the main CA: it shares the list too, where it now is
             if [ "${at}" != "${MAIN_NEW_LIST}" ]; then
@@ -396,7 +399,8 @@ isolate() {
     if security_elsewhere "${config}"; then
         warn "skipping ${config}: it writes security settings as dotted keys or" \
              "an inline table, which this script cannot read; move its CA key" \
-             "and revocation list out of the data directory yourself"
+             "and revocation list out of the data directory yourself (until" \
+             "then the web UI, as ${WEB_USER}, cannot issue client configs)"
         return 1
     fi
 
@@ -417,8 +421,12 @@ isolate() {
         return 0
     fi
     # The main config's key, moved already: followed
-    if [ -n "${MAIN_OLD_KEY:-}" ] && [ "${MAIN_OLD_KEY}" != "${MAIN_NEW_KEY}" ] \
-        && [ "$(resolved "${config}" "${data_dir}" ca_key ca.key)" = "${MAIN_OLD_KEY}" ]; then
+    # (also the main data directory's default key, emptied by an earlier
+    # run, for an instance added since)
+    at="$(resolved "${config}" "${data_dir}" ca_key ca.key)"
+    if [ -n "${MAIN_NEW_KEY:-}" ] && [ "${at}" != "${MAIN_NEW_KEY}" ] \
+        && { [ "${at}" = "${MAIN_OLD_KEY}" ] || { [ "${at}" = "${main_data_dir}/ca.key" ] \
+            && [ ! -e "${at}" ] && [ ! -L "${at}" ]; }; }; then
         set_security "${config}" ca_key "${MAIN_NEW_KEY}"
         return
     fi
@@ -461,8 +469,14 @@ isolate() {
     if [ -e "${old_key}" ] || [ -L "${old_key}" ]; then
         if [ -e "${new_key}" ] || [ -L "${new_key}" ]; then
             warn "both ${old_key} and ${new_key} exist: keep the one matching" \
-                 "${data_dir}/ca.crt in ${new_key}, remove the other and run $0 again"
+                 "${data_dir}/ca.crt in ${new_key}, remove the other and run $0 again" \
+                 "(until then the web UI cannot issue client configs)"
             return 0
+        fi
+        # A backup an interrupted `setup` left (a hard link to the key) would
+        # make the key look hard-linked elsewhere and keep it from moving
+        if [ -f "${old_key}.corevpn-old" ] && [ "${old_key}" -ef "${old_key}.corevpn-old" ]; then
+            unlink "${old_key}.corevpn-old"
         fi
         if ! take_file "${old_key}" "${new_key}" 0600; then
             warn "nothing can issue until a CA key is in place"

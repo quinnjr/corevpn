@@ -23,6 +23,76 @@ static KEY: Emoji<'_, '_> = Emoji("🔑 ", "");
 static GEAR: Emoji<'_, '_> = Emoji("⚙️  ", "");
 
 /// Run interactive CLI setup
+/// Where a new PKI's CA key and revocation list go
+struct PkiLocations {
+    ca_key: Option<PathBuf>,
+    revocation_list: Option<PathBuf>,
+}
+
+/// Where `setup` puts a new PKI in `data_dir`'s CA key and revocation list:
+/// where COREVPN_CA_KEY and COREVPN_REVOCATION_LIST say, else where the
+/// config being replaced (in `config_dir`) put them for this data directory
+/// (e.g. the packaged /var/lib/corevpn-ca, which only the web UI's user can
+/// read). Refuses when the services' environment files set them otherwise.
+fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations> {
+    let config_path = config_dir.join("config.toml");
+    // The services take these from their environment files over the
+    // config: a new PKI placed by the config alone would land where they do
+    // not look (and the key perhaps in the server's reach)
+    let mut env_files = vec![config_dir.join("environment")];
+    if config_dir == Path::new("/etc/corevpn") {
+        env_files.push(PathBuf::from("/etc/conf.d/corevpn-server"));
+        env_files.push(PathBuf::from("/etc/conf.d/corevpn-web"));
+    }
+    for var in ["COREVPN_CA_KEY", "COREVPN_REVOCATION_LIST"] {
+        let own = std::env::var(var).ok().filter(|v| !v.is_empty());
+        // (the first file that sets it, as `env_overrides` in the packages'
+        // isolate-ca-key reads them)
+        let Some((file, theirs)) = env_files
+            .iter()
+            .find_map(|file| corevpn_config::server::env_file_value(file, var).map(|v| (file, v)))
+        else {
+            continue;
+        };
+        if let Some(own) = own {
+            if own != theirs {
+                anyhow::bail!(
+                    "{var} is {own} here but {theirs} in {} for the services: \
+                     make them the same, so the new PKI goes where they look",
+                    file.display()
+                );
+            }
+            continue;
+        }
+        anyhow::bail!(
+            "{} sets {var} for the services: set it for setup too (e.g. \
+             `set -a; . {}; set +a` first), so the new PKI goes where they look",
+            file.display(),
+            file.display()
+        );
+    }
+    let from_env = |var: &str| {
+        std::env::var_os(var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let revocation_list = match from_env("COREVPN_REVOCATION_LIST") {
+        Some(list) => Some(list),
+        None => ServerConfig::revocation_list_for_new_pki(&config_path, data_dir)
+            .map_err(anyhow::Error::msg)?,
+    };
+    let ca_key = match from_env("COREVPN_CA_KEY") {
+        Some(key) => Some(key),
+        None => {
+            ServerConfig::ca_key_for_new_pki(&config_path, data_dir).map_err(anyhow::Error::msg)?
+        }
+    };
+    Ok(PkiLocations {
+        ca_key,
+        revocation_list,
+    })
+}
+
 pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     let term = Term::stdout();
     term.clear_screen()?;
@@ -34,6 +104,10 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     println!("  This wizard will help you set up a secure VPN server");
     println!("  in just a few minutes. No Linux expertise required!");
     println!();
+
+    // Where the new PKI's CA key and revocation list go, decided (or
+    // refused) before any question is asked
+    let locations = new_pki_locations(Path::new("/etc/corevpn"), data_dir)?;
 
     let theme = ColorfulTheme::default();
 
@@ -195,62 +269,12 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     // (the directories are created below, once nothing refuses)
     let config_dir = PathBuf::from("/etc/corevpn");
 
-    // Build config. The CA key goes where COREVPN_CA_KEY says, else where
-    // the config being replaced put it for this data directory (e.g. the
-    // packaged /var/lib/corevpn-ca, which only the web UI's user can read).
+    // Build config, with the PKI locations decided above
     let config_path = config_dir.join("config.toml");
     let mut config = ServerConfig::default_config(&public_host);
     config.server.data_dir = data_dir.to_path_buf();
-    // The services take these from their environment files over the
-    // config: a new PKI placed by the config alone would land where they do
-    // not look (and the key perhaps in the server's reach)
-    let mut env_files = vec![config_dir.join("environment")];
-    if config_dir == Path::new("/etc/corevpn") {
-        env_files.push(PathBuf::from("/etc/conf.d/corevpn-server"));
-        env_files.push(PathBuf::from("/etc/conf.d/corevpn-web"));
-    }
-    for var in ["COREVPN_CA_KEY", "COREVPN_REVOCATION_LIST"] {
-        let own = std::env::var(var).ok().filter(|v| !v.is_empty());
-        // (the first file that sets it, as `env_overrides` in the packages'
-        // isolate-ca-key reads them)
-        let Some((file, theirs)) = env_files
-            .iter()
-            .find_map(|file| corevpn_config::server::env_file_value(file, var).map(|v| (file, v)))
-        else {
-            continue;
-        };
-        if let Some(own) = own {
-            if own != theirs {
-                anyhow::bail!(
-                    "{var} is {own} here but {theirs} in {} for the services: \
-                     make them the same, so the new PKI goes where they look",
-                    file.display()
-                );
-            }
-            continue;
-        }
-        anyhow::bail!(
-            "{} sets {var} for the services: set it for setup too (e.g. \
-             `set -a; . {}; set +a` first), so the new PKI goes where they look",
-            file.display(),
-            file.display()
-        );
-    }
-    // (and the revocation list where the replaced config kept it, e.g. the
-    // packaged /var/lib/corevpn-revocation, which the web UI's user writes)
-    let list_env = std::env::var_os("COREVPN_REVOCATION_LIST").filter(|v| !v.is_empty());
-    if list_env.is_none() {
-        config.security.revocation_list =
-            ServerConfig::revocation_list_for_new_pki(&config_path, data_dir)
-                .map_err(anyhow::Error::msg)?;
-    }
-    config.apply_revocation_list_override(list_env);
-    let ca_key_env = std::env::var_os("COREVPN_CA_KEY").filter(|v| !v.is_empty());
-    if ca_key_env.is_none() {
-        config.security.ca_key =
-            ServerConfig::ca_key_for_new_pki(&config_path, data_dir).map_err(anyhow::Error::msg)?;
-    }
-    config.apply_ca_key_override(ca_key_env);
+    config.security.revocation_list = locations.revocation_list;
+    config.security.ca_key = locations.ca_key;
     // (only once nothing above refuses, so a refused setup leaves nothing)
     std::fs::create_dir_all(&config_dir).context("Failed to create config directory")?;
     std::fs::create_dir_all(data_dir).context("Failed to create data directory")?;

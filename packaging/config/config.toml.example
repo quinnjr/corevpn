@@ -49,19 +49,24 @@ mtu = 1420
 cipher = "chacha20-poly1305"
 
 # Revoked-clients list (default: revoked-clients.json in data_dir). The
-# packages keep it where the web UI's user (corevpn-web) writes it and the
-# server reads it, so the server's data directory needs no group write
-# access; `setup` keeps this setting. Point it at storage shared by the web
-# UI and every server instance if they run separately.
+# packages set it in /etc/corevpn/config.toml (and each instance's config)
+# to where the web UI's user (corevpn-web) writes it and the server reads
+# it, e.g. /var/lib/corevpn-revocation/revoked-clients.json, so the server's
+# data directory needs no group write access; `setup` keeps this setting.
+# Point it at storage shared by the web UI and every server instance if
+# they run separately. Left unset here, so a config copied from this file
+# for another instance never shares the main server's list.
 # Revoke with: corevpn-server revoke --user <name>
-revocation_list = "/var/lib/corevpn-revocation/revoked-clients.json"
+# revocation_list = "/var/lib/corevpn-revocation/revoked-clients.json"
 
 # CA private key (default: ca.key in data_dir). Only issuing (the web UI and
 # `corevpn-server client`) needs it, so it lives where the VPN server cannot
-# read it: the packages create this directory for the web UI's user
-# (corevpn-web, mode 0700), and `setup` keeps this setting. Also settable
-# with COREVPN_CA_KEY.
-ca_key = "/var/lib/corevpn-ca/ca.key"
+# read it: the packages set it in /etc/corevpn/config.toml (and each
+# instance's config) to a directory of the web UI's user (corevpn-web, mode
+# 0700), e.g. /var/lib/corevpn-ca/ca.key, and `setup` keeps this setting.
+# Left unset here, so a config copied from this file for another instance
+# never names the main CA's key. Also settable with COREVPN_CA_KEY.
+# ca_key = "/var/lib/corevpn-ca/ca.key"
 
 # Minimum TLS version
 tls_min_version = "1.3"
