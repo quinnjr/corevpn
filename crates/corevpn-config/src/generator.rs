@@ -703,6 +703,26 @@ pub fn initialize_pki_with_ca_key(
     // Put in place in this order: the CA certificate just before its key,
     // which goes last
     const ORDER: [usize; 5] = [2, 3, 4, 1, 0];
+    let backup = |path: &Path| {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".corevpn-old");
+        path.with_file_name(name)
+    };
+    // A leftover backup that is not its file (a run killed between its
+    // renames) may be the only copy of an old file, and a staged file beside
+    // it the only copy of a new one: refused before anything is touched
+    for (path, _, _) in &files {
+        if fs::symlink_metadata(backup(path)).is_ok() && !same_file(path, &backup(path)) {
+            return Err(std::io::Error::other(format!(
+                "{} exists (left by an interrupted setup?) and may be the only copy \
+                 of an old file, as a .new file beside the PKI files may be of a new \
+                 one: put the right files in place, move the others away, then run \
+                 setup again",
+                backup(path).display()
+            ))
+            .into());
+        }
+    }
     for (i, (path, content, mode)) in files.iter().enumerate() {
         let stage = staged(path);
         // Never written through a FIFO or device at the staging name (it is
@@ -767,11 +787,6 @@ pub fn initialize_pki_with_ca_key(
     // The old files are kept (hard links) until all new ones are in place:
     // a rename that fails anyway puts every replaced one back, so the CA
     // key never ends up beside another CA's certificate
-    let backup = |path: &Path| {
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        name.push(".corevpn-old");
-        path.with_file_name(name)
-    };
     let mut existed = [false; 5];
     let mut backed = [false; 5];
     // (an old file that can be neither linked nor read, e.g. a root-only key
@@ -1352,6 +1367,22 @@ mod tests {
         assert_ne!(
             std::fs::read_to_string(data.join("ca.crt")).unwrap(),
             old_crt
+        );
+    }
+
+    #[test]
+    fn a_run_killed_between_renames_is_never_cleaned_up_blindly() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        initialize_pki(&data, "old.example.com", "Test Org").unwrap();
+        // (ca.crt renamed into place, ca.key not yet: its new key staged)
+        std::fs::write(data.join("ca.crt.corevpn-old"), "old cert").unwrap();
+        std::fs::write(data.join("ca.key.new"), "the new CA's key").unwrap();
+        assert!(initialize_pki(&data, "new.example.com", "Test Org").is_err());
+        assert_eq!(
+            std::fs::read_to_string(data.join("ca.key.new")).unwrap(),
+            "the new CA's key"
         );
     }
 
