@@ -202,7 +202,7 @@ async fn create_client(
             }
         };
     let ca_key =
-        match corevpn_config::generator::read_regular_file(&state.config.ca_key_path(), 1 << 20) {
+        match corevpn_config::generator::read_secret_file(&state.config.ca_key_path(), 1 << 20) {
             Ok(k) => k,
             Err(e) => {
                 tracing::error!("Failed to read CA key: {}", e);
@@ -277,7 +277,7 @@ async fn download_client_config(
             }
         };
     let ca_key =
-        match corevpn_config::generator::read_regular_file(&state.config.ca_key_path(), 1 << 20) {
+        match corevpn_config::generator::read_secret_file(&state.config.ca_key_path(), 1 << 20) {
             Ok(k) => k,
             Err(e) => {
                 tracing::error!("Failed to read CA key: {}", e);
@@ -425,7 +425,7 @@ async fn download_client_config_mobile(
             }
         };
     let ca_key =
-        match corevpn_config::generator::read_regular_file(&state.config.ca_key_path(), 1 << 20) {
+        match corevpn_config::generator::read_secret_file(&state.config.ca_key_path(), 1 << 20) {
             Ok(k) => k,
             Err(e) => {
                 tracing::error!("Failed to read CA key: {}", e);
@@ -523,7 +523,7 @@ async fn quick_generate_download(
             }
         };
     let ca_key =
-        match corevpn_config::generator::read_regular_file(&state.config.ca_key_path(), 1 << 20) {
+        match corevpn_config::generator::read_secret_file(&state.config.ca_key_path(), 1 << 20) {
             Ok(k) => k,
             Err(e) => {
                 tracing::error!("Failed to read CA key: {}", e);

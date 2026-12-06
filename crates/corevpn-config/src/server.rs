@@ -101,13 +101,22 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
             .strip_prefix("export")
             .filter(|rest| rest.starts_with(char::is_whitespace))
             .map_or(line, str::trim_start);
-        // (blanks around `=` too, as systemd reads the file)
-        let Some(rest) = line
-            .strip_prefix(var)
-            .and_then(|r| r.trim_start().strip_prefix('='))
-        else {
+        // (blanks around `=` too, as systemd reads the file; under OpenRC,
+        // where the shell reads it, `VAR =` is no assignment, and a blank
+        // right after `=` ends an empty value)
+        let Some(rest) = line.strip_prefix(var).and_then(|r| {
+            if openrc {
+                r.strip_prefix('=')
+            } else {
+                r.trim_start().strip_prefix('=')
+            }
+        }) else {
             continue;
         };
+        if openrc && rest.starts_with(char::is_whitespace) {
+            value = None;
+            continue;
+        }
         let mut rest = rest.trim();
         // A quoted value is what is between its quotes, when only blanks or
         // (under OpenRC) a comment follow them
@@ -191,17 +200,28 @@ fn within(path: &Path, dir: &Path) -> bool {
     path.starts_with(resolve(dir))
 }
 
-/// Relative `path` joined to `dir`, with `..` taken from `dir`'s real
-/// place, as the kernel takes it (`dir` need not exist yet)
-fn joined(path: &Path, dir: &Path) -> PathBuf {
+/// `path` (relative to `dir` unless absolute) as the kernel opens it: links
+/// that exist followed, `..` taken from where they lead (`dir` need not
+/// exist yet)
+pub fn joined(path: &Path, dir: &Path) -> PathBuf {
     use std::path::Component;
+    if path.is_absolute() {
+        return resolve(path);
+    }
     let mut at = resolve(dir);
     for component in path.components() {
         match component {
             Component::ParentDir => {
                 at.pop();
             }
-            Component::Normal(name) => at.push(name),
+            Component::Normal(name) => {
+                at.push(name);
+                // (a link on the way is followed before any `..` after it,
+                // as the kernel does)
+                if let Ok(real) = at.canonicalize() {
+                    at = real;
+                }
+            }
             _ => {}
         }
     }
@@ -1457,6 +1477,25 @@ where
 #[cfg(test)]
 mod tests {
     #[test]
+    fn dot_dot_after_a_link_is_taken_where_the_link_leads() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let elsewhere = dir.path().join("ca/sub");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&elsewhere, data.join("keys")).unwrap();
+            let key = Path::new("keys/../ca.key");
+            assert_eq!(
+                super::joined(key, &data),
+                dir.path().canonicalize().unwrap().join("ca/ca.key")
+            );
+            assert!(super::escapes(key, &data));
+        }
+    }
+
+    #[test]
     fn directories_not_there_yet_compare_resolved() {
         let dir = tempfile::tempdir().unwrap();
         let new = dir.path().join("srv/corevpn");
@@ -1578,6 +1617,20 @@ mod tests {
         assert_eq!(
             env_file_value(&env, "COREVPN_CA_KEY").unwrap().as_deref(),
             Some("/c")
+        );
+        // (under OpenRC, a blank after `=` ends an empty value, and `VAR =`
+        // sets nothing)
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY= # set later\n", "COREVPN_CA_KEY", true),
+            None
+        );
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY = /x\n", "COREVPN_CA_KEY", true),
+            None
+        );
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY = /x\n", "COREVPN_CA_KEY", false).as_deref(),
+            Some("/x")
         );
         let comment = "COREVPN_CA_KEY=/k/ca.key\t#old #note\n";
         assert_eq!(

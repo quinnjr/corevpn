@@ -14,6 +14,7 @@ readme = "README.md"
 
 [dependencies]
 libc = { workspace = true }
+zeroize = { workspace = true }
 corevpn-crypto = { workspace = true }
 
 # Serialization

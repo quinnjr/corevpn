@@ -114,6 +114,14 @@ env_value() {
         { sub(/\r$/, "") }
         $0 ~ ("^[[:space:]]*(export[[:space:]]+)?" var "[[:space:]]*=") {
             v = $0
+            # (under OpenRC, where the shell reads it, `VAR =` is no
+            # assignment, and a blank right after `=` ends an empty value)
+            if (openrc == 1) {
+                if ($0 !~ ("^[[:space:]]*(export[[:space:]]+)?" var "=")) { next }
+                w = v
+                sub(/^[^=]*=/, "", w)
+                if (w ~ /^[[:space:]]/) { last = ""; next }
+            }
             # (blanks around `=` too, as systemd reads the file)
             sub(/^[^=]*=[[:space:]]*/, "", v)
             # (trailing blanks go before quotes, as setup reads it)
@@ -304,6 +312,22 @@ beside() {
         "${real}") printf '%s\n' "$1" ;;
         "${real}"/*) printf '%s\n' "$1/${p#"${real}"/}" ;;
         *) printf '%s\n' "${p}" ;;
+    esac
+}
+
+# effective CONFIG DATA_DIR KEY DEFAULT VAR: where CONFIG's services find
+# KEY: VAR from their environment if set there (as env_overrides reads it,
+# quietly), else the config's (see resolved)
+effective() {
+    v="$(env_value "$(dirname "$1")/environment" "$5")"
+    if [ -z "${v}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
+        v="$(env_value /etc/conf.d/corevpn-server "$5")"
+    fi
+    case "${v}" in
+        "") resolved "$1" "$2" "$3" "$4" ;;
+        /*) norm "${v}" ;;
+        ../* | */../* | */.. | ..) beside "$2" "${v}" ;;
+        *) norm "$2/${v}" ;;
     esac
 }
 
@@ -840,16 +864,19 @@ if [ -f /etc/corevpn/config.toml ]; then
     main_data_dir="$(data_dir_of /etc/corevpn/config.toml)"
     # Where the main config's key and list were and are: an instance
     # naming the old place (or sharing the data directory) follows them
-    old_main_key="$(resolved /etc/corevpn/config.toml "${main_data_dir}" ca_key ca.key)"
-    old_main_list="$(resolved /etc/corevpn/config.toml "${main_data_dir}" revocation_list revoked-clients.json)"
+    # (also a place its environment file names, which the move renames there)
+    old_main_key="$(effective /etc/corevpn/config.toml "${main_data_dir}" ca_key ca.key COREVPN_CA_KEY)"
+    old_main_list="$(effective /etc/corevpn/config.toml "${main_data_dir}" revocation_list \
+        revoked-clients.json COREVPN_REVOCATION_LIST)"
 fi
 isolate /etc/corevpn/config.toml "${CA_ROOT}" "${REV_ROOT}" || status=1
 main_key="${CA_ROOT}/ca.key"
 if [ -f /etc/corevpn/config.toml ]; then
     MAIN_OLD_KEY="${old_main_key}"
-    MAIN_NEW_KEY="$(resolved /etc/corevpn/config.toml "${main_data_dir}" ca_key ca.key)"
+    MAIN_NEW_KEY="$(effective /etc/corevpn/config.toml "${main_data_dir}" ca_key ca.key COREVPN_CA_KEY)"
     MAIN_OLD_LIST="${old_main_list}"
-    MAIN_NEW_LIST="$(resolved /etc/corevpn/config.toml "${main_data_dir}" revocation_list revoked-clients.json)"
+    MAIN_NEW_LIST="$(effective /etc/corevpn/config.toml "${main_data_dir}" revocation_list \
+        revoked-clients.json COREVPN_REVOCATION_LIST)"
     # The main config's own key, which an instance config copied from it
     # names (where it is: in the data directory still, if it could not move)
     main_key="${MAIN_NEW_KEY}"

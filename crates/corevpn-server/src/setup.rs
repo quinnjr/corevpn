@@ -107,7 +107,10 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
                 );
                 continue;
             }
-            if own != Path::new(&theirs) {
+            // (as the services resolve them: relative to the data directory)
+            if corevpn_config::server::joined(&own, data_dir)
+                != corevpn_config::server::joined(Path::new(&theirs), data_dir)
+            {
                 anyhow::bail!(
                     "{var} is {} here but {theirs} in {} for the services: \
                      make them the same, so the new PKI goes where they look",

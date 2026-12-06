@@ -255,6 +255,12 @@ pub fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<String> {
     Ok(text)
 }
 
+/// [`read_regular_file`] for a private key: the text is wiped when dropped,
+/// so no copy of the key stays in freed memory
+pub fn read_secret_file(path: &Path, limit: u64) -> std::io::Result<zeroize::Zeroizing<String>> {
+    read_regular_file(path, limit).map(zeroize::Zeroizing::new)
+}
+
 /// Open `path` for reading only if it is a regular file, without blocking
 /// on a FIFO (see [`read_regular_file`]); `InvalidData` for anything else
 pub fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {

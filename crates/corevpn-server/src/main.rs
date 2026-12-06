@@ -259,7 +259,7 @@ fn generate_client_config(
     // Load CA
     let ca_cert = corevpn_config::generator::read_regular_file(&config.ca_cert_path(), 1 << 20)
         .context("Failed to read CA certificate")?;
-    let ca_key = corevpn_config::generator::read_regular_file(&config.ca_key_path(), 1 << 20)
+    let ca_key = corevpn_config::generator::read_secret_file(&config.ca_key_path(), 1 << 20)
         .context("Failed to read CA key")?;
 
     let ca = CertificateAuthority::from_pem(&ca_cert, &ca_key).context("Failed to load CA")?;
