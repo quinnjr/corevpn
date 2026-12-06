@@ -81,7 +81,7 @@ rm -f /etc/conf.d/corevpn-web
 # Purge data if requested
 if [[ "${PURGE}" == "true" ]]; then
     echo "Purging data..."
-    rm -rf /var/lib/corevpn /var/lib/corevpn-ca
+    rm -rf /var/lib/corevpn /var/lib/corevpn-ca /var/lib/corevpn-revocation
     rm -rf /var/log/corevpn /var/log/corevpn-web /run/corevpn-web
     rm -rf /etc/corevpn
 

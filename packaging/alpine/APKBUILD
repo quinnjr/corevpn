@@ -58,7 +58,7 @@ server() {
 		"$subpkgdir"/usr/lib/corevpn/isolate-ca-key
 
 	# Create directories with proper permissions
-	install -d -m770 "$subpkgdir"/var/lib/corevpn
+	install -d -m750 "$subpkgdir"/var/lib/corevpn
 	install -d -m750 "$subpkgdir"/var/log/corevpn
 	install -d -m750 "$subpkgdir"/etc/corevpn
 }

@@ -70,7 +70,8 @@ configs where the PKI was made, with the same config.toml:
 ⚠️  PKI certificates not configured!
 
 Generate certificates:
-  1. Run locally: corevpn-server setup --data-dir /tmp/pki
+  1. Run locally (the CA key with the rest, for the Secret):
+     COREVPN_CA_KEY=/tmp/pki/ca.key corevpn-server setup --data-dir /tmp/pki
   2. Create the secret:
      kubectl create secret generic {{ include "corevpn.fullname" . }}-pki \
        --from-file=ca.crt=/tmp/pki/ca.crt \

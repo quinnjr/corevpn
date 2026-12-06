@@ -88,7 +88,7 @@ install -m 0755 "${PROJECT_ROOT}/target/release/corevpn-cli" "${PREFIX}/bin/" 2>
 
 # Create directories
 echo "Creating directories..."
-install -d -m 0770 -o corevpn -g corevpn "${DATA_DIR}"
+install -d -m 0750 -o corevpn -g corevpn "${DATA_DIR}"
 install -d -m 0750 -o corevpn -g corevpn "${LOG_DIR}"
 install -d -m 0750 -o root -g corevpn "${CONFIG_DIR}"
 
@@ -111,6 +111,10 @@ fi
 # key from an older install; idempotent)
 install -D -m 0755 "${PROJECT_ROOT}/packaging/scripts/isolate-ca-key.sh" "${PREFIX}/lib/corevpn/isolate-ca-key"
 "${PREFIX}/lib/corevpn/isolate-ca-key" || true
+# A running web UI (as an older version's user) cannot read the moved key
+if [[ -d /run/systemd/system ]]; then
+    systemctl try-restart corevpn-web.service 2>/dev/null || true
+fi
 
 # Install systemd units
 if [[ "${INSTALL_SYSTEMD}" == "true" ]]; then

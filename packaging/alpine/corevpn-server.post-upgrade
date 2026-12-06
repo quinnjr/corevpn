@@ -3,8 +3,8 @@
 # The web UI's own user (added in this release): only it can read the CA
 # private key
 adduser -S -D -H -h /var/lib/corevpn -s /sbin/nologin -G corevpn -g "CoreVPN Web Admin" corevpn-web 2>/dev/null || true
-# Group-writable: the web UI updates the revocation list here
-chmod 770 /var/lib/corevpn
+# (the web UI writes the revocation list in /var/lib/corevpn-revocation)
+chmod 750 /var/lib/corevpn
 
 # Keep the CA private key where only the web UI's user can open it, out of
 # the VPN server's reach, for the main config and each instance (moves a

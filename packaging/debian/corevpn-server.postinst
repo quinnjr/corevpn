@@ -22,8 +22,8 @@ case "$1" in
         fi
 
         # Create directories
-        install -d -m 0770 -o corevpn -g corevpn /var/lib/corevpn
-        chmod 0770 /var/lib/corevpn
+        install -d -m 0750 -o corevpn -g corevpn /var/lib/corevpn
+        chmod 0750 /var/lib/corevpn
         install -d -m 0750 -o corevpn -g corevpn /var/log/corevpn
         install -d -m 0750 -o root -g corevpn /etc/corevpn
 
@@ -46,6 +46,12 @@ case "$1" in
         # the VPN server's reach, for the main config and each instance (moves a
         # key from an older install; idempotent)
         /usr/lib/corevpn/isolate-ca-key || true
+
+        # On upgrade, a running web UI still runs as the old user, which can
+        # no longer read the moved CA key: restart it as corevpn-web
+        if [ -n "${2:-}" ] && [ -d /run/systemd/system ]; then
+            deb-systemd-invoke try-restart corevpn-web.service >/dev/null 2>&1 || true
+        fi
 
         # Create environment file if it doesn't exist
         if [ ! -f /etc/corevpn/environment ]; then

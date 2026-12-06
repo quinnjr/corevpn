@@ -100,8 +100,8 @@ exit 0
 %systemd_post corevpn-server.service corevpn-web.service
 
 # Set up directories
-install -d -m 0770 -o corevpn -g corevpn %{_sharedstatedir}/corevpn
-chmod 0770 %{_sharedstatedir}/corevpn
+install -d -m 0750 -o corevpn -g corevpn %{_sharedstatedir}/corevpn
+chmod 0750 %{_sharedstatedir}/corevpn
 install -d -m 0750 -o corevpn -g corevpn %{_localstatedir}/log/corevpn
 chown root:corevpn %{_sysconfdir}/corevpn
 chmod 0750 %{_sysconfdir}/corevpn
@@ -153,8 +153,7 @@ echo ""
 %config(noreplace) %attr(0644,root,corevpn) %{_sysconfdir}/corevpn/config.toml.example
 %config(noreplace) %attr(0600,root,root) %{_sysconfdir}/corevpn/environment.example
 %{_prefix}/lib/corevpn/isolate-ca-key
-# Group-writable: the web UI (corevpn-web) updates the revocation list here
-%dir %attr(0770,corevpn,corevpn) %{_sharedstatedir}/corevpn
+%dir %attr(0750,corevpn,corevpn) %{_sharedstatedir}/corevpn
 %dir %attr(0750,corevpn,corevpn) %{_localstatedir}/log/corevpn
 
 %files cli

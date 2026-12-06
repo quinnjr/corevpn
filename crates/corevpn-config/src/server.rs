@@ -73,6 +73,17 @@ fn default_max_clients() -> u32 {
     1000
 }
 
+/// Whether two directory paths name one directory, compared resolved:
+/// `./data` and `data`, or a link and its target, are one directory
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let resolve = |dir: &Path| {
+        dir.canonicalize()
+            .or_else(|_| std::path::absolute(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    };
+    resolve(a) == resolve(b)
+}
+
 fn default_data_dir() -> PathBuf {
     PathBuf::from("/var/lib/corevpn")
 }
@@ -1106,20 +1117,12 @@ impl ServerConfig {
     /// re-formatted, is returned: a link to any other file (e.g. the CA key)
     /// cannot carry its contents into a client config.
     pub fn client_ta_key(&self) -> std::io::Result<Option<String>> {
-        use std::io::Read;
         if !self.security.tls_auth {
             return Ok(None);
         }
         let path = self.ta_key_path();
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NONBLOCK);
-        }
-        let file = match options.open(&path) {
-            Ok(file) => file,
+        let text = match crate::generator::read_regular_file(&path, 64 * 1024) {
+            Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
@@ -1129,14 +1132,31 @@ impl ServerConfig {
                 format!("{}: {why}", path.display()),
             )
         };
-        if !file.metadata()?.is_file() {
-            return Err(invalid("not a regular file"));
-        }
-        let mut text = String::new();
-        file.take(64 * 1024).read_to_string(&mut text)?;
         let key = corevpn_crypto::cert::parse_static_key(&text)
             .map_err(|_| invalid("not an OpenVPN static key"))?;
         Ok(Some(corevpn_crypto::cert::format_static_key(&key)))
+    }
+
+    /// The replaced config's `security.revocation_list`, for a new PKI in
+    /// `data_dir`, if that config is for `data_dir` (see
+    /// [`Self::ca_key_for_new_pki`]): e.g. the packaged
+    /// /var/lib/corevpn-revocation, which the web UI's user can write.
+    pub fn revocation_list_for_new_pki(path: &Path, data_dir: &Path) -> Option<PathBuf> {
+        let value = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|content| toml::from_str::<toml::Value>(&content).ok())?;
+        let list = value
+            .get("security")
+            .and_then(|s| s.get("revocation_list"))
+            .and_then(|k| k.as_str())
+            .filter(|k| !k.is_empty())
+            .map(PathBuf::from)?;
+        let configured_dir = value
+            .get("server")
+            .and_then(|s| s.get("data_dir"))
+            .and_then(|d| d.as_str())
+            .map_or_else(default_data_dir, PathBuf::from);
+        (list.is_relative() || same_dir(&configured_dir, data_dir)).then_some(list)
     }
 
     /// Where `setup` should put the CA key of a new PKI in `data_dir`,
@@ -1172,14 +1192,7 @@ impl ServerConfig {
             .and_then(|s| s.get("data_dir"))
             .and_then(|d| d.as_str())
             .map_or_else(default_data_dir, PathBuf::from);
-        // (compared resolved: `./data` and `data`, or a link and its target,
-        // are one directory)
-        let resolve = |dir: &Path| {
-            dir.canonicalize()
-                .or_else(|_| std::path::absolute(dir))
-                .unwrap_or_else(|_| dir.to_path_buf())
-        };
-        if key.is_relative() || resolve(&configured_dir) == resolve(data_dir) {
+        if key.is_relative() || same_dir(&configured_dir, data_dir) {
             return Ok(Some(key));
         }
         Err(format!(
@@ -1265,6 +1278,18 @@ mod tests {
         assert_eq!(
             read(dotted, &here.join("y")),
             Ok(Some(PathBuf::from("/k/ca.key")))
+        );
+        // The revocation list carries over only for the same directory
+        let list = "[server]\ndata_dir = \"/var/lib/corevpn\"\n\
+                    [security]\nrevocation_list = \"/var/lib/corevpn-revocation/r.json\"\n";
+        std::fs::write(&path, list).unwrap();
+        assert_eq!(
+            ServerConfig::revocation_list_for_new_pki(&path, data),
+            Some(PathBuf::from("/var/lib/corevpn-revocation/r.json"))
+        );
+        assert_eq!(
+            ServerConfig::revocation_list_for_new_pki(&path, Path::new("/srv/new")),
+            None
         );
         // A relative key is under whichever data directory
         let relative = "[server]\ndata_dir = \"/srv/old\"\n[security]\nca_key = \"ca/ca.key\"\n";

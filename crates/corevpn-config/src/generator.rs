@@ -233,6 +233,31 @@ impl GeneratedConfig {
     }
 }
 
+/// Read a text file the VPN server may have planted something at (its data
+/// directory): opened without blocking (a FIFO cannot hang the reader), only
+/// a regular file (after links, as Kubernetes Secret files are), and at most
+/// `limit` bytes.
+pub fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: not a regular file", path.display()),
+        ));
+    }
+    let mut text = String::new();
+    file.take(limit).read_to_string(&mut text)?;
+    Ok(text)
+}
+
 /// Write a file only its owner can read (it holds a private key), e.g. a
 /// client config; a new file stays the writer's. See
 /// `write_file_atomically`.
@@ -651,6 +676,24 @@ mod tests {
         write_file_atomically(&fifo, b"secret", 0o600, None, true, false).unwrap();
         assert!(std::fs::symlink_metadata(&fifo).unwrap().is_file());
         assert_eq!(std::fs::read(&fifo).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn only_regular_files_are_read_and_only_so_much() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("ca.crt");
+        std::fs::write(&file, "0123456789").unwrap();
+        assert_eq!(read_regular_file(&file, 4).unwrap(), "0123");
+        assert!(read_regular_file(dir.path(), 4).is_err(), "a directory");
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("fifo");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if made.is_ok_and(|s| s.success()) {
+                // (a blocking open would hang: nothing writes to it)
+                assert!(read_regular_file(&fifo, 4).is_err());
+            }
+        }
     }
 
     #[test]

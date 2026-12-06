@@ -46,9 +46,7 @@ RuntimeDirectoryMode=0750
 
 # State directory
 StateDirectory=corevpn/%i
-# Group-writable: the web UI (corevpn-web, group corevpn) updates the
-# revocation list here
-StateDirectoryMode=0770
+StateDirectoryMode=0750
 
 # Log directory
 LogsDirectory=corevpn/%i

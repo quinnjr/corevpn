@@ -85,6 +85,7 @@ post_remove() {
     echo "  /etc/corevpn     - Configuration files"
     echo "  /var/lib/corevpn - Data (certificates, database)"
     echo "  /var/lib/corevpn-ca - The CA private key"
+    echo "  /var/lib/corevpn-revocation - Revoked clients"
     echo "  /var/log/corevpn - Logs"
     echo ""
     echo "Remove them manually if no longer needed."

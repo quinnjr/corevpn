@@ -203,6 +203,10 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     let config_path = config_dir.join("config.toml");
     let mut config = ServerConfig::default_config(&public_host);
     config.server.data_dir = data_dir.to_path_buf();
+    // (and the revocation list where the replaced config kept it, e.g. the
+    // packaged /var/lib/corevpn-revocation, which the web UI's user writes)
+    config.security.revocation_list =
+        ServerConfig::revocation_list_for_new_pki(&config_path, data_dir);
     let ca_key_env = std::env::var_os("COREVPN_CA_KEY").filter(|v| !v.is_empty());
     if ca_key_env.is_none() {
         config.security.ca_key =

@@ -45,9 +45,11 @@ pub struct RevocationList {
 }
 
 impl RevocationList {
-    /// Load the list; a missing or empty file is an empty list
+    /// Load the list; a missing or empty file is an empty list. Read
+    /// without blocking and only from a regular file (see
+    /// [`crate::generator::read_regular_file`]).
     pub fn load(path: &Path) -> Result<Self> {
-        match std::fs::read_to_string(path) {
+        match crate::generator::read_regular_file(path, 64 * 1024 * 1024) {
             Ok(text) if text.trim().is_empty() => Ok(Self::default()),
             Ok(text) => serde_json::from_str::<Self>(&text)
                 .map(Self::collapsed)

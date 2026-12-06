@@ -25,7 +25,7 @@ case "$1" in
         echo "  /etc/corevpn (configuration)"
         echo ""
         echo "To completely remove, run:"
-        echo "  rm -rf /var/lib/corevpn /var/lib/corevpn-ca /var/log/corevpn /etc/corevpn"
+        echo "  rm -rf /var/lib/corevpn /var/lib/corevpn-ca /var/lib/corevpn-revocation /var/log/corevpn /etc/corevpn"
         echo ""
         ;;
 

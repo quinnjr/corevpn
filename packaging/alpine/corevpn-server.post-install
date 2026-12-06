@@ -3,8 +3,8 @@
 # Set up directories with proper permissions
 # (the CA key, once moved below, is corevpn-web's, under /var/lib/corevpn-ca)
 chown -R corevpn:corevpn /var/lib/corevpn /var/log/corevpn
-# The data directory group-writable: the web UI updates the revocation list
-chmod 770 /var/lib/corevpn
+# (the web UI writes the revocation list in /var/lib/corevpn-revocation)
+chmod 750 /var/lib/corevpn
 chmod 750 /var/log/corevpn
 chown root:corevpn /etc/corevpn
 chmod 750 /etc/corevpn

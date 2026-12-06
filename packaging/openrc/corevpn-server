@@ -28,9 +28,7 @@ depend() {
 start_pre() {
     # Create necessary directories
     checkpath -d -m 0750 -o ${command_user} /run/corevpn
-    # Group-writable: the web UI (its own user, in this group) updates the
-    # revocation list here
-    checkpath -d -m 0770 -o ${command_user} /var/lib/corevpn
+    checkpath -d -m 0750 -o ${command_user} /var/lib/corevpn
     checkpath -d -m 0750 -o ${command_user} /var/log/corevpn
 
     # Ensure TUN device exists

@@ -193,20 +193,22 @@ async fn create_client(
     use corevpn_crypto::CertificateAuthority;
 
     // Load CA
-    let ca_cert = match std::fs::read_to_string(state.config.ca_cert_path()) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!("Failed to read CA cert: {}", e);
-            return error_response(500, "Failed to read CA certificate");
-        }
-    };
-    let ca_key = match std::fs::read_to_string(state.config.ca_key_path()) {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::error!("Failed to read CA key: {}", e);
-            return error_response(500, "Failed to read CA key");
-        }
-    };
+    let ca_cert =
+        match corevpn_config::generator::read_regular_file(&state.config.ca_cert_path(), 1 << 20) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("Failed to read CA cert: {}", e);
+                return error_response(500, "Failed to read CA certificate");
+            }
+        };
+    let ca_key =
+        match corevpn_config::generator::read_regular_file(&state.config.ca_key_path(), 1 << 20) {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::error!("Failed to read CA key: {}", e);
+                return error_response(500, "Failed to read CA key");
+            }
+        };
 
     let ca = match CertificateAuthority::from_pem(&ca_cert, &ca_key) {
         Ok(ca) => ca,
@@ -266,20 +268,22 @@ async fn download_client_config(
     use corevpn_crypto::CertificateAuthority;
 
     // Load CA
-    let ca_cert = match std::fs::read_to_string(state.config.ca_cert_path()) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!("Failed to read CA cert: {}", e);
-            return error_response(500, "Failed to read CA certificate");
-        }
-    };
-    let ca_key = match std::fs::read_to_string(state.config.ca_key_path()) {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::error!("Failed to read CA key: {}", e);
-            return error_response(500, "Failed to read CA key");
-        }
-    };
+    let ca_cert =
+        match corevpn_config::generator::read_regular_file(&state.config.ca_cert_path(), 1 << 20) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("Failed to read CA cert: {}", e);
+                return error_response(500, "Failed to read CA certificate");
+            }
+        };
+    let ca_key =
+        match corevpn_config::generator::read_regular_file(&state.config.ca_key_path(), 1 << 20) {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::error!("Failed to read CA key: {}", e);
+                return error_response(500, "Failed to read CA key");
+            }
+        };
 
     let ca = match CertificateAuthority::from_pem(&ca_cert, &ca_key) {
         Ok(ca) => ca,
@@ -412,20 +416,22 @@ async fn download_client_config_mobile(
     use corevpn_crypto::CertificateAuthority;
 
     // Load CA
-    let ca_cert = match std::fs::read_to_string(state.config.ca_cert_path()) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!("Failed to read CA cert: {}", e);
-            return error_response(500, "Failed to read CA certificate");
-        }
-    };
-    let ca_key = match std::fs::read_to_string(state.config.ca_key_path()) {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::error!("Failed to read CA key: {}", e);
-            return error_response(500, "Failed to read CA key");
-        }
-    };
+    let ca_cert =
+        match corevpn_config::generator::read_regular_file(&state.config.ca_cert_path(), 1 << 20) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("Failed to read CA cert: {}", e);
+                return error_response(500, "Failed to read CA certificate");
+            }
+        };
+    let ca_key =
+        match corevpn_config::generator::read_regular_file(&state.config.ca_key_path(), 1 << 20) {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::error!("Failed to read CA key: {}", e);
+                return error_response(500, "Failed to read CA key");
+            }
+        };
 
     let ca = match CertificateAuthority::from_pem(&ca_cert, &ca_key) {
         Ok(ca) => ca,
@@ -508,20 +514,22 @@ async fn quick_generate_download(
     };
 
     // Load CA
-    let ca_cert = match std::fs::read_to_string(state.config.ca_cert_path()) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!("Failed to read CA cert: {}", e);
-            return error_response(500, "Failed to read CA certificate");
-        }
-    };
-    let ca_key = match std::fs::read_to_string(state.config.ca_key_path()) {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::error!("Failed to read CA key: {}", e);
-            return error_response(500, "Failed to read CA key");
-        }
-    };
+    let ca_cert =
+        match corevpn_config::generator::read_regular_file(&state.config.ca_cert_path(), 1 << 20) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("Failed to read CA cert: {}", e);
+                return error_response(500, "Failed to read CA certificate");
+            }
+        };
+    let ca_key =
+        match corevpn_config::generator::read_regular_file(&state.config.ca_key_path(), 1 << 20) {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::error!("Failed to read CA key: {}", e);
+                return error_response(500, "Failed to read CA key");
+            }
+        };
 
     let ca = match CertificateAuthority::from_pem(&ca_cert, &ca_key) {
         Ok(ca) => ca,

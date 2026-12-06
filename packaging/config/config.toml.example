@@ -48,10 +48,13 @@ mtu = 1420
 # Only 256-bit ciphers are accepted; TLS is 1.3 with ML-KEM key exchange only.
 cipher = "chacha20-poly1305"
 
-# Revoked-clients list (default: revoked-clients.json in data_dir). Point it
-# at storage shared by the web UI and every server instance if they run
-# separately. Revoke with: corevpn-server revoke --user <name>
-# revocation_list = "/var/lib/corevpn/revoked-clients.json"
+# Revoked-clients list (default: revoked-clients.json in data_dir). The
+# packages keep it where the web UI's user (corevpn-web) writes it and the
+# server reads it, so the server's data directory needs no group write
+# access; `setup` keeps this setting. Point it at storage shared by the web
+# UI and every server instance if they run separately.
+# Revoke with: corevpn-server revoke --user <name>
+revocation_list = "/var/lib/corevpn-revocation/revoked-clients.json"
 
 # CA private key (default: ca.key in data_dir). Only issuing (the web UI and
 # `corevpn-server client`) needs it, so it lives where the VPN server cannot

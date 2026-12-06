@@ -1,7 +1,9 @@
 # Create CoreVPN directories with proper permissions
 # See tmpfiles.d(5) for syntax
 
-d /var/lib/corevpn 0770 corevpn corevpn -
+d /var/lib/corevpn 0750 corevpn corevpn -
+# The revocation list: written by the web UI, read by the server
+d /var/lib/corevpn-revocation 0750 corevpn-web corevpn -
 # The CA private key: the web UI's alone
 d /var/lib/corevpn-ca 0700 corevpn-web corevpn -
 d /var/log/corevpn 0750 corevpn corevpn -
