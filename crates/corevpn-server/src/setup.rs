@@ -58,6 +58,53 @@ fn check_list_dir(list: &Path, data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Refuses `key`, the new PKI's CA key in `data_dir`, if it exists and an
+/// instance config (`config_dir/NAME/config.toml`) for another data
+/// directory uses it: its environment file's `COREVPN_CA_KEY`, else its
+/// `security.ca_key`, else its data directory's `ca.key`
+fn check_other_instances_key(config_dir: &Path, data_dir: &Path, key: &Path) -> Result<()> {
+    use corevpn_config::server::{joined, same_place};
+    let key = joined(key, Path::new("."));
+    if !key.exists() {
+        return Ok(());
+    }
+    let Ok(entries) = std::fs::read_dir(config_dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let instance = entry.path();
+        let config = instance.join("config.toml");
+        if !config.is_file() {
+            continue;
+        }
+        let Some((instance_dir, configured)) =
+            ServerConfig::data_dir_and_ca_key_of(&config).map_err(anyhow::Error::msg)?
+        else {
+            continue;
+        };
+        if same_place(&instance_dir, data_dir) {
+            continue;
+        }
+        let from_env = service_env_value(&[instance.join("environment")], "COREVPN_CA_KEY")?
+            .map(|(_, v)| PathBuf::from(v));
+        let theirs = from_env
+            .or(configured)
+            .unwrap_or_else(|| PathBuf::from("ca.key"));
+        if joined(&theirs, &instance_dir) == key {
+            anyhow::bail!(
+                "{} is the CA key of the instance {} (data directory {}): a new PKI in \
+                 {} would replace it. Name another place for the new CA's key in \
+                 COREVPN_CA_KEY",
+                key.display(),
+                config.display(),
+                instance_dir.display(),
+                data_dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The value a service reading `files` in order gets for `var` (the first
 /// that sets it), with that file. One that cannot be read may set it: an
 /// error, not "unset".
@@ -189,6 +236,9 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
     let key_path = ca_key
         .as_ref()
         .map_or_else(|| data_dir.join("ca.key"), |key| data_dir.join(key));
+    // (nor another instance's key in use: replaced, that instance's CA
+    // would be lost)
+    check_other_instances_key(config_dir, data_dir, &key_path)?;
     // (refused before anything is asked, as initialize_pki_with_ca_key
     // refuses it)
     if corevpn_config::generator::clashes_with_pki_file(&key_path, data_dir) {
@@ -795,6 +845,44 @@ mod tests {
         // (the data directory by another spelling, made by setup)
         let cwd = std::env::current_dir().unwrap();
         assert!(check_list_dir(&cwd.join("rel-data/list.json"), Path::new("rel-data")).is_ok());
+    }
+
+    #[test]
+    fn another_instances_key_in_use_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("etc");
+        let office = etc.join("office");
+        std::fs::create_dir_all(&office).unwrap();
+        let keys = dir.path().join("ca");
+        std::fs::create_dir_all(&keys).unwrap();
+        let key = keys.join("office.key");
+        let office_data = dir.path().join("office-data");
+        std::fs::write(
+            office.join("config.toml"),
+            format!(
+                "[server]\ndata_dir = \"{}\"\n[security]\nca_key = \"{}\"\n",
+                office_data.display(),
+                key.display()
+            ),
+        )
+        .unwrap();
+        let main_data = dir.path().join("main-data");
+        // (not there yet: nobody's)
+        assert!(check_other_instances_key(&etc, &main_data, &key).is_ok());
+        std::fs::write(&key, "k").unwrap();
+        assert!(check_other_instances_key(&etc, &main_data, &key).is_err());
+        // (that instance's own data directory, set up again: its own key)
+        assert!(check_other_instances_key(&etc, &office_data, &key).is_ok());
+        // (named by its environment file instead)
+        let other = keys.join("other.key");
+        std::fs::write(&other, "k").unwrap();
+        assert!(check_other_instances_key(&etc, &main_data, &other).is_ok());
+        std::fs::write(
+            office.join("environment"),
+            format!("COREVPN_CA_KEY={}\n", other.display()),
+        )
+        .unwrap();
+        assert!(check_other_instances_key(&etc, &main_data, &other).is_err());
     }
 
     #[test]

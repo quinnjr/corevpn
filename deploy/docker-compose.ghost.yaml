@@ -11,9 +11,10 @@
 
 services:
   # Moves the CA private key out of the server's volume (corevpn-pki) into
-  # the one only corevpn-admin mounts (corevpn-ca), once, before the server
-  # starts: e.g. a key
-  # an older version or `setup` left there
+  # the one only corevpn-admin mounts (corevpn-ca), e.g. a key an older
+  # version or `setup` left there. It runs beside the server (which does
+  # not wait for it, so a refusal here never stops the VPN): a server
+  # started before it finishes warns once that it can read the key.
   corevpn-ca-init:
     build:
       context: ..

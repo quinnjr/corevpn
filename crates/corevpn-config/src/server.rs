@@ -1623,6 +1623,48 @@ impl ServerConfig {
         ))
     }
 
+    /// The data directory (default included) and `security.ca_key` the
+    /// config file at `path` names, or `None` if it is missing or blank; an
+    /// unreadable or invalid one is an error (it may name either)
+    pub fn data_dir_and_ca_key_of(
+        path: &Path,
+    ) -> std::result::Result<Option<(PathBuf, Option<PathBuf>)>, String> {
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "Cannot read {}, which may name a CA key in use: run setup as a user \
+                     that can (e.g. root) ({e})",
+                    path.display()
+                ));
+            }
+        };
+        let value = match toml::from_str::<toml::Value>(&content) {
+            Ok(value) => value,
+            Err(_) if is_blank_config(&content) => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "{} is not valid TOML ({e}), and may name a CA key in use: fix it, \
+                     then run setup again",
+                    path.display()
+                ));
+            }
+        };
+        let data_dir = value
+            .get("server")
+            .and_then(|s| s.get("data_dir"))
+            .and_then(|d| d.as_str())
+            .map_or_else(default_data_dir, PathBuf::from);
+        let ca_key = value
+            .get("security")
+            .and_then(|s| s.get("ca_key"))
+            .and_then(|k| k.as_str())
+            .filter(|k| !k.is_empty())
+            .map(PathBuf::from);
+        Ok(Some((data_dir, ca_key)))
+    }
+
     /// Get DH parameters path (for compatibility)
     pub fn dh_path(&self) -> PathBuf {
         self.server.data_dir.join("dh.pem")

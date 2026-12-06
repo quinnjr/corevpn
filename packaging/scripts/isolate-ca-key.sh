@@ -847,6 +847,12 @@ end_critical() {
 # to where it was (moved out by a link: the stage holds its only name), so
 # an interrupted run never strands a CA key or list
 interrupted() {
+    # (a stage made, nothing in it yet)
+    if [ -n "${stage:-}" ] && [ ! -e "${stage}/file" ] && [ ! -L "${stage}/file" ]; then
+        rmdir "${stage}" 2>/dev/null
+        stage="" take_from="" take_to="" take_named="" take_copied=""
+        return 0
+    fi
     if [ -n "${stage:-}" ] && [ -e "${stage}/file" ] && [ -n "${take_from:-}" ]; then
         # (once the config or environment names the new place, finished
         # instead: put back, the key would be in the server's reach again)
@@ -1320,7 +1326,13 @@ put_back() {
         stage="" take_from="" take_to="" take_named="" take_copied=""
         return 0
     fi
-    if in_dir "$(dirname "$1")" mv -fT -- "${stage}/file" "$(basename "$1")"; then
+    # (never over a file made at the old name since, e.g. a list a
+    # revocation just wrote: both kept, named)
+    if in_dir "$(dirname "$1")" sh -c '[ -e "$0" ] || [ -L "$0" ]' "$(basename "$1")"; then
+        warn "$1: $2; and another file is at $1 now: the original is ${stage}/file;" \
+             "keep what you need of both (for a revocation list, every entry), then" \
+             "run $0 again"
+    elif in_dir "$(dirname "$1")" mv -fT -- "${stage}/file" "$(basename "$1")"; then
         rmdir "${stage}"
         warn "$1: $2; left in place"
     else
