@@ -153,8 +153,13 @@ if [[ "${INSTALL_OPENRC}" == "true" ]]; then
 
     install -m 0755 "${PROJECT_ROOT}/packaging/openrc/corevpn-server" /etc/init.d/
     install -m 0755 "${PROJECT_ROOT}/packaging/openrc/corevpn-web" /etc/init.d/
-    install -m 0644 "${PROJECT_ROOT}/packaging/openrc/conf.d/corevpn-server" /etc/conf.d/
-    install -m 0644 "${PROJECT_ROOT}/packaging/openrc/conf.d/corevpn-web" /etc/conf.d/
+    # (an existing one is the admin's, and isolate-ca-key may have renamed
+    # the CA key or revocation list in it: kept)
+    for confd in corevpn-server corevpn-web; do
+        if [[ ! -e "/etc/conf.d/${confd}" ]]; then
+            install -m 0644 "${PROJECT_ROOT}/packaging/openrc/conf.d/${confd}" /etc/conf.d/
+        fi
+    done
 
     # Update binary path if prefix is not /usr
     if [[ "${PREFIX}" != "/usr" ]]; then

@@ -130,6 +130,28 @@ fn within(path: &Path, dir: &Path) -> bool {
     path.starts_with(resolve(dir))
 }
 
+/// Relative `path` joined to `dir`, with `..` taken from `dir`'s real
+/// place, as the kernel takes it (`dir` need not exist yet)
+fn joined(path: &Path, dir: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut at = resolve(dir);
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                at.pop();
+            }
+            Component::Normal(name) => at.push(name),
+            _ => {}
+        }
+    }
+    at
+}
+
+/// Whether relative `path`, joined to `dir`, leads out of it (through `..`)
+fn escapes(path: &Path, dir: &Path) -> bool {
+    !joined(path, dir).starts_with(resolve(dir))
+}
+
 fn default_data_dir() -> PathBuf {
     PathBuf::from("/var/lib/corevpn")
 }
@@ -1237,9 +1259,16 @@ impl ServerConfig {
             .and_then(|s| s.get("data_dir"))
             .and_then(|d| d.as_str())
             .map_or_else(default_data_dir, PathBuf::from);
-        if list.is_relative() || same_dir(&configured_dir, data_dir) {
+        // (a relative one is in the new data directory, unless `..` leads
+        // out of it: then it is a place apart, like an absolute one)
+        if same_dir(&configured_dir, data_dir) || list.is_relative() && !escapes(&list, data_dir) {
             return Ok(Some(list));
         }
+        let list = if list.is_relative() {
+            joined(&list, data_dir)
+        } else {
+            list
+        };
         if within(&list, &configured_dir) {
             return Ok(None);
         }
@@ -1304,9 +1333,17 @@ impl ServerConfig {
             .and_then(|s| s.get("data_dir"))
             .and_then(|d| d.as_str())
             .map_or_else(default_data_dir, PathBuf::from);
-        if key.is_relative() || same_dir(&configured_dir, data_dir) {
+        // (a relative one is in the new data directory, unless `..` leads
+        // out of it: then it is a place apart, like an absolute one, and may
+        // be the old CA's key)
+        if same_dir(&configured_dir, data_dir) || key.is_relative() && !escapes(&key, data_dir) {
             return Ok(Some(key));
         }
+        let key = if key.is_relative() {
+            joined(&key, data_dir)
+        } else {
+            key
+        };
         // In the old data directory, not kept apart: the new one's default
         if within(&key, &configured_dir) {
             return Ok(None);
@@ -1391,6 +1428,29 @@ mod tests {
             "unset"
         );
         assert_eq!(read("[security]\nca_key = \"\"\n", data), Ok(None), "empty");
+        // (a relative key leading out of the new data directory through
+        // `..` is a place apart: the old CA's key there is never replaced)
+        let new = dir.path().join("new");
+        std::fs::create_dir_all(dir.path().join("ca")).unwrap();
+        let up = "[server]\ndata_dir = \"/var/lib/corevpn\"\n[security]\nca_key = \"../ca/ca.key\"\nrevocation_list = \"../ca/list.json\"\n";
+        assert_eq!(
+            read(up, &new),
+            Ok(Some(dir.path().canonicalize().unwrap().join("ca/ca.key"))),
+            "none there yet"
+        );
+        std::fs::write(dir.path().join("ca/ca.key"), "old").unwrap();
+        assert!(read(up, &new).is_err(), "the old CA's");
+        std::fs::write(&path, up).unwrap();
+        std::fs::write(dir.path().join("ca/list.json"), "[]").unwrap();
+        assert!(
+            ServerConfig::revocation_list_for_new_pki(&path, &new).is_err(),
+            "the old list"
+        );
+        assert_eq!(
+            read("[security]\nca_key = \"keys/ca.key\"\n", &new),
+            Ok(Some(PathBuf::from("keys/ca.key"))),
+            "inside"
+        );
         let key = PathBuf::from("/var/lib/corevpn-ca/ca.key");
         let same = "[server]\ndata_dir = \"/var/lib/corevpn\"\n\
                     [security]\nca_key = \"/var/lib/corevpn-ca/ca.key\"\n";

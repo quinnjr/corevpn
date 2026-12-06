@@ -294,7 +294,12 @@ norm() {
         k = 0
         for (i = 1; i <= n; i++) {
             if (part[i] == "" || part[i] == ".") { continue }
-            if (part[i] == "..") { if (k > 0) { k-- } else if (substr($0, 1, 1) != "/") { out[++k] = ".." } ; continue }
+            if (part[i] == "..") {
+                # (above the root is the root; a relative path keeps the
+                # `..` it cannot resolve)
+                if (k > 0 && out[k] != "..") { k-- } else if (substr($0, 1, 1) != "/") { out[++k] = ".." }
+                continue
+            }
             out[++k] = part[i]
         }
         p = ""
@@ -539,8 +544,8 @@ isolate_revocations() {
     named="$(toml_value "$1" security revocation_list)"
     case "${named}" in
         "" | /*) ;;
-        # relative to the data directory
-        *) named="$2/${named}" ;;
+        # relative to the data directory (as the server opens it)
+        *) named="$(beside "$2" "${named}")" ;;
     esac
     if [ -n "${named}" ]; then
         named="$(norm "${named}")"
@@ -684,8 +689,8 @@ isolate() {
     named="$(toml_value "${config}" security ca_key)"
     case "${named}" in
         "" | /*) ;;
-        # relative to the data directory
-        *) named="${data_dir}/${named}" ;;
+        # relative to the data directory (as the server opens it)
+        *) named="$(beside "${data_dir}" "${named}")" ;;
     esac
     if [ -n "${named}" ]; then
         named="$(norm "${named}")"
