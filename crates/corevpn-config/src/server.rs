@@ -109,6 +109,17 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
             continue;
         };
         let mut rest = rest.trim();
+        // A quoted value is what is between its quotes, when only blanks or
+        // (under OpenRC) a comment follow them
+        if let Some(q) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            if let Some(end) = rest[1..].find(q) {
+                let after = rest[1 + end + 1..].trim_start();
+                if after.is_empty() || openrc && after.starts_with('#') {
+                    value = Some(rest[1..1 + end].to_string());
+                    continue;
+                }
+            }
+        }
         // (under OpenRC the services source the file: a blank and `#` end
         // an unquoted value there)
         if openrc && !rest.starts_with(['"', '\'']) {
@@ -1583,6 +1594,16 @@ mod tests {
             env_text_value("COREVPN_CA_KEY=\"/k # x\"\n", "COREVPN_CA_KEY", true).as_deref(),
             Some("/k # x"),
             "quoted"
+        );
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY=\"/k\"  # note\n", "COREVPN_CA_KEY", true).as_deref(),
+            Some("/k"),
+            "quoted, then a comment"
+        );
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY='/k'\t#n\n", "COREVPN_CA_KEY", true).as_deref(),
+            Some("/k"),
+            "single-quoted, then a comment"
         );
         std::fs::write(&env, "COREVPN_CA_KEY=/a\n").unwrap();
         assert_eq!(

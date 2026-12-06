@@ -240,7 +240,10 @@ impl GeneratedConfig {
 pub fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<String> {
     use std::io::Read;
     let file = open_regular_file(path)?;
-    let mut text = String::new();
+    // (sized at once: growing it would leave partial copies, e.g. of a
+    // private key, in freed memory)
+    let size = file.metadata()?.len().min(limit).saturating_add(1);
+    let mut text = String::with_capacity(usize::try_from(size).unwrap_or(0));
     file.take(limit.saturating_add(1))
         .read_to_string(&mut text)?;
     if text.len() as u64 > limit {
@@ -289,13 +292,27 @@ pub fn write_new_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io
 /// directory: a new file is given the directory's owner (the service user,
 /// also when `setup` runs as root), so the service can read its keys.
 pub fn write_service_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o600, Some(path), true, true)
+    write_file_atomically(
+        path,
+        content.as_ref(),
+        0o600,
+        Some((path, true)),
+        true,
+        true,
+    )
 }
 
 /// A world-readable service file (e.g. a certificate), owned like
 /// [`write_service_private_file`]'s.
 pub fn write_service_public_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o644, Some(path), true, true)
+    write_file_atomically(
+        path,
+        content.as_ref(),
+        0o644,
+        Some((path, true)),
+        true,
+        true,
+    )
 }
 
 /// Create `path` (never an existing file, nor through a symlink) with
@@ -341,7 +358,7 @@ fn is_stream_path(path: &Path) -> bool {
 /// Whose ownership a service file written for `like` (in `dir`) takes: the
 /// file it replaces, if it is a regular file, else the directory's.
 #[cfg(unix)]
-fn owner_of(like: &Path, dir: &Path) -> Option<std::fs::Metadata> {
+fn owner_of(like: &Path, dir: &Path, root_yields: bool) -> Option<std::fs::Metadata> {
     let file = std::fs::symlink_metadata(like)
         .ok()
         .filter(|m| m.file_type().is_file());
@@ -353,7 +370,7 @@ fn owner_of(like: &Path, dir: &Path) -> Option<std::fs::Metadata> {
         // older setup wrote as root, takes the directory's owner: the
         // service could not read it otherwise)
         if let (Some(f), Some(d)) = (&file, &dir) {
-            if dir_owner_wins(f.uid(), d.uid()) {
+            if dir_owner_wins(root_yields, f.uid(), d.uid()) {
                 return dir;
             }
         }
@@ -362,9 +379,10 @@ fn owner_of(like: &Path, dir: &Path) -> Option<std::fs::Metadata> {
 }
 
 /// Whether a file owned by `file_uid` in a directory owned by `dir_uid` is
-/// replaced by one of the directory's owner: when only root owns the file
-fn dir_owner_wins(file_uid: u32, dir_uid: u32) -> bool {
-    file_uid == 0 && dir_uid != 0
+/// replaced by one of the directory's owner: when only root owns the file,
+/// and the file may yield (never the CA key)
+fn dir_owner_wins(root_yields: bool, file_uid: u32, dir_uid: u32) -> bool {
+    root_yields && file_uid == 0 && dir_uid != 0
 }
 
 /// Write `content` to `path` atomically with the given mode.
@@ -388,7 +406,7 @@ fn write_file_atomically(
     path: &Path,
     content: &[u8],
     mode: u32,
-    owner_like: Option<&Path>,
+    owner_like: Option<(&Path, bool)>,
     replace: bool,
     through_devices: bool,
 ) -> std::io::Result<()> {
@@ -458,7 +476,7 @@ fn write_file_atomically(
             // replace, else the directory's); anything else stays the
             // writer's, so a file planted at the name (or the directory's
             // owner) never gets a client's key
-            let owner = owner_like.and_then(|like| owner_of(like, dir));
+            let owner = owner_like.and_then(|(like, root_yields)| owner_of(like, dir, root_yields));
             if let Some(owner) = owner {
                 // Not permitted (or a no-op) unless root, which is fine
                 let _ = std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()));
@@ -641,7 +659,11 @@ pub fn initialize_pki_with_ca_key(
             _ => Ok(()),
         };
         let written = removed
-            .and_then(|()| write_file_atomically(&stage, content, *mode, Some(path), true, false))
+            // (the CA key never goes from root to the directory's owner: in
+            // the server's data directory, that is the server's user)
+            .and_then(|()| {
+                write_file_atomically(&stage, content, *mode, Some((path, i != 0)), true, false)
+            })
             .and_then(|()| {
                 if fs::symlink_metadata(&stage)?.file_type().is_file() {
                     Ok(())
@@ -1364,10 +1386,12 @@ mod tests {
 
     #[test]
     fn a_root_owned_file_in_a_service_directory_takes_its_owner() {
-        assert!(dir_owner_wins(0, 999));
-        assert!(!dir_owner_wins(0, 0));
-        assert!(!dir_owner_wins(999, 0));
-        assert!(!dir_owner_wins(998, 999));
+        assert!(dir_owner_wins(true, 0, 999));
+        assert!(!dir_owner_wins(true, 0, 0));
+        assert!(!dir_owner_wins(true, 999, 0));
+        assert!(!dir_owner_wins(true, 998, 999));
+        // (a root-owned CA key stays root's)
+        assert!(!dir_owner_wins(false, 0, 999));
     }
 
     #[test]
@@ -1440,19 +1464,19 @@ mod tests {
         let key = dir.path().join("ca.key");
         // Nothing to replace: the directory's owner
         assert_eq!(
-            ino(owner_of(&key, dir.path())),
+            ino(owner_of(&key, dir.path(), true)),
             ino(std::fs::metadata(dir.path()).ok())
         );
         std::fs::write(&key, "old").unwrap();
         assert_eq!(
-            ino(owner_of(&key, dir.path())),
+            ino(owner_of(&key, dir.path(), true)),
             ino(std::fs::metadata(&key).ok())
         );
         // Never a symlink's target
         let link = dir.path().join("link.key");
         std::os::unix::fs::symlink(&key, &link).unwrap();
         assert_eq!(
-            ino(owner_of(&link, dir.path())),
+            ino(owner_of(&link, dir.path(), true)),
             ino(std::fs::metadata(dir.path()).ok())
         );
     }

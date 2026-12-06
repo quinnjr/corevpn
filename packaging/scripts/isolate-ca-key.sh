@@ -51,8 +51,13 @@ in_dir() {
         dir="$1"
         shift
         parent="$(readlink -f -- "$(dirname -- "${dir}")")" || exit 1
-        if [ "$(stat -L -c %u -- "${parent}")" = 0 ] \
-            && [ $((0$(stat -L -c %a -- "${parent}") & 022)) = 0 ]; then
+        # (refused unless both read: a failed read must never count as safe)
+        uid="$(stat -L -c %u -- "${parent}")" && mode="$(stat -L -c %a -- "${parent}")" \
+            || exit 1
+        case "${uid}${mode}" in
+            "" | *[!0-9]*) exit 1 ;;
+        esac
+        if [ "${uid}" = 0 ] && [ $((0${mode} & 022)) = 0 ]; then
             real="$(readlink -f -- "${dir}")" || exit 1
         else
             real="$(norm "${parent}/$(basename -- "${dir}")")"
@@ -113,8 +118,21 @@ env_value() {
             sub(/^[^=]*=[[:space:]]*/, "", v)
             # (trailing blanks go before quotes, as setup reads it)
             sub(/[[:space:]]+$/, "", v)
+            # (a quoted value is what is between its quotes, when only
+            # blanks or, under OpenRC, a comment follow them)
+            q = substr(v, 1, 1)
+            if (q == "\"" || q == "\047") {
+                end = index(substr(v, 2), q)
+                if (end > 0) {
+                    after = substr(v, end + 2)
+                    sub(/^[[:space:]]+/, "", after)
+                    if (after == "" || (openrc == 1 && substr(after, 1, 1) == "#")) {
+                        last = substr(v, 2, end - 1)
+                        next
+                    }
+                }
+            }
             if (openrc == 1 && v !~ /^["\047]/) { sub(/[[:space:]]+#.*$/, "", v) }
-            if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) { v = substr(v, 2, length(v) - 2) }
             last = v
         }
         END { if (last != "") { print last } }
@@ -168,6 +186,9 @@ env_overrides() {
 # set_env VAR VALUE: sets VAR to VALUE wherever env_files (from
 # env_overrides) set it, keeping each file's owner and mode
 set_env() {
+    # (every file written first, then all renamed: a failure leaves them
+    # all as they were, never the services naming different places)
+    written=""
     for f in ${env_files}; do
         if [ ! -f "${f}" ]; then
             continue
@@ -176,13 +197,8 @@ set_env() {
             f="$(readlink -f "${f}")"
         fi
         tmp="${f}.corevpn-tmp"
-        if ! cp -p "${f}" "${tmp}"; then
-            unlink "${tmp}" 2>/dev/null
-            warn "could not rewrite ${f}"
-            return 1
-        fi
         # (through the environment: awk -v would interpret backslashes)
-        VAR_NAME="$1" VAR_VALUE="$2" awk '
+        if cp -p "${f}" "${tmp}" && VAR_NAME="$1" VAR_VALUE="$2" awk '
             {
                 l = $0
                 sub(/\r$/, "", l)
@@ -194,10 +210,22 @@ set_env() {
                 next
             }
             { print }
-        ' "${f}" > "${tmp}" && mv -f "${tmp}" "${f}" && continue
+        ' "${f}" > "${tmp}"; then
+            written="${written} ${f}"
+            continue
+        fi
         unlink "${tmp}" 2>/dev/null
-        warn "could not rewrite ${f} (left as it was)"
+        for w in ${written}; do
+            unlink "${w}.corevpn-tmp"
+        done
+        warn "could not rewrite ${f} (${env_files} left as they were)"
         return 1
+    done
+    for w in ${written}; do
+        if ! mv -f "${w}.corevpn-tmp" "${w}"; then
+            warn "could not rename ${w}.corevpn-tmp over ${w}: move it yourself"
+            return 1
+        fi
     done
 }
 

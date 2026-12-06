@@ -96,6 +96,17 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
             continue;
         };
         if let Some(own) = own {
+            // (shell syntax this reading cannot follow, e.g. `$VAR`: setup's
+            // own value, which the shell gave it from that file, counts)
+            if theirs.contains(['$', '`', '\\']) {
+                eprintln!(
+                    "Note: {} sets {var} with shell syntax ({theirs}): using {} from \
+                     setup's environment; make sure the services get the same",
+                    file.display(),
+                    own.display()
+                );
+                continue;
+            }
             if own != Path::new(&theirs) {
                 anyhow::bail!(
                     "{var} is {} here but {theirs} in {} for the services: \
