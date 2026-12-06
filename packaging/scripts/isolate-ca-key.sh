@@ -25,6 +25,9 @@
 # directory.
 
 set -u
+# (the run's own stderr, kept: a signal handled inside a command whose
+# stderr is silenced still reports what it did; see on_signal)
+exec 9>&2
 
 CA_ROOT=/var/lib/corevpn-ca
 REV_ROOT=/var/lib/corevpn-revocation
@@ -819,6 +822,7 @@ on_signal() {
         signal_pending=1
         return 0
     fi
+    exec 2>&9
     interrupted
     resume_web
     trap - EXIT
@@ -852,7 +856,18 @@ interrupted() {
             if [ -n "${take_to:-}" ]; then
                 as_user "${WEB_USER}" 'unlink "$0"' "${take_to}" 2>/dev/null
             fi
-            put_back "${take_from}" "interrupted while being moved"
+            # (the original still in place, e.g. interrupted between link
+            # and unlink, or while copying: the staged file is a link to
+            # it, or a copy, maybe partial, and simply goes)
+            if in_dir "$(dirname "${take_from}")" sh -c '[ -e "$0" ] || [ -L "$0" ]' \
+                "$(basename "${take_from}")"; then
+                unlink "${stage}/file"
+                rmdir "${stage}"
+                warn "${take_from}: interrupted while being moved; left in place"
+                stage="" take_from="" take_to="" take_named="" take_copied=""
+            else
+                put_back "${take_from}" "interrupted while being moved"
+            fi
         fi
     fi
 }
