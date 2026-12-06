@@ -65,7 +65,8 @@ cipher = "chacha20-poly1305"
 # instance's config) to a directory of the web UI's user (corevpn-web, mode
 # 0700), e.g. /var/lib/corevpn-ca/ca.key, and `setup` keeps this setting.
 # Left unset here, so a config copied from this file for another instance
-# never names the main CA's key. Also settable with COREVPN_CA_KEY.
+# never names the main CA's key. Also settable with COREVPN_CA_KEY. A relative
+# path is in data_dir, which the VPN server can read: it isolates nothing.
 # ca_key = "/var/lib/corevpn-ca/ca.key"
 
 # Minimum TLS version

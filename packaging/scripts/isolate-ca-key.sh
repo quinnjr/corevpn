@@ -99,7 +99,13 @@ env_value() {
     if [ ! -f "$1" ]; then
         return 0
     fi
-    awk -v var="$2" '
+    # (under OpenRC the services source the file: a blank and `#` end an
+    # unquoted value there, as in setup)
+    openrc=0
+    if [ -d /run/openrc ]; then
+        openrc=1
+    fi
+    awk -v var="$2" -v openrc="${openrc}" '
         { sub(/\r$/, "") }
         $0 ~ ("^[[:space:]]*(export[[:space:]]+)?" var "[[:space:]]*=") {
             v = $0
@@ -107,6 +113,7 @@ env_value() {
             sub(/^[^=]*=[[:space:]]*/, "", v)
             # (trailing blanks go before quotes, as setup reads it)
             sub(/[[:space:]]+$/, "", v)
+            if (openrc == 1 && v !~ /^["\047]/) { sub(/[[:space:]]+#.*$/, "", v) }
             if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) { v = substr(v, 2, length(v) - 2) }
             last = v
         }
@@ -773,6 +780,11 @@ chown "${WEB_USER}:${GROUP}" "${REV_ROOT}"
 chmod 0750 "${REV_ROOT}"
 
 if [ "$#" -gt 0 ]; then
+    # (resolved first: a relative path, e.g. `config.toml` run from an
+    # instance's directory, would name no instance)
+    config_arg="$(readlink -f -- "$1")" || exit 1
+    shift
+    set -- "${config_arg}" "$@"
     # (an instance's config defaults to its own places, never the main
     # CA key's)
     ca_dir="${CA_ROOT}" rev_dir="${REV_ROOT}"

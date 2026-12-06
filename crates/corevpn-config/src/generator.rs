@@ -335,10 +335,29 @@ fn is_stream_path(path: &Path) -> bool {
 /// file it replaces, if it is a regular file, else the directory's.
 #[cfg(unix)]
 fn owner_of(like: &Path, dir: &Path) -> Option<std::fs::Metadata> {
-    std::fs::symlink_metadata(like)
+    let file = std::fs::symlink_metadata(like)
         .ok()
-        .filter(|m| m.file_type().is_file())
-        .or_else(|| std::fs::metadata(dir).ok())
+        .filter(|m| m.file_type().is_file());
+    let dir = std::fs::metadata(dir).ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // (a root-owned file in a directory of another user's, e.g. one an
+        // older setup wrote as root, takes the directory's owner: the
+        // service could not read it otherwise)
+        if let (Some(f), Some(d)) = (&file, &dir) {
+            if dir_owner_wins(f.uid(), d.uid()) {
+                return dir;
+            }
+        }
+    }
+    file.or(dir)
+}
+
+/// Whether a file owned by `file_uid` in a directory owned by `dir_uid` is
+/// replaced by one of the directory's owner: when only root owns the file
+fn dir_owner_wins(file_uid: u32, dir_uid: u32) -> bool {
+    file_uid == 0 && dir_uid != 0
 }
 
 /// Write `content` to `path` atomically with the given mode.
@@ -1334,6 +1353,14 @@ mod tests {
             std::os::unix::fs::symlink(&elsewhere, data.join("ca")).unwrap();
             assert!(make_key_dir(&data.join("ca"), &data).is_err());
         }
+    }
+
+    #[test]
+    fn a_root_owned_file_in_a_service_directory_takes_its_owner() {
+        assert!(dir_owner_wins(0, 999));
+        assert!(!dir_owner_wins(0, 0));
+        assert!(!dir_owner_wins(999, 0));
+        assert!(!dir_owner_wins(998, 999));
     }
 
     #[test]

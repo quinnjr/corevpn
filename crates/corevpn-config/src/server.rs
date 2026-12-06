@@ -86,6 +86,7 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
     for line in text.lines() {
         let line = line.trim();
         // (`export` and any blank, as a shell reads it)
+        let openrc = Path::new("/run/openrc").is_dir();
         let line = line
             .strip_prefix("export")
             .filter(|rest| rest.starts_with(char::is_whitespace))
@@ -97,7 +98,14 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
         else {
             continue;
         };
-        let rest = rest.trim();
+        let mut rest = rest.trim();
+        // (under OpenRC the services source the file: a blank and `#` end
+        // an unquoted value there)
+        if openrc && !rest.starts_with(['"', '\'']) {
+            if let Some(at) = rest.find(" #").or_else(|| rest.find("\t#")) {
+                rest = rest[..at].trim_end();
+            }
+        }
         let unquoted = ['"', '\'']
             .iter()
             .find_map(|q| rest.strip_prefix(*q).and_then(|r| r.strip_suffix(*q)))
@@ -110,9 +118,36 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
 /// `path` resolved where it can be: `./data` and `data`, or a link and its
 /// target, are one path
 fn resolve(path: &Path) -> PathBuf {
-    path.canonicalize()
-        .or_else(|_| std::path::absolute(path))
-        .unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    // (one not there yet: its nearest existing ancestor resolved, the rest
+    // by name, `..` included)
+    let Ok(absolute) = std::path::absolute(path) else {
+        return path.to_path_buf();
+    };
+    let mut rest = Vec::new();
+    let mut at = absolute.as_path();
+    while let Some(parent) = at.parent() {
+        rest.push(
+            at.file_name()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("..")),
+        );
+        if let Ok(real) = parent.canonicalize() {
+            let mut out = real;
+            for part in rest.iter().rev() {
+                if part == Path::new("..") {
+                    out.pop();
+                } else {
+                    out.push(part);
+                }
+            }
+            return out;
+        }
+        at = parent;
+    }
+    absolute
 }
 
 /// Whether two directory paths name one directory, compared resolved
@@ -1394,6 +1429,15 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn directories_not_there_yet_compare_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("srv/corevpn");
+        let spelled = dir.path().join("srv/vpn/../corevpn");
+        assert!(same_dir(&new, &spelled));
+        assert!(!same_dir(&new, &dir.path().join("srv/other")));
+        assert!(within(&spelled.join("ca.key"), &new));
+    }
 
     #[test]
     fn a_new_pki_reuses_only_its_own_ca_key_location() {

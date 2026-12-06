@@ -140,6 +140,20 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
             );
         }
     }
+    // (a key in the data directory, e.g. a relative one, is the VPN
+    // server's user's: allowed, but it can then issue certificates)
+    if key_path.starts_with(data_dir)
+        && !key_path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        eprintln!(
+            "Note: the CA key {} is in the data directory, within the VPN server's \
+             reach. To keep it out, set COREVPN_CA_KEY to a place only the issuing \
+             user can read (e.g. /var/lib/corevpn-ca/ca.key, which the packages use).",
+            key_path.display()
+        );
+    }
     Ok(PkiLocations {
         ca_key,
         revocation_list,
