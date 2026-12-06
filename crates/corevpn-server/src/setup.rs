@@ -473,16 +473,6 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(&config_dir).context("Failed to create config directory")?;
     std::fs::create_dir_all(data_dir).context("Failed to create data directory")?;
 
-    print!("  Generating PKI (certificates)... ");
-    io::stdout().flush()?;
-    let (_ca, _ta_key) =
-        initialize_pki_with_ca_key(data_dir, &config.ca_key_path(), &public_host, "CoreVPN")
-            .context("Failed to initialize PKI")?;
-    // Readable by the corevpn group at once (the packaged web UI's), not
-    // only once the server next starts
-    crate::server::share_ta_key(&data_dir.join("ta.key"), crate::server::service_group());
-    println!("{}", CHECK);
-
     config.server.listen_addr =
         SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), port);
     config.server.protocol = protocol.to_string();
@@ -494,12 +484,37 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
         config.oauth = Some(oauth);
     }
 
+    // The config is written beside its place first, so a config that
+    // cannot be saved stops setup before the PKI is replaced: never a new
+    // PKI with the old config naming the old CA key
+    let staged_config = config_dir.join("config.toml.corevpn-new");
+    config
+        .save(&staged_config)
+        .context("Failed to save configuration")?;
+
+    print!("  Generating PKI (certificates)... ");
+    io::stdout().flush()?;
+    let made = initialize_pki_with_ca_key(data_dir, &config.ca_key_path(), &public_host, "CoreVPN");
+    if let Err(e) = made {
+        let _ = std::fs::remove_file(&staged_config);
+        return Err(anyhow::Error::new(e).context("Failed to initialize PKI"));
+    }
+    // Readable by the corevpn group at once (the packaged web UI's), not
+    // only once the server next starts
+    crate::server::share_ta_key(&data_dir.join("ta.key"), crate::server::service_group());
+    println!("{}", CHECK);
+
     // Save config
     print!("  Saving configuration... ");
     io::stdout().flush()?;
-    config
-        .save(&config_path)
-        .context("Failed to save configuration")?;
+    std::fs::rename(&staged_config, &config_path).with_context(|| {
+        format!(
+            "Failed to save configuration: the new PKI is in place, and its config is \
+             {}: move it to {} yourself",
+            staged_config.display(),
+            config_path.display()
+        )
+    })?;
     println!("{}", CHECK);
 
     // Print success message

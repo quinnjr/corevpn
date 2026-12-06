@@ -509,11 +509,20 @@ async fn run_doctor(
                     println!("{} Not found (tls_auth enabled)", WARN);
                     issues.push("TLS auth key missing but tls_auth is enabled".to_string());
                 }
+                // (this user's own lack of access says nothing of the
+                // server's, which reads it as its own user)
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    println!("{} Cannot read it as this user ({e})", WARN);
+                    issues.push(format!(
+                        "TLS auth key not readable by this user ({e}): run doctor as root \
+                         (or the server's user) to check it"
+                    ));
+                }
                 Err(e) => {
                     println!("{} {e}", CROSS);
                     issues.push(format!(
                         "TLS auth key unusable ({e}): the server refuses to start on it; \
-                         regenerate it with setup, or fix its permissions"
+                         regenerate it with setup"
                     ));
                 }
             }

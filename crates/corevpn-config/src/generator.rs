@@ -241,23 +241,22 @@ pub fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<String> {
     use std::io::Read;
     // (not secret: read plainly, without wiping buffers)
     let file = open_regular_file(path)?;
-    let mut text = String::new();
-    file.take(limit.saturating_add(1))
-        .read_to_string(&mut text)
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::InvalidData {
-                std::io::Error::new(e.kind(), format!("{}: not text", path.display()))
-            } else {
-                e
-            }
-        })?;
-    if text.len() as u64 > limit {
+    // (the size checked before the text: a cut inside a character past the
+    // limit is "larger", not "not text")
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{}: larger than {limit} bytes", path.display()),
         ));
     }
-    Ok(text)
+    String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: not text", path.display()),
+        )
+    })
 }
 
 /// [`read_regular_file`] for a private key: the text is wiped when dropped,
@@ -1347,6 +1346,22 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_over_the_limit_is_larger_even_cut_inside_a_character() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("f");
+        // ("é" is two bytes: the limit + 1 cut falls inside one)
+        std::fs::write(&path, "aé").unwrap();
+        let e = read_regular_file(&path, 1).unwrap_err();
+        assert!(e.to_string().contains("larger"), "{e}");
+        std::fs::write(&path, [0xffu8]).unwrap();
+        let e = read_regular_file(&path, 4).unwrap_err();
+        assert!(e.to_string().contains("not text"), "{e}");
+        std::fs::write(&path, "aé").unwrap();
+        assert_eq!(read_regular_file(&path, 3).unwrap(), "aé");
     }
 
     #[cfg(unix)]
