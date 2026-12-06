@@ -25,6 +25,18 @@ depend() {
 }
 
 start_pre() {
+    # The CA key's and revocation list's places, as systemd's units take
+    # them: from /etc/corevpn/environment, else this service's conf.d
+    for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
+        value="$(if [ -f /etc/corevpn/environment ]; then
+            . /etc/corevpn/environment
+        fi
+        eval "printf '%s' \"\${${var}:-}\"")"
+        if [ -n "${value}" ]; then
+            export "${var}=${value}"
+        fi
+    done
+
     # Create necessary directories
     if [ -n "${COREVPN_USER:-}" ]; then
         ewarn "COREVPN_USER no longer applies to ${RC_SVCNAME}: it runs as ${command_user%%:*}"

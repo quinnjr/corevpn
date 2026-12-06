@@ -245,19 +245,41 @@ take_file() {
     # names the new place)
     if [ -L "${stage}/file" ] || [ ! -f "${stage}/file" ] \
         || [ "$(stat -c %h "${stage}/file")" != 1 ]; then
-        mv -fT "${stage}/file" "$1"
-        rmdir "${stage}"
-        warn "$1 changed while being moved: left in place; run $0 again"
+        put_back "$1" "changed while being moved; run $0 again"
         return 1
     fi
     if ! web_write "$2" "$3" < "${stage}/file"; then
-        mv -fT "${stage}/file" "$1"
-        rmdir "${stage}"
-        warn "could not write $2: $1 left in place"
+        put_back "$1" "could not write $2"
         return 1
     fi
+    # (the original stays staged until the config names TO: see
+    # commit_take and undo_take)
+}
+
+# Put the file take_file staged back at ORIG, saying WHY; if that fails,
+# say where it really is
+put_back() {
+    if mv -fT "${stage}/file" "$1"; then
+        rmdir "${stage}"
+        warn "$1: $2; left in place"
+    else
+        warn "$1: $2, and it could not be put back: it is in ${stage}/file;" \
+             "move it back to $1 yourself"
+    fi
+}
+
+# The config names the file take_file wrote: the staged original goes
+commit_take() {
     unlink "${stage}/file"
     rmdir "${stage}"
+}
+
+# The config could not be made to name NEW, which take_file wrote from
+# ORIG: NEW goes (removed by the web UI's user, in whose directory it is)
+# and the original back to ORIG, which the config still names
+undo_take() {
+    as_user "${WEB_USER}" 'unlink "$0"' "$1"
+    put_back "$2" "the config could not be updated"
 }
 
 # isolate_revocations CONFIG DATA_DIR REV_DIR: unless CONFIG names its own
@@ -338,6 +360,12 @@ isolate_revocations() {
             warn "until ${old_list} is moved, the web UI cannot record revocations"
             return 0
         fi
+        if ! set_security "$1" revocation_list "${new_list}"; then
+            undo_take "${new_list}" "${old_list}"
+            return 1
+        fi
+        commit_take
+        return 0
     fi
     set_security "$1" revocation_list "${new_list}"
 }
@@ -440,6 +468,13 @@ isolate() {
             warn "nothing can issue until a CA key is in place"
             return 0
         fi
+        # (already named, e.g. by the shipped example config)
+        if [ -z "${named}" ] && ! set_security "${config}" ca_key "${new_key}"; then
+            undo_take "${new_key}" "${old_key}"
+            return 1
+        fi
+        commit_take
+        return 0
     fi
 
     # (already named, e.g. by the shipped example config)

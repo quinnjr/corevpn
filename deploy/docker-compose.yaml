@@ -83,9 +83,8 @@ services:
 
     command: ["run", "--config", "/etc/corevpn/config.toml"]
 
-    depends_on:
-      corevpn-ca-init:
-        condition: service_completed_successfully
+    # (not on corevpn-ca-init: only the web UI needs the moved CA key, and
+    # the VPN keeps running while ca-init refuses, e.g. with two keys)
 
     healthcheck:
       test: ["CMD", "pgrep", "corevpn-server"]

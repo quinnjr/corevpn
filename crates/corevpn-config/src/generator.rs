@@ -589,6 +589,9 @@ pub fn initialize_pki_with_ca_key(
             let _ = fs::remove_file(staged(path));
         }
     };
+    // Put in place in this order: the CA certificate just before its key,
+    // which goes last
+    const ORDER: [usize; 5] = [2, 3, 4, 1, 0];
     for (i, (path, content, mode)) in files.iter().enumerate() {
         let stage = staged(path);
         // Never written through a FIFO or device at the staging name (it is
@@ -616,12 +619,13 @@ pub fn initialize_pki_with_ca_key(
             remove_staged(&files[..=i]);
             // A directory this user cannot write, holding files it can (as
             // `setup` could rewrite before staging): rewritten in place, one
-            // by one, never through a link (not all-or-nothing, as staging is)
-            let rewritable = files
-                .iter()
-                .all(|(path, _, _)| fs::symlink_metadata(path).is_ok_and(|m| m.is_file()));
+            // by one, never through a link, only once every one of them is
+            // known to open for writing, and the CA key last (not
+            // all-or-nothing, as staging is)
+            let rewritable = files.iter().all(|(path, _, _)| can_rewrite(path));
             if e.kind() == std::io::ErrorKind::PermissionDenied && rewritable {
-                for (path, content, mode) in &files {
+                for i in ORDER {
+                    let (path, content, mode) = &files[i];
                     rewrite_in_place(path, content, *mode)?;
                 }
                 return Ok((ca, ta_key));
@@ -630,9 +634,7 @@ pub fn initialize_pki_with_ca_key(
         }
     }
     // Every destination must take a rename (absent, or a regular file, not
-    // e.g. a directory the server planted) before any is made, and the CA
-    // key goes last: a rename that fails anyway leaves the old key with
-    // the old certificate, never a new key beside it
+    // e.g. a directory the server planted) before any is made
     for (path, _, _) in &files {
         match fs::symlink_metadata(path) {
             Ok(m) if !m.is_file() => {
@@ -646,14 +648,99 @@ pub fn initialize_pki_with_ca_key(
             _ => {}
         }
     }
-    for (path, _, _) in files[1..].iter().chain(&files[..1]) {
-        if let Err(e) = fs::rename(staged(path), path) {
+    // The old files are kept (hard links) until all new ones are in place:
+    // a rename that fails anyway puts every replaced one back, so the CA
+    // key never ends up beside another CA's certificate
+    let backup = |path: &Path| {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".corevpn-old");
+        path.with_file_name(name)
+    };
+    let mut existed = [false; 5];
+    let mut backed = [false; 5];
+    for (i, (path, _, _)) in files.iter().enumerate() {
+        let _ = fs::remove_file(backup(path));
+        existed[i] = fs::symlink_metadata(path).is_ok();
+        backed[i] = existed[i] && fs::hard_link(path, backup(path)).is_ok();
+    }
+    let remove_backups = || {
+        for (path, _, _) in &files {
+            let _ = fs::remove_file(backup(path));
+        }
+    };
+    for (n, &i) in ORDER.iter().enumerate() {
+        let path = &files[i].0;
+        if let Err(e) = rename_into_place(&staged(path), path) {
+            let mut lost = Vec::new();
+            for &j in ORDER[..n].iter().rev() {
+                let path = &files[j].0;
+                let restored = if backed[j] {
+                    fs::rename(backup(path), path)
+                } else if !existed[j] {
+                    fs::remove_file(path)
+                } else {
+                    Err(std::io::Error::other("no copy of the old file"))
+                };
+                if restored.is_err() {
+                    lost.push(path.display().to_string());
+                }
+            }
             remove_staged(&files);
-            return Err(e.into());
+            remove_backups();
+            if lost.is_empty() {
+                return Err(e.into());
+            }
+            return Err(std::io::Error::other(format!(
+                "{e}; could not put back the old {}: the PKI is mixed, run setup again",
+                lost.join(", ")
+            ))
+            .into());
+        }
+    }
+    remove_backups();
+    // Make the renames durable (the data directory and the CA key's)
+    #[cfg(unix)]
+    for dir in [Some(data_dir), ca_key.parent()].into_iter().flatten() {
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
         }
     }
 
     Ok((ca, ta_key))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A file name whose rename into place fails, to test the rollback
+    static FAIL_RENAME: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn rename_into_place(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_RENAME
+        .get()
+        .is_some_and(|name| to.file_name() == Some(name.as_ref()))
+    {
+        return Err(std::io::Error::other("injected rename failure"));
+    }
+    std::fs::rename(from, to)
+}
+
+/// Whether `path` is a regular file this user can open for writing (not
+/// through a link), without changing it
+fn can_rewrite(path: &Path) -> bool {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options
+        .open(path)
+        .and_then(|f| f.metadata())
+        .is_ok_and(|m| m.is_file())
 }
 
 #[cfg(test)]
@@ -808,6 +895,78 @@ mod tests {
         let crt = std::fs::read_to_string(data.join("ca.crt")).unwrap();
         let key = std::fs::read_to_string(&key).unwrap();
         corevpn_crypto::CertificateAuthority::from_pem(&crt, &key).unwrap();
+    }
+
+    #[test]
+    fn a_rename_that_fails_puts_the_old_pki_back() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        let keys = dir.path().join("ca");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&keys).unwrap();
+        let key = keys.join("ca.key");
+        initialize_pki_with_ca_key(&data, &key, "old.example.com", "Test Org").unwrap();
+        let old: Vec<String> = ["ca.crt", "server.crt", "server.key", "ta.key"]
+            .iter()
+            .map(|n| std::fs::read_to_string(data.join(n)).unwrap())
+            .collect();
+        let old_key = std::fs::read_to_string(&key).unwrap();
+        FAIL_RENAME.set(Some("ca.key"));
+        let made = initialize_pki_with_ca_key(&data, &key, "new.example.com", "Test Org");
+        FAIL_RENAME.set(None);
+        assert!(made.is_err());
+        for (n, old) in ["ca.crt", "server.crt", "server.key", "ta.key"]
+            .iter()
+            .zip(&old)
+        {
+            assert_eq!(&std::fs::read_to_string(data.join(n)).unwrap(), old, "{n}");
+        }
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), old_key);
+        let mut left: Vec<_> = std::fs::read_dir(&data)
+            .unwrap()
+            .chain(std::fs::read_dir(&keys).unwrap())
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".new") || n.ends_with(".corevpn-old"))
+            .collect();
+        left.sort();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_rewritten_leaves_the_whole_pki_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        let keys = dir.path().join("ca");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&keys).unwrap();
+        let key = keys.join("ca.key");
+        initialize_pki_with_ca_key(&data, &key, "old.example.com", "Test Org").unwrap();
+        let old_crt = std::fs::read_to_string(data.join("ca.crt")).unwrap();
+        let old_server = std::fs::read_to_string(data.join("server.crt")).unwrap();
+        let old_key = std::fs::read_to_string(&key).unwrap();
+        std::fs::set_permissions(data.join("ta.key"), std::fs::Permissions::from_mode(0o400))
+            .unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = data.join("probe");
+        if std::fs::write(&probe, "").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let made = initialize_pki_with_ca_key(&data, &key, "new.example.com", "Test Org");
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(made.is_err());
+        assert_eq!(
+            std::fs::read_to_string(data.join("ca.crt")).unwrap(),
+            old_crt
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.join("server.crt")).unwrap(),
+            old_server
+        );
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), old_key);
     }
 
     #[test]
