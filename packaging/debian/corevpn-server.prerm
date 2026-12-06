@@ -2,14 +2,16 @@
 set -e
 
 case "$1" in
-    remove|upgrade|deconfigure)
+    # (not on upgrade: the new postinst restarts running services, except a
+    # server that would not start again)
+    remove|deconfigure)
         # Stop services
         if [ -d /run/systemd/system ]; then
             deb-systemd-invoke stop corevpn-server.service corevpn-web.service 2>/dev/null || true
         fi
         ;;
 
-    failed-upgrade)
+    upgrade|failed-upgrade)
         ;;
 
     *)

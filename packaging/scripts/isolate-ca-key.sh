@@ -30,8 +30,9 @@ CA_ROOT=/var/lib/corevpn-ca
 REV_ROOT=/var/lib/corevpn-revocation
 # (root's: where a moved file is checked before the web UI's user gets it)
 STAGE_ROOT=/var/lib
-# (made when a VPN server cannot read its ta.key: the package scripts then
-# leave running servers alone, which would not start again until it is fixed)
+# (the units of VPN servers that cannot read their ta.key, one per line:
+# `--restart-running` leaves them running, as they would not start again
+# until it is fixed)
 HOLD=/run/corevpn-hold-servers
 SERVER_USER=corevpn
 WEB_USER=corevpn-web
@@ -338,9 +339,75 @@ move_env_item() {
             return 1
         fi
         commit_take
+        config_follows "$1" "$3"
         return 0
     fi
-    set_env "$1" "$3"
+    set_env "$1" "$3" && config_follows "$1" "$3"
+}
+
+# config_follows VAR PATH: the config (${config}) names PATH too, where the
+# environment now does, for the root CLI (`corevpn-server client` and
+# `revoke`), which reads the config but not the services' environment;
+# a config naming another place is warned about instead
+config_follows() {
+    case "$1" in
+        COREVPN_CA_KEY) key=ca_key ;;
+        *) key=revocation_list ;;
+    esac
+    current="$(toml_value "${config}" security "${key}")"
+    if [ -z "${current}" ]; then
+        set_security "${config}" "${key}" "$2"
+    elif [ "$(resolved "${config}" "$(data_dir_of "${config}")" "${key}" x)" != "$2" ]; then
+        warn "${config} names ${current} as ${key}, but the services use $2 ($1):" \
+             "set it to $2 there, or the root CLI (client, revoke) uses the other"
+    fi
+}
+
+# held CONFIG DATA_DIR UNIT: whether CONFIG's VPN server (UNIT) uses
+# tls-auth but cannot read its ta.key, so would not start again: then UNIT
+# is added to the hold list and the admin told how to fix it
+held() {
+    if [ ! -e "$2/ta.key" ] || [ "$(toml_value "$1" security tls_auth)" = false ] \
+        || as_user "${SERVER_USER}" 'test -r "$0"' "$2/ta.key"; then
+        return 1
+    fi
+    warn "the VPN server (${SERVER_USER}) cannot read $2/ta.key, and now refuses" \
+         "to start without it: check it is the real key, then chown" \
+         "${SERVER_USER}:${GROUP} $2/ta.key; chmod 0640 $2/ta.key; run $0 again," \
+         "then restart $3. Until then $3 keeps running as it is," \
+         "with its revocation list where it is (the web UI cannot record" \
+         "revocations there)"
+    printf '%s\n' "$3" >> "${HOLD}"
+    return 0
+}
+
+# unit_of CONFIG: the systemd unit running CONFIG's VPN server
+unit_of() {
+    if [ "$1" = /etc/corevpn/config.toml ]; then
+        echo corevpn-server.service
+    else
+        echo "corevpn-server@$(basename "$(dirname "$1")").service"
+    fi
+}
+
+# restart_running: restarts the running VPN servers (except held ones) and
+# web UI, with the units or init scripts an upgrade just installed
+restart_running() {
+    if [ -d /run/systemd/system ]; then
+        for unit in $(systemctl list-units --state=active --plain --no-legend \
+            corevpn-server.service 'corevpn-server@*.service' | awk '{ print $1 }'); do
+            if [ -f "${HOLD}" ] && grep -qxF "${unit}" "${HOLD}"; then
+                continue
+            fi
+            systemctl try-restart "${unit}" >/dev/null 2>&1 || true
+        done
+        systemctl try-restart corevpn-web.service >/dev/null 2>&1 || true
+    elif command -v rc-service >/dev/null 2>&1; then
+        if ! { [ -f "${HOLD}" ] && grep -qxF corevpn-server.service "${HOLD}"; }; then
+            rc-service --ifstarted corevpn-server restart >/dev/null 2>&1 || true
+        fi
+        rc-service --ifstarted corevpn-web restart >/dev/null 2>&1 || true
+    fi
 }
 
 # web_can_use PATH key|list: warns unless the web UI's user, which issues
@@ -793,8 +860,19 @@ isolate() {
 
     data_dir="$(data_dir_of "${config}")"
 
-    # (a staged CA key, or its temporary file, a killed `setup` left)
-    for staged in "${data_dir}/ca.key.new" "${data_dir}"/.ca.key.new.*.tmp; do
+    # (a staged CA key, or its temporary file, a killed `setup` left, beside
+    # the default key or the one the config names in the data directory)
+    named_at="$(resolved "${config}" "${data_dir}" ca_key ca.key)"
+    set -- "${data_dir}/ca.key.new" "${data_dir}"/.ca.key.new.*.tmp
+    if [ "${named_at}" != "${data_dir}/ca.key" ]; then
+        set -- "$@" "${named_at}.new" \
+            "$(dirname "${named_at}")/.$(basename "${named_at}").new."*.tmp
+    fi
+    for staged in "$@"; do
+        case "${staged}" in
+            "${data_dir}"/*) ;;
+            *) continue ;;
+        esac
         if [ -e "${staged}" ] || [ -L "${staged}" ]; then
             warn "${staged}, a CA key a killed setup left staged, is readable by" \
                  "the VPN server: remove it (run setup again if it did not finish)"
@@ -814,14 +892,9 @@ isolate() {
             "${data_dir}/ta.key" "${GROUP}" \
             || warn "could not make ${data_dir}/ta.key readable by the ${GROUP} group"
     fi
-    if [ -e "${data_dir}/ta.key" ] \
-        && ! as_user "${SERVER_USER}" 'test -r "$0"' "${data_dir}/ta.key"; then
-        warn "the VPN server (${SERVER_USER}) cannot read ${data_dir}/ta.key, and" \
-             "now refuses to start without it: check it is the real key, then" \
-             "chown ${SERVER_USER}:${GROUP} ${data_dir}/ta.key; chmod 0640 ${data_dir}/ta.key;" \
-             "running servers are not restarted until then (they keep the" \
-             "revocation list's old place: restart them once it is fixed)"
-        : > "${HOLD}"
+    hold=""
+    if held "${config}" "${data_dir}" "$(unit_of "${config}")"; then
+        hold=1
     elif [ -e "${data_dir}/ta.key" ] \
         && ! as_user "${WEB_USER}" 'test -r "$0"' "${data_dir}/ta.key"; then
         warn "the web UI (${WEB_USER}) cannot read ${data_dir}/ta.key: make it" \
@@ -829,7 +902,11 @@ isolate() {
              "issue client configs)"
     fi
 
-    isolate_revocations "${config}" "${data_dir}" "${rev_dir}" || status=1
+    # (a held server keeps reading its list where it is: moved, it would
+    # read no revocations at all)
+    if [ -z "${hold}" ]; then
+        isolate_revocations "${config}" "${data_dir}" "${rev_dir}" || status=1
+    fi
 
     rc=0
     env_overrides "${config}" "${data_dir}" COREVPN_CA_KEY || rc=$?
@@ -853,6 +930,7 @@ isolate() {
         clear_old_backup "${data_dir}/ca.key"
         if take_file "${data_dir}/ca.key" "${env_path}" 0600; then
             commit_take
+            config_follows COREVPN_CA_KEY "${env_path}"
         else
             warn "${env_path}, which the environment names, does not exist, and" \
                  "${data_dir}/ca.key may be the CA's key: move it there yourself"
@@ -976,7 +1054,10 @@ install -d -m 0750 -o "${WEB_USER}" -g "${GROUP}" "${REV_ROOT}" || exit 1
 chown "${WEB_USER}:${GROUP}" "${REV_ROOT}"
 chmod 0750 "${REV_ROOT}"
 
-rm -f "${HOLD}"
+if [ "${1:-}" = --restart-running ]; then
+    restart_running
+    exit 0
+fi
 if [ "$#" -gt 0 ]; then
     # (resolved first: a relative path, e.g. `config.toml` run from an
     # instance's directory, would name no instance)
@@ -1018,6 +1099,8 @@ if [ "$#" -gt 0 ]; then
 fi
 
 status=0
+# (a run over every config says afresh which servers are held)
+rm -f "${HOLD}"
 main_data_dir=/var/lib/corevpn
 if [ -f /etc/corevpn/config.toml ]; then
     main_data_dir="$(data_dir_of /etc/corevpn/config.toml)"
@@ -1069,6 +1152,8 @@ for config in /etc/corevpn/*/config.toml; do
         # (only with a main config: without one, an instance using the
         # default data directory is isolated like any other)
         if [ -f /etc/corevpn/config.toml ] && [ "${data_dir}" = "${main_data_dir}" ]; then
+            # (its server reads the main ta.key: held with the main one)
+            held "${config}" "${main_data_dir}" "$(unit_of "${config}")" || true
             # The main data directory (handled above): nothing of its own
             # to move, but it follows the main key and list, where it used
             # them (an unset one is the moved default)

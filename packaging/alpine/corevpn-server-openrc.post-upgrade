@@ -7,9 +7,6 @@
 # revocation list's old place
 # (not the server if it cannot read its ta.key: it would not start again;
 # isolate-ca-key said how to fix it)
-if [ ! -e /run/corevpn-hold-servers ]; then
-    rc-service --ifstarted corevpn-server restart 2>/dev/null || true
-fi
-rc-service --ifstarted corevpn-web restart 2>/dev/null || true
+/usr/lib/corevpn/isolate-ca-key --restart-running || true
 
 exit 0
