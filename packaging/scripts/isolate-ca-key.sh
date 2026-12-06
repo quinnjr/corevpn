@@ -415,7 +415,9 @@ set_env() {
 # is warned about
 clear_old_backup() {
     if [ -f "$1.corevpn-old" ] && [ "$1" -ef "$1.corevpn-old" ]; then
-        as_user "${SERVER_USER}" 'unlink "$0"' "$1.corevpn-old"
+        # (as the data directory's owner, who may not be corevpn: e.g.
+        # OpenRC's COREVPN_USER, or a systemd drop-in's User=)
+        as_user "$(stat -c %u "$(dirname "$1")")" 'unlink "$0"' "$1.corevpn-old"
     fi
     if [ -e "$1.corevpn-old" ] || [ -L "$1.corevpn-old" ]; then
         warn "$1.corevpn-old, a replaced file an interrupted setup left (maybe" \
@@ -778,7 +780,16 @@ pause_web() {
     trap resume_web EXIT
     # (dash and BusyBox sh skip the EXIT trap on a signal: an interrupted
     # upgrade must not leave the web UI stopped)
-    trap 'resume_web; trap - EXIT; exit 1' INT TERM HUP
+    trap 'interrupted; resume_web; trap - EXIT; exit 1' INT TERM HUP
+}
+
+# interrupted: a file staged by take_file and not yet committed goes back
+# to where it was (moved out by a link: the stage holds its only name), so
+# an interrupted run never strands a CA key or list
+interrupted() {
+    if [ -n "${stage:-}" ] && [ -e "${stage}/file" ] && [ -n "${take_from:-}" ]; then
+        put_back "${take_from}" "interrupted while being moved"
+    fi
 }
 
 resume_web() {
@@ -1218,6 +1229,7 @@ commit_take() {
     fi
     unlink "${stage}/file"
     rmdir "${stage}"
+    stage=""
 }
 
 # The config could not be made to name NEW, which take_file wrote from

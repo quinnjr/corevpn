@@ -263,8 +263,29 @@ pub fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<String> {
 /// [`read_regular_file`] for a private key: the text is wiped when dropped,
 /// and so is every buffer that held it on the way (also when reading fails)
 pub fn read_secret_file(path: &Path, limit: u64) -> std::io::Result<zeroize::Zeroizing<String>> {
+    let file = open_regular_file(path)?;
+    let mut bytes = read_secret_bytes(file, path, limit)?;
+    match String::from_utf8(std::mem::take(&mut *bytes)) {
+        Ok(text) => Ok(zeroize::Zeroizing::new(text)),
+        Err(e) => {
+            // (wiped too)
+            drop(zeroize::Zeroizing::new(e.into_bytes()));
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: not text", path.display()),
+            ))
+        }
+    }
+}
+
+/// All of `file` (opened from `path`), at most `limit` bytes, in a buffer
+/// wiped when dropped, as every one it grew through was
+fn read_secret_bytes(
+    mut file: std::fs::File,
+    path: &Path,
+    limit: u64,
+) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
     use std::io::Read;
-    let mut file = open_regular_file(path)?;
     let too_large = || {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -302,17 +323,7 @@ pub fn read_secret_file(path: &Path, limit: u64) -> std::io::Result<zeroize::Zer
     }
     // (shortened in place: nothing freed)
     bytes.truncate(filled);
-    match String::from_utf8(std::mem::take(&mut *bytes)) {
-        Ok(text) => Ok(zeroize::Zeroizing::new(text)),
-        Err(e) => {
-            // (wiped too)
-            drop(zeroize::Zeroizing::new(e.into_bytes()));
-            Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("{}: not text", path.display()),
-            ))
-        }
-    }
+    Ok(bytes)
 }
 
 /// Open `path` for reading only if it is a regular file, without blocking
@@ -993,7 +1004,6 @@ thread_local! {
 /// The contents and mode of `path`, a file about to be rewritten in place,
 /// to put back (never through a link: `rewrite_in_place` refuses one too)
 fn read_old_file(path: &Path) -> std::io::Result<(zeroize::Zeroizing<Vec<u8>>, u32)> {
-    use std::io::Read;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -1001,7 +1011,7 @@ fn read_old_file(path: &Path) -> std::io::Result<(zeroize::Zeroizing<Vec<u8>>, u
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut file = options.open(path)?;
+    let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1019,8 +1029,9 @@ fn read_old_file(path: &Path) -> std::io::Result<(zeroize::Zeroizing<Vec<u8>>, u
             0o600
         }
     };
-    let mut content = zeroize::Zeroizing::new(Vec::new());
-    file.read_to_end(&mut content)?;
+    // (the CA key among them: read into wiped buffers only; a PKI file is
+    // never near this size)
+    let content = read_secret_bytes(file, path, 16 << 20)?;
     Ok((content, mode))
 }
 
