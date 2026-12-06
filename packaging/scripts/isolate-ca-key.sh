@@ -79,6 +79,15 @@ as_user() {
     su -s /bin/sh -c "${c}" "${u}" "$@"
 }
 
+# uid_of USER: USER's uid (USER itself if a number: BusyBox id takes only
+# a name)
+uid_of() {
+    case "$1" in
+        "" | *[!0-9]*) id -u "$1" 2>/dev/null ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
 # user_name USER: USER's name, for su (which refuses a uid, as
 # COREVPN_USER may give); USER itself if no account has that uid
 user_name() {
@@ -412,12 +421,17 @@ set_env() {
         fi
         done_renames="${done_renames}${w}${nl}"
     done
-    # (the environment names the new place: see interrupted)
-    take_named=1
-    end_critical
+    # (the environment names the new place, if a take is under way: see
+    # interrupted)
+    if [ -n "${stage:-}" ]; then
+        take_named=1
+    fi
+    # (the originals, which may hold the admin password, go before a
+    # deferred signal can stop the run)
     for w in ${written}; do
         unlink "${w}.corevpn-orig"
     done
+    end_critical
     IFS="${old_ifs}"
     set +f
 }
@@ -1160,8 +1174,11 @@ set_security() {
             if (!keyline && !header) { print ""; print "[security]"; print line }
         }
     ' "$1" > "${tmp}" && sync && begin_critical && if mv -f "${tmp}" "$1"; then
-        # (the config names the new place: see interrupted)
-        take_named=1
+        # (the config names the new place, if a take is under way: see
+        # interrupted)
+        if [ -n "${stage:-}" ]; then
+            take_named=1
+        fi
         end_critical
         return 0
     else
@@ -1268,6 +1285,7 @@ put_back() {
         unlink "${stage}/file"
         rmdir "${stage}"
         warn "$1: $2; left in place"
+        stage="" take_from="" take_to="" take_named="" take_copied=""
         return 0
     fi
     if in_dir "$(dirname "$1")" mv -fT -- "${stage}/file" "$(basename "$1")"; then
@@ -1277,6 +1295,9 @@ put_back() {
         warn "$1: $2, and it could not be put back: it is in ${stage}/file;" \
              "move it back to $1 yourself"
     fi
+    # (the take is over: nothing later may commit, i.e. remove, the file
+    # left in the stage)
+    stage="" take_from="" take_to="" take_named="" take_copied=""
 }
 
 # The config names the file take_file wrote: the staged original goes
@@ -1460,7 +1481,7 @@ isolate() {
     # (compared by uid: COREVPN_USER may be a name or a number)
     run_as="$(server_user_of "${config}")"
     if [ -f "${data_dir}/ta.key" ] && [ ! -L "${data_dir}/ta.key" ] \
-        && [ "$(stat -c %u "${data_dir}/ta.key")" = "$(id -u "${run_as}" 2>/dev/null)" ]; then
+        && [ "$(stat -c %u "${data_dir}/ta.key")" = "$(uid_of "${run_as}")" ]; then
         as_user "${run_as}" 'chgrp "$1" "$0" && chmod g+r "$0"' \
             "${data_dir}/ta.key" "${GROUP}" \
             || warn "could not make ${data_dir}/ta.key readable by the ${GROUP} group"
@@ -1835,9 +1856,19 @@ for config in /etc/corevpn/*/config.toml; do
                 at="$(resolved "${config}" "${main_data_dir}" "$1" "$2")"
                 if [ -n "${new}" ] && [ "${at}" != "${new}" ] \
                     && { [ "${at}" = "${old}" ] || { [ "${at}" = "${main_data_dir}/$2" ] \
-                        && [ ! -e "${at}" ] && [ ! -L "${at}" ]; }; } \
-                    && { env_overrides "${config}" "${main_data_dir}" "$5"; [ $? = 1 ]; }; then
-                    set_security "${config}" "$1" "${new}" || status=1
+                        && [ ! -e "${at}" ] && [ ! -L "${at}" ]; }; }; then
+                    env_overrides "${config}" "${main_data_dir}" "$5"
+                    case $? in
+                        1) set_security "${config}" "$1" "${new}" || status=1 ;;
+                        # (its environment names the place, maybe just
+                        # renamed above: the config follows, for the root
+                        # CLI, as isolate does)
+                        0)
+                            if [ -n "${env_path}" ]; then
+                                config_follows "$5" "${env_path}"
+                            fi
+                            ;;
+                    esac
                 fi
             done
             # (a key or list of its own in the main data directory, which
