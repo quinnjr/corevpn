@@ -244,7 +244,7 @@ impl FileRevocationCheck {
 
     /// Current file contents; a missing file reads as empty. Read as the
     /// web UI reads it (its directory is another user's): a regular file,
-    /// without blocking, at most 64 MiB
+    /// without blocking, at most corevpn_config::REVOCATION_LIST_LIMIT bytes
     fn read(path: &Path) -> std::io::Result<Vec<u8>> {
         match corevpn_config::generator::read_regular_file(
             path,

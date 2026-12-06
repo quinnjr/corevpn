@@ -386,6 +386,12 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
                  without tls-auth, as the server runs",
                 config.ta_key_path().display()
             ),
+            // (not a whole key: the server refuses it too)
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => error!(
+                "{e}: not a whole OpenVPN static key. The VPN server refuses to start on it \
+                 and no client config can be issued: regenerate it with setup, or wrap the \
+                 key in its BEGIN and END lines"
+            ),
             // (the server makes its own ta.key readable by the group as it
             // starts, maybe just after this: issuing is checked again then)
             Err(e) => warn!(

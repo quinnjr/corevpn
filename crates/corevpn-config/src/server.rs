@@ -159,8 +159,13 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
         }) else {
             continue;
         };
+        // (under OpenRC a blank right after `=` ends an empty value, unless
+        // a command follows: `VAR= cmd` sets VAR for cmd only, not the shell)
         if openrc && rest.starts_with(char::is_whitespace) {
-            value = None;
+            let after = rest.trim_start();
+            if after.is_empty() || after.starts_with('#') {
+                value = None;
+            }
             continue;
         }
         let mut rest = rest.trim();
@@ -1768,6 +1773,20 @@ mod tests {
         );
         // (under OpenRC, a blank after `=` ends an empty value, and `VAR =`
         // sets nothing)
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY= # set later\n", "COREVPN_CA_KEY", true),
+            None
+        );
+        assert_eq!(
+            env_text_value(
+                "COREVPN_CA_KEY=/k\nCOREVPN_CA_KEY= true\n",
+                "COREVPN_CA_KEY",
+                true
+            )
+            .as_deref(),
+            Some("/k"),
+            "a prefix assignment for a command leaves the shell's value"
+        );
         assert_eq!(
             env_text_value("COREVPN_CA_KEY= # set later\n", "COREVPN_CA_KEY", true),
             None

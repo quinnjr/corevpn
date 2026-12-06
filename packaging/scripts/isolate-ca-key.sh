@@ -124,7 +124,11 @@ env_value() {
                 if ($0 !~ ("^[[:space:]]*(export[[:space:]]+)?" var "=")) { next }
                 w = v
                 sub(/^[^=]*=/, "", w)
-                if (w ~ /^[[:space:]]/) { last = ""; next }
+                # (but `VAR= cmd` sets VAR for cmd only, not for the shell)
+                if (w ~ /^[[:space:]]/) {
+                    if (w ~ /^[[:space:]]*(#.*)?$/) { last = "" }
+                    next
+                }
             }
             # (blanks around `=` too, as systemd reads the file)
             sub(/^[^=]*=[[:space:]]*/, "", v)
@@ -382,7 +386,7 @@ held() {
     fi
     warn "the VPN server ($(server_user_of "$1")) cannot read $2/ta.key, and now refuses" \
          "to start without it: check it is the real key, then chown" \
-         "${SERVER_USER}:${GROUP} $2/ta.key; chmod 0640 $2/ta.key; run $0 again," \
+         "$(server_user_of "$1"):${GROUP} $2/ta.key; chmod 0640 $2/ta.key; run $0 again," \
          "then restart $3. Until then $3, if running, keeps running as it" \
          "is, with its revocation list where it is (the web UI cannot record" \
          "revocations there)"
