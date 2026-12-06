@@ -584,6 +584,12 @@ impl VpnServer {
     /// issues without one: no file, or one that is not a key. One that
     /// cannot be read is an error, as for the web UI: running without
     /// tls-auth then would refuse every client it issues with it.
+    ///
+    /// Deliberate, also on upgrade: a root-only ta.key from an older install
+    /// stops the server (isolate-ca-key warns with the commands to fix it)
+    /// rather than have it run without the tls-auth its clients use. The
+    /// upgrade never chowns it as root: the server's user could have put a
+    /// hard link to any root file at that name.
     fn load_tls_auth_key(config: &ServerConfig) -> Result<Option<Arc<[u8; 256]>>> {
         if !config.security.tls_auth {
             return Ok(None);
