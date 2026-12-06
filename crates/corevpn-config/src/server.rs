@@ -1067,6 +1067,11 @@ impl ServerConfig {
         }
     }
 
+    /// The config as `save` writes it
+    pub fn to_toml(&self) -> Result<String> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+
     /// Save to TOML file
     pub fn save(&self, path: &Path) -> Result<()> {
         let content = toml::to_string_pretty(self)?;
@@ -1610,6 +1615,26 @@ impl ServerConfig {
         if same_dir(&configured_dir, data_dir) || !at.exists() || within(&at, data_dir) {
             return Ok(());
         }
+        // (only the key that config's services use: its environment file's,
+        // else its own security.ca_key, else its data directory's ca.key;
+        // another existing file there is no CA key of theirs)
+        let environment = path.parent().unwrap_or(Path::new(".")).join("environment");
+        let from_env = env_file_value(&environment, "COREVPN_CA_KEY")
+            .map_err(|e| format!("Cannot read {}: {e}", environment.display()))?;
+        let theirs = from_env
+            .map(PathBuf::from)
+            .or_else(|| {
+                value
+                    .get("security")
+                    .and_then(|s| s.get("ca_key"))
+                    .and_then(|k| k.as_str())
+                    .filter(|k| !k.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| PathBuf::from("ca.key"));
+        if joined(&theirs, &configured_dir) != at {
+            return Ok(());
+        }
         Err(format!(
             "COREVPN_CA_KEY names {}, the CA key in use for the data directory {} \
              ({}): a new PKI in {} would replace it. Name another place for the new \
@@ -2109,7 +2134,31 @@ mod tests {
         // (not there yet: nobody's)
         assert!(ServerConfig::check_env_ca_key_for_new_pki(&config, &new, &key).is_ok());
         std::fs::write(&key, "k").unwrap();
+        // (there, but not the key that config uses: not theirs)
+        assert!(ServerConfig::check_env_ca_key_for_new_pki(&config, &new, &key).is_ok());
+        std::fs::write(
+            &config,
+            format!(
+                "[server]\ndata_dir = \"{}\"\n[security]\nca_key = \"{}\"\n",
+                old.display(),
+                key.display()
+            ),
+        )
+        .unwrap();
         assert!(ServerConfig::check_env_ca_key_for_new_pki(&config, &new, &key).is_err());
+        // (or named by its environment file)
+        std::fs::write(
+            &config,
+            format!("[server]\ndata_dir = \"{}\"\n", old.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("environment"),
+            format!("COREVPN_CA_KEY={}\n", key.display()),
+        )
+        .unwrap();
+        assert!(ServerConfig::check_env_ca_key_for_new_pki(&config, &new, &key).is_err());
+        std::fs::remove_file(dir.path().join("environment")).unwrap();
         // (the same data directory set up again: its own key)
         assert!(ServerConfig::check_env_ca_key_for_new_pki(&config, &old, &key).is_ok());
         // (one in the new data directory: nobody else's)

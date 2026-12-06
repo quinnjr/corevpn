@@ -58,6 +58,44 @@ fn check_list_dir(list: &Path, data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Writes `config` to `staged`, private while written, then with the owner
+/// and mode of the config at `existing` (a new one: 0640, as the packages
+/// make it, and root's group or the corevpn group if there is one)
+fn stage_config(config: &ServerConfig, existing: &Path, staged: &Path) -> Result<()> {
+    let text = config
+        .to_toml()
+        .context("Failed to serialize configuration")?;
+    // (a leftover from a killed run goes: one made afresh gets the mode
+    // below, which reopening an existing file would not)
+    match std::fs::remove_file(staged) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(staged)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (uid, gid, mode) = match std::fs::metadata(existing) {
+            Ok(old) => (Some(old.uid()), Some(old.gid()), old.mode() & 0o7777),
+            Err(_) => (None, crate::server::service_group(), 0o640),
+        };
+        // (not permitted unless root, as setup runs on a packaged host)
+        let _ = std::os::unix::fs::fchown(&file, uid, gid);
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
 /// Refuses `key`, the new PKI's CA key in `data_dir`, if it exists and an
 /// instance config (`config_dir/NAME/config.toml`) for another data
 /// directory uses it: its environment file's `COREVPN_CA_KEY`, else its
@@ -487,10 +525,16 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     // The config is written beside its place first, so a config that
     // cannot be saved stops setup before the PKI is replaced: never a new
     // PKI with the old config naming the old CA key
-    let staged_config = config_dir.join("config.toml.corevpn-new");
-    config
-        .save(&staged_config)
-        .context("Failed to save configuration")?;
+    // (beside the file a linked config leads to, which it replaces; with
+    // the old one's owner and mode, e.g. the packages' root:corevpn 0640,
+    // never root's umask: it may hold the OAuth client secret)
+    let config_path = std::fs::canonicalize(&config_path).unwrap_or(config_path);
+    let staged_config = {
+        let mut name = config_path.file_name().unwrap_or_default().to_os_string();
+        name.push(".corevpn-new");
+        config_path.with_file_name(name)
+    };
+    stage_config(&config, &config_path, &staged_config).context("Failed to save configuration")?;
 
     print!("  Generating PKI (certificates)... ");
     io::stdout().flush()?;
@@ -860,6 +904,34 @@ mod tests {
         // (the data directory by another spelling, made by setup)
         let cwd = std::env::current_dir().unwrap();
         assert!(check_list_dir(&cwd.join("rel-data/list.json"), Path::new("rel-data")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_config_keeps_the_old_ones_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = ServerConfig::default_config("vpn.example.com");
+        let existing = dir.path().join("config.toml");
+        let staged = dir.path().join("config.toml.corevpn-new");
+        std::fs::write(&existing, "").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o640)).unwrap();
+        // (a loose leftover is never reused)
+        std::fs::write(&staged, "old").unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o666)).unwrap();
+        stage_config(&config, &existing, &staged).unwrap();
+        let mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        assert!(
+            std::fs::read_to_string(&staged)
+                .unwrap()
+                .contains("vpn.example.com")
+        );
+        // (none yet: 0640)
+        let fresh = dir.path().join("none.toml.corevpn-new");
+        stage_config(&config, &dir.path().join("none.toml"), &fresh).unwrap();
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
     }
 
     #[test]
