@@ -11,7 +11,8 @@
 
 services:
   # Moves the CA private key out of the server's volume (corevpn-pki) into
-  # the web UI's alone (corevpn-ca), once, before either starts: e.g. a key
+  # the one only corevpn-admin mounts (corevpn-ca), once, before the server
+  # starts: e.g. a key
   # an older version or `setup` left there
   corevpn-ca-init:
     build:

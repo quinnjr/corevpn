@@ -409,6 +409,17 @@ move_env_item() {
 # environment now does, for the root CLI (`corevpn-server client` and
 # `revoke`), which reads the config but not the services' environment;
 # a config naming another place is warned about instead
+# same_path A B: whether A and B name one place: the same file, or (for
+# places not there yet) the same spelling once each directory's links
+# are followed
+same_path() {
+    if [ "$1" = "$2" ] || [ "$1" -ef "$2" ]; then
+        return 0
+    fi
+    sp_a="$(readlink -m -- "$1" 2>/dev/null)" sp_b="$(readlink -m -- "$2" 2>/dev/null)"
+    [ -n "${sp_a}" ] && [ "${sp_a}" = "${sp_b}" ]
+}
+
 config_follows() {
     case "$1" in
         COREVPN_CA_KEY) key=ca_key ;;
@@ -417,7 +428,7 @@ config_follows() {
     current="$(toml_value "${config}" security "${key}")"
     if [ -z "${current}" ]; then
         set_security "${config}" "${key}" "$2"
-    elif [ "$(resolved "${config}" "$(data_dir_of "${config}")" "${key}" x)" != "$2" ]; then
+    elif ! same_path "$(resolved "${config}" "$(data_dir_of "${config}")" "${key}" x)" "$2"; then
         warn "${config} names ${current} as ${key}, but the services use $2 ($1):" \
              "set it to $2 there, or the root CLI (client, revoke) uses the other"
     fi
@@ -427,6 +438,16 @@ config_follows() {
 # tls-auth but cannot read its ta.key, so would not start again: then UNIT
 # is added to the hold list and the admin told how to fix it
 held() {
+    if ta_key_malformed "$1" "$2"; then
+        warn "$2/ta.key is not a whole OpenVPN static key (BEGIN and END lines" \
+             "around 256 bytes of hex), and the VPN server now refuses to start on" \
+             "it: regenerate it with setup, or wrap the key in its BEGIN and END" \
+             "lines; run $0 again, then restart $3. Until then $3, if running," \
+             "keeps running as it is, with its revocation list where it is (the" \
+             "web UI cannot record revocations there)"
+        printf '%s\n' "$3" >> "${HOLD}"
+        return 0
+    fi
     if ! ta_key_unreadable "$1" "$2"; then
         return 1
     fi
@@ -442,6 +463,35 @@ held() {
 
 # ta_key_unreadable CONFIG DATA_DIR: whether CONFIG's VPN server uses
 # tls-auth but cannot read DATA_DIR's ta.key
+# ta_key_malformed CONFIG DATA_DIR: whether, with tls-auth on, ta.key is
+# text that is not blank and not a whole static key, which the server
+# refuses (as parse_static_key reads it); one it cannot read, a link or
+# another non-file, or one over 64 KiB is for the server to judge
+ta_key_malformed() {
+    [ -f "$2/ta.key" ] && [ ! -L "$2/ta.key" ] \
+        && [ "$(toml_value "$1" security tls_auth)" != false ] \
+        && [ "$(stat -c %s "$2/ta.key")" -le 65536 ] \
+        && ! awk '
+            BEGIN { state = 0; bytes = 0; blank = 1; bad = 0 }
+            {
+                l = $0
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", l)
+                if (l != "") { blank = 0 }
+                if (bad) { next }
+                if (state != 1) {
+                    if (l == "" || l ~ /^#/) { next }
+                    if (state == 0 && l == "-----BEGIN OpenVPN Static key V1-----") { state = 1; next }
+                    bad = 1; next
+                }
+                if (l == "-----END OpenVPN Static key V1-----") { state = 2; next }
+                if (l !~ /^[0-9A-Fa-f]*$/ || length(l) % 2 != 0) { bad = 1; next }
+                bytes += length(l) / 2
+                if (bytes > 256) { bad = 1 }
+            }
+            END { exit (blank || (!bad && state == 2 && bytes == 256)) ? 0 : 1 }
+        ' "$2/ta.key"
+}
+
 ta_key_unreadable() {
     [ -e "$2/ta.key" ] && [ "$(toml_value "$1" security tls_auth)" != false ] \
         && ! as_user "$(server_user_of "$1")" 'test -r "$0"' "$2/ta.key"
@@ -1374,6 +1424,15 @@ if [ "$#" -gt 0 ]; then
             revoked-clients.json COREVPN_REVOCATION_LIST)"
         MAIN_OLD_LIST="${MAIN_NEW_LIST}"
     fi
+    # (an instance sharing the main data directory has nothing of its own
+    # to move, and must never take the main key or list for its own: a
+    # full run handles it after the main config)
+    if [ "$1" != /etc/corevpn/config.toml ] && [ -f /etc/corevpn/config.toml ] \
+        && same_path "$(data_dir_of "$1")" "${main_data_dir}"; then
+        warn "$1 uses the main data directory (${main_data_dir}): run $0 without" \
+             "arguments, which handles it with the main config"
+        exit 1
+    fi
     # (its own server checked afresh; the main list kept for a held
     # instance reading it, as in a full run)
     unhold "$(unit_of "$1")"
@@ -1460,7 +1519,7 @@ for config in /etc/corevpn/*/config.toml; do
         done
         # (only with a main config: without one, an instance using the
         # default data directory is isolated like any other)
-        if [ -f /etc/corevpn/config.toml ] && [ "${data_dir}" = "${main_data_dir}" ]; then
+        if [ -f /etc/corevpn/config.toml ] && same_path "${data_dir}" "${main_data_dir}"; then
             # (its server reads the main ta.key: held with the main one)
             held "${config}" "${main_data_dir}" "$(unit_of "${config}")" || true
             # The main data directory (handled above): nothing of its own
