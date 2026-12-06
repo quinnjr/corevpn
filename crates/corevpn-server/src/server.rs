@@ -242,11 +242,14 @@ impl FileRevocationCheck {
         index
     }
 
-    /// Current file contents; a missing file reads as empty
+    /// Current file contents; a missing file reads as empty. Read as the
+    /// web UI reads it (its directory is another user's): a regular file,
+    /// without blocking, at most 64 MiB
     fn read(path: &Path) -> std::io::Result<Vec<u8>> {
-        match std::fs::read(path) {
+        match corevpn_config::generator::read_regular_file(path, 64 << 20) {
+            Ok(text) => Ok(text.into_bytes()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            other => other,
+            Err(e) => Err(e),
         }
     }
 

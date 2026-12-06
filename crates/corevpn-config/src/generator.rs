@@ -577,8 +577,10 @@ pub fn initialize_pki_with_ca_key(
 
     // (the CA key never shares a name with another PKI file: both would be
     // staged at one name, and one lost)
+    // (compared resolved: `..` or a linked directory can lead to one too)
+    let resolved_key = crate::server::joined(ca_key, data_dir);
     for other in ["ca.crt", "server.crt", "server.key", "ta.key"] {
-        if ca_key == data_dir.join(other) {
+        if resolved_key == crate::server::joined(Path::new(other), data_dir) {
             return Err(ConfigError::ValidationError(format!(
                 "The CA key cannot be {}, another PKI file: name another place \
                  (e.g. ca.key, or /var/lib/corevpn-ca/ca.key)",
@@ -1418,6 +1420,16 @@ mod tests {
             assert!(e.is_err(), "{other}");
         }
         assert!(!data.exists(), "nothing made");
+        // (also through `..`, or a linked directory)
+        std::fs::create_dir_all(data.join("keys")).unwrap();
+        let up = data.join("keys/../ta.key");
+        assert!(initialize_pki_with_ca_key(&data, &up, "vpn.example.com", "Org").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&data, data.join("here")).unwrap();
+            let linked = data.join("here/ca.crt");
+            assert!(initialize_pki_with_ca_key(&data, &linked, "vpn.example.com", "Org").is_err());
+        }
     }
 
     #[test]

@@ -130,9 +130,15 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
                     value = Some(rest[1..1 + end].to_string());
                     continue;
                 }
+                // (outside OpenRC, other text after the quote: kept as
+                // written, quotes and all, as the helper keeps it)
+                if !openrc {
+                    value = Some(rest.to_string());
+                    continue;
+                }
                 // (under OpenRC, text straight after the quote joins the
                 // value, up to a blank, as the shell reads `"x"#y`)
-                if openrc && !after.starts_with(char::is_whitespace) {
+                if !after.starts_with(char::is_whitespace) {
                     let tail = after.split(char::is_whitespace).next().unwrap_or("");
                     value = Some(format!("{}{tail}", &rest[1..1 + end]));
                     continue;
@@ -1675,6 +1681,10 @@ mod tests {
         assert_eq!(
             env_text_value("COREVPN_CA_KEY=\"/k\"#x\n", "COREVPN_CA_KEY", true).as_deref(),
             Some("/k#x")
+        );
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY=\"/a\" \"/b\"\n", "COREVPN_CA_KEY", false).as_deref(),
+            Some("\"/a\" \"/b\"")
         );
         std::fs::write(&env, "COREVPN_CA_KEY=/a\n").unwrap();
         assert_eq!(

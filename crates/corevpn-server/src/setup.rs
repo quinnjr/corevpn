@@ -171,8 +171,9 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
         .map_or_else(|| data_dir.join("ca.key"), |key| data_dir.join(key));
     // (refused before anything is asked, as initialize_pki_with_ca_key
     // refuses it)
+    let resolved_key = corevpn_config::server::joined(&key_path, data_dir);
     for other in ["ca.crt", "server.crt", "server.key", "ta.key"] {
-        if key_path == data_dir.join(other) {
+        if resolved_key == corevpn_config::server::joined(Path::new(other), data_dir) {
             anyhow::bail!(
                 "The CA key cannot be {}, another PKI file: set COREVPN_CA_KEY (or \
                  security.ca_key) to another place",

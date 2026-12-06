@@ -138,9 +138,15 @@ env_value() {
                         last = substr(v, 2, end - 1)
                         next
                     }
+                    # (outside OpenRC, other text after the quote: kept as
+                    # written, quotes and all, as setup keeps it)
+                    if (openrc != 1) {
+                        last = v
+                        next
+                    }
                     # (under OpenRC, text straight after the quote joins the
                     # value, up to a blank, as the shell reads `"x"#y`)
-                    if (openrc == 1 && after !~ /^[[:space:]]/) {
+                    if (after !~ /^[[:space:]]/) {
                         sub(/[[:space:]].*$/, "", after)
                         last = substr(v, 2, end - 1) after
                         next
