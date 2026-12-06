@@ -238,27 +238,35 @@ impl GeneratedConfig {
 /// a regular file (after links, as Kubernetes Secret files are), and at most
 /// `limit` bytes (a larger file is an error).
 pub fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<String> {
+    read_secret_file(path, limit).map(|mut text| std::mem::take(&mut *text))
+}
+
+/// [`read_regular_file`] for a private key: the text is wiped when dropped,
+/// and so is every buffer that held it on the way (also when reading fails)
+pub fn read_secret_file(path: &Path, limit: u64) -> std::io::Result<zeroize::Zeroizing<String>> {
     use std::io::Read;
     let file = open_regular_file(path)?;
-    // (sized at once: growing it would leave partial copies, e.g. of a
-    // private key, in freed memory)
+    // (sized at once: growing it would leave partial copies in freed memory)
     let size = file.metadata()?.len().min(limit).saturating_add(1);
-    let mut text = String::with_capacity(usize::try_from(size).unwrap_or(0));
-    file.take(limit.saturating_add(1))
-        .read_to_string(&mut text)?;
-    if text.len() as u64 > limit {
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(usize::try_from(size).unwrap_or(0)));
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{}: larger than {limit} bytes", path.display()),
         ));
     }
-    Ok(text)
-}
-
-/// [`read_regular_file`] for a private key: the text is wiped when dropped,
-/// so no copy of the key stays in freed memory
-pub fn read_secret_file(path: &Path, limit: u64) -> std::io::Result<zeroize::Zeroizing<String>> {
-    read_regular_file(path, limit).map(zeroize::Zeroizing::new)
+    match String::from_utf8(std::mem::take(&mut *bytes)) {
+        Ok(text) => Ok(zeroize::Zeroizing::new(text)),
+        Err(e) => {
+            // (wiped too)
+            drop(zeroize::Zeroizing::new(e.into_bytes()));
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: not text", path.display()),
+            ))
+        }
+    }
 }
 
 /// Open `path` for reading only if it is a regular file, without blocking

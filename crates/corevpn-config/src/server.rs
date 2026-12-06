@@ -1613,9 +1613,14 @@ mod tests {
             None
         );
         // (blanks around `=`, as systemd reads it; a longer name is another)
-        std::fs::write(&env, "COREVPN_CA_KEY = /c \nCOREVPN_CA_KEYS=/d\n").unwrap();
+        // (parsed as systemd reads it, whatever this host runs)
         assert_eq!(
-            env_file_value(&env, "COREVPN_CA_KEY").unwrap().as_deref(),
+            env_text_value(
+                "COREVPN_CA_KEY = /c \nCOREVPN_CA_KEYS=/d\n",
+                "COREVPN_CA_KEY",
+                false
+            )
+            .as_deref(),
             Some("/c")
         );
         // (under OpenRC, a blank after `=` ends an empty value, and `VAR =`

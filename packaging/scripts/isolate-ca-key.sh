@@ -179,6 +179,7 @@ env_overrides() {
         ../* | */../* | */.. | ..) env_path="$(beside "$2" "${value}")" ;;
         *) env_path="$(norm "$2/${value}")" ;;
     esac
+    env_path="$(as_under "$2" "${env_path}")"
     case "${env_path}" in
         "$2"/*)
             return 2
@@ -313,6 +314,33 @@ beside() {
         "${real}"/*) printf '%s\n' "$1/${p#"${real}"/}" ;;
         *) printf '%s\n' "${p}" ;;
     esac
+}
+
+# as_under DIR PATH: PATH spelled under DIR when its real place is in
+# DIR's (e.g. /srv/corevpn/ca.key for DIR /var/lib/corevpn, a link to
+# /srv/corevpn), so one file is never taken for two; else PATH
+as_under() {
+    case "$2" in
+        "$1" | "$1"/*)
+            printf '%s\n' "$2"
+            return
+            ;;
+    esac
+    au_real="$(readlink -f -- "$1" 2>/dev/null)" || au_real=""
+    au_dir="$(readlink -f -- "$(dirname -- "$2")" 2>/dev/null)" || au_dir=""
+    if [ -n "${au_real}" ] && [ -n "${au_dir}" ]; then
+        case "${au_dir}" in
+            "${au_real}")
+                printf '%s\n' "$1/$(basename -- "$2")"
+                return
+                ;;
+            "${au_real}"/*)
+                printf '%s\n' "$1/${au_dir#"${au_real}"/}/$(basename -- "$2")"
+                return
+                ;;
+        esac
+    fi
+    printf '%s\n' "$2"
 }
 
 # effective CONFIG DATA_DIR KEY DEFAULT VAR: where CONFIG's services find
@@ -607,7 +635,7 @@ isolate_revocations() {
         *) named="$(beside "$2" "${named}")" ;;
     esac
     if [ -n "${named}" ]; then
-        named="$(norm "${named}")"
+        named="$(as_under "$2" "$(norm "${named}")")"
     fi
     case "${named}" in
         "") ;;
@@ -752,7 +780,7 @@ isolate() {
         *) named="$(beside "${data_dir}" "${named}")" ;;
     esac
     if [ -n "${named}" ]; then
-        named="$(norm "${named}")"
+        named="$(as_under "${data_dir}" "$(norm "${named}")")"
     fi
     case "${named}" in
         "${data_dir}"/*)
@@ -772,7 +800,8 @@ isolate() {
     if [ -n "${named}" ] && [ "${named}" != "${new_key}" ]; then
         # The admin's own location: theirs to manage
         web_can_use "${named}" key
-        if [ "${named}" != "${old_key}" ] && { [ -e "${old_key}" ] || [ -L "${old_key}" ]; }; then
+        if [ "${named}" != "${old_key}" ] && ! [ "${named}" -ef "${old_key}" ] \
+            && { [ -e "${old_key}" ] || [ -L "${old_key}" ]; }; then
             warn "${config} names ${named}, but ${old_key} also exists, where the VPN" \
                  "server can read it: remove it"
         fi
@@ -846,11 +875,18 @@ if [ "$#" -gt 0 ]; then
     fi
     # (an instance compared with the main config, as when all run: the main
     # key it may name and the main CA certificate)
-    inherited_key="" main_cert=""
+    # (and its list and key where they are now, as a full run passes them
+    # on, so a copied instance with its own CA gets its own list too)
+    inherited_key="" main_cert="" main_data_dir=/var/lib/corevpn
     if [ "$1" != /etc/corevpn/config.toml ] && [ -f /etc/corevpn/config.toml ]; then
-        main_dir="$(data_dir_of /etc/corevpn/config.toml)"
-        inherited_key="$(resolved /etc/corevpn/config.toml "${main_dir}" ca_key ca.key)"
-        main_cert="${main_dir}/ca.crt"
+        main_data_dir="$(data_dir_of /etc/corevpn/config.toml)"
+        inherited_key="$(effective /etc/corevpn/config.toml "${main_data_dir}" ca_key ca.key \
+            COREVPN_CA_KEY)"
+        main_cert="${main_data_dir}/ca.crt"
+        MAIN_OLD_KEY="${inherited_key}" MAIN_NEW_KEY="${inherited_key}"
+        MAIN_NEW_LIST="$(effective /etc/corevpn/config.toml "${main_data_dir}" revocation_list \
+            revoked-clients.json COREVPN_REVOCATION_LIST)"
+        MAIN_OLD_LIST="${MAIN_NEW_LIST}"
     fi
     status=0
     isolate "$1" "${2:-${ca_dir}}" "${3:-${rev_dir}}" "${4:-${inherited_key}}" \
