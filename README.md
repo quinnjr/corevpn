@@ -177,8 +177,10 @@ cd corevpn/deploy
 docker compose run --rm corevpn-setup
 docker compose up -d
 
-# Ghost mode
-docker-compose -f docker-compose.ghost.yaml up -d
+# Ghost mode (no web UI: create the PKI and issue clients with the
+# corevpn-admin service, the only one with the CA key; see the file)
+docker compose -f docker-compose.ghost.yaml run --rm corevpn-admin
+docker compose -f docker-compose.ghost.yaml up -d
 ```
 
 ## Configuration

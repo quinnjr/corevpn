@@ -1,9 +1,71 @@
 # Docker Compose for CoreVPN - Ghost Mode
 # Zero logging deployment
 
-version: '3.8'
+# (needs Docker Compose v2)
+# The VPN server never mounts the CA private key: it lives in corevpn-ca,
+# which only corevpn-admin mounts. Create the PKI, then issue clients, with:
+#   docker compose -f docker-compose.ghost.yaml run --rm corevpn-admin
+#   docker compose -f docker-compose.ghost.yaml run --rm corevpn-admin \
+#       client --user <name> --output /dev/stdout > <name>.ovpn
 
 services:
+  # Moves the CA private key out of the server's volume (corevpn-pki) into
+  # the web UI's alone (corevpn-ca), once, before either starts: e.g. a key
+  # an older version or `setup` left there
+  corevpn-ca-init:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: corevpn:latest
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        old=/var/lib/corevpn/ca.key new=/var/lib/corevpn-ca/ca.key
+        if [ -e "$$old" ] || [ -L "$$old" ]; then
+          if [ -e "$$new" ] || [ -L "$$new" ]; then
+            echo "both $$old (corevpn-pki) and $$new (corevpn-ca) exist:" \
+                 "keep the one matching ca.crt in corevpn-ca, remove the other" >&2
+            exit 1
+          fi
+          if [ -L "$$old" ] || [ ! -f "$$old" ]; then
+            echo "$$old is not a plain file: replace it with the CA key" >&2
+            exit 1
+          fi
+          if [ "$$(stat -c %h "$$old")" != 1 ]; then
+            echo "$$old has other hard links: replace it with a copy" >&2
+            exit 1
+          fi
+          mv "$$old" "$$new" || exit 1
+          # (checked again where the server can no longer change it)
+          if [ -L "$$new" ] || [ ! -f "$$new" ] || [ "$$(stat -c %h "$$new")" != 1 ]; then
+            mv -f "$$new" "$$old"
+            echo "$$old changed while being moved: run again" >&2
+            exit 1
+          fi
+          chmod 0600 "$$new" || exit 1
+        fi
+    volumes:
+      - corevpn-pki:/var/lib/corevpn
+      - corevpn-ca:/var/lib/corevpn-ca
+
+  # One-shot: setup (the default), or `client` to issue a config; the only
+  # container with the CA key
+  corevpn-admin:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: corevpn:latest
+    profiles: ["admin"]
+    restart: "no"
+    environment:
+      - COREVPN_CA_KEY=/var/lib/corevpn-ca/ca.key
+    volumes:
+      - ./config:/etc/corevpn
+      - corevpn-pki:/var/lib/corevpn
+      - corevpn-ca:/var/lib/corevpn-ca
+    command: ["setup", "--data-dir", "/var/lib/corevpn"]
+
   corevpn-server:
     build:
       context: ..
@@ -26,6 +88,9 @@ services:
 
     environment:
       - RUST_LOG=warn  # Minimal logging
+      # (not mounted here: setup in this container refuses rather than
+      # leave a new CA key in corevpn-pki; run corevpn-admin)
+      - COREVPN_CA_KEY=/var/lib/corevpn-ca/ca.key
 
     volumes:
       - ./config:/etc/corevpn:ro
@@ -34,6 +99,8 @@ services:
 
     # Ghost mode flag
     command: ["run", "--ghost", "--config", "/etc/corevpn/config.toml"]
+
+    # (not on corevpn-ca-init: the VPN keeps running while it refuses)
 
     # Minimal healthcheck - no logging
     healthcheck:
@@ -44,4 +111,6 @@ services:
 
 volumes:
   corevpn-pki:
-    # PKI data is the only persistent volume
+    # The PKI, without the CA key
+  corevpn-ca:
+    # The CA private key, for corevpn-admin alone

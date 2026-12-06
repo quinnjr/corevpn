@@ -127,8 +127,10 @@ spec:
         - name: pki
           # Everything but ca.key: only the web UI issues certificates, so a
           # compromised VPN server cannot. The certificates and server key
-          # are required (a missing Secret still blocks the pod); ta.key is
-          # mounted only if the Secret has it (needed with tls-auth/crypt).
+          # are required (a missing Secret still blocks the pod); every other
+          # file the server reads from its data directory (ta.key, the OAuth
+          # listener's oauth.crt/oauth.key, dh.pem, revoked-clients.json) is
+          # mounted only if the Secret has it.
           projected:
             defaultMode: 0400
             sources:
@@ -147,6 +149,14 @@ spec:
                   items:
                     - key: ta.key
                       path: ta.key
+                    - key: oauth.crt
+                      path: oauth.crt
+                    - key: oauth.key
+                      path: oauth.key
+                    - key: dh.pem
+                      path: dh.pem
+                    - key: revoked-clients.json
+                      path: revoked-clients.json
         {{- if .Values.revocation.persistence.enabled }}
         - name: revocation
           persistentVolumeClaim:

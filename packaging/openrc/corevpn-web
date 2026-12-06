@@ -40,6 +40,7 @@ start_pre() {
         if [ -n "${value}" ]; then
             export "${var}=${value}"
         fi
+        eval "chosen_${var}=\"\${value}\""
     done
 
     # Create necessary directories
@@ -53,12 +54,17 @@ start_pre() {
 
     # Check for admin password
     if [ -z "${COREVPN_ADMIN_PASSWORD}" ]; then
-        # (only the password: sourcing the whole file here would undo the
-        # CA key's and revocation list's places chosen above)
         if [ -f /etc/corevpn/environment ]; then
-            COREVPN_ADMIN_PASSWORD="$(. /etc/corevpn/environment
-                printf '%s' "${COREVPN_ADMIN_PASSWORD:-}")"
+            . /etc/corevpn/environment
         fi
+        # (the CA key's and revocation list's places chosen above, which
+        # sourcing the file may have changed, e.g. to an empty value)
+        for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
+            eval "value=\"\${chosen_${var}}\""
+            if [ -n "${value}" ]; then
+                export "${var}=${value}"
+            fi
+        done
     fi
 
     if [ -z "${COREVPN_ADMIN_PASSWORD}" ]; then

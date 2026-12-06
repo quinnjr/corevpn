@@ -530,8 +530,22 @@ pub fn initialize_pki_with_ca_key(
         }
     }
     fs::create_dir_all(data_dir)?;
-    if let Some(dir) = ca_key.parent().filter(|d| d.starts_with(data_dir)) {
+    // A key directory under the data directory, made here, is private and
+    // the data directory's owner's (not root's, when setup runs as root:
+    // the key in it takes the directory's owner)
+    if let Some(dir) = ca_key
+        .parent()
+        .filter(|d| d.starts_with(data_dir) && !d.is_dir())
+    {
         fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            let owner = fs::metadata(data_dir)?;
+            // (not permitted, or a no-op, unless root)
+            let _ = std::os::unix::fs::chown(dir, Some(owner.uid()), Some(owner.gid()));
+        }
     }
 
     // Generate CA
@@ -1261,6 +1275,13 @@ mod tests {
         let key = data.join("ca").join("ca.key");
         initialize_pki_with_ca_key(&data, &key, "vpn.example.com", "Test Org").unwrap();
         assert!(key.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let made = std::fs::metadata(key.parent().unwrap()).unwrap();
+            assert_eq!(made.permissions().mode() & 0o777, 0o700);
+            assert_eq!(made.uid(), std::fs::metadata(&data).unwrap().uid());
+        }
     }
 
     #[test]
