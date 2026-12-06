@@ -1203,10 +1203,20 @@ impl ServerConfig {
         path: &Path,
         data_dir: &Path,
     ) -> std::result::Result<Option<PathBuf>, String> {
-        let Some(value) = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|content| toml::from_str::<toml::Value>(&content).ok())
-        else {
+        // (no config, or an invalid one, e.g. an example, counts as none;
+        // one that cannot be read may name a place: an error)
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "Cannot read {}, which may say where the CA key or revocation list \
+                     goes: run setup as a user that can (e.g. root)",
+                    path.display()
+                ) + &format!(" ({e})"));
+            }
+        };
+        let Ok(value) = toml::from_str::<toml::Value>(&content) else {
             return Ok(None);
         };
         let Some(list) = value
@@ -1253,16 +1263,27 @@ impl ServerConfig {
     /// else `None` (the default, `data_dir/ca.key`). An absolute key kept
     /// apart for another data directory is an error: replacing it would lose
     /// that CA, and the default would put the new key in the server's reach,
-    /// so the caller must say where it goes (`COREVPN_CA_KEY`). An unreadable
-    /// or invalid config (e.g. an example) counts as none.
+    /// so the caller must say where it goes (`COREVPN_CA_KEY`). A missing or
+    /// invalid config (e.g. an example) counts as none; an unreadable one is
+    /// an error.
     pub fn ca_key_for_new_pki(
         path: &Path,
         data_dir: &Path,
     ) -> std::result::Result<Option<PathBuf>, String> {
-        let Some(value) = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|content| toml::from_str::<toml::Value>(&content).ok())
-        else {
+        // (no config, or an invalid one, e.g. an example, counts as none;
+        // one that cannot be read may name a place: an error)
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "Cannot read {}, which may say where the CA key or revocation list \
+                     goes: run setup as a user that can (e.g. root)",
+                    path.display()
+                ) + &format!(" ({e})"));
+            }
+        };
+        let Ok(value) = toml::from_str::<toml::Value>(&content) else {
             return Ok(None);
         };
         let Some(key) = value
@@ -1348,6 +1369,18 @@ mod tests {
             "absent"
         );
         assert_eq!(read("not toml [", data), Ok(None), "invalid");
+        // (one that cannot be read may name a place: an error, for both)
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            ServerConfig::ca_key_for_new_pki(&path, data).is_err(),
+            "unreadable"
+        );
+        assert!(
+            ServerConfig::revocation_list_for_new_pki(&path, data).is_err(),
+            "unreadable"
+        );
+        std::fs::remove_dir(&path).unwrap();
         assert_eq!(
             read("[server]\npublic_host = \"x\"\n", data),
             Ok(None),

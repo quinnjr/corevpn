@@ -41,6 +41,18 @@ warn() {
 # Run sh SCRIPT (with ARGS as $0, $1, ...) as USER: everything done inside
 # the web UI's directories (which that user can change under us, e.g. by
 # planting a link) is done as that user, never as root
+# in_dir DIR CMD...: runs CMD in DIR, entered without following a link
+# swapped in for it or a directory above (the server's user owns instance
+# data directories' parent); refused unless the directory entered really is
+# DIR. A name swapped after that no longer matters: CMD acts relative to it.
+in_dir() {
+    (
+        dir="$1"
+        shift
+        cd -P -- "${dir}" 2>/dev/null && [ "$(pwd -P)" = "${dir}" ] && "$@"
+    )
+}
+
 as_user() {
     u="$1" c="$2"
     shift 2
@@ -255,11 +267,21 @@ take_file() {
              "server can reach it; move its contents to $2 yourself and run $0 again"
         return 1
     fi
+    # (moved from inside its real directory: a data directory the server's
+    # user swapped for a link, e.g. to another instance's or the CA's,
+    # cannot steer root to another file)
+    from="$(dirname "$1")" name="$(basename "$1")"
+    if ! in_dir "${from}" true; then
+        warn "${from} is not a plain directory (a link?): $1 left in place;" \
+             "move its contents to $2 yourself and run $0 again"
+        return 1
+    fi
     stage="$(mktemp -d "${STAGE_ROOT}/.corevpn-isolate.XXXXXX")" || return 1
-    if ! mv -f "$1" "${stage}/file"; then
+    if ! in_dir "${from}" mv -f -- "${name}" "${stage}/file"; then
         # (across filesystems mv copies, then unlinks: a copy left after a
         # failed unlink goes, the original being still in place)
-        if [ -e "${stage}/file" ] && { [ -e "$1" ] || [ -L "$1" ]; }; then
+        if [ -e "${stage}/file" ] \
+            && in_dir "${from}" sh -c '[ -e "$0" ] || [ -L "$0" ]' "${name}"; then
             unlink "${stage}/file"
         fi
         if ! rmdir "${stage}"; then
@@ -286,7 +308,7 @@ take_file() {
 # Put the file take_file staged back at ORIG, saying WHY; if that fails,
 # say where it really is
 put_back() {
-    if mv -fT "${stage}/file" "$1"; then
+    if in_dir "$(dirname "$1")" mv -fT -- "${stage}/file" "$(basename "$1")"; then
         rmdir "${stage}"
         warn "$1: $2; left in place"
     else
@@ -452,7 +474,15 @@ isolate() {
     if env_overrides "${config}" "${data_dir}" COREVPN_CA_KEY; then
         # (the environment names the key, but one left in the data
         # directory is still within the server's reach)
+        # (not the one it names, of which env_overrides warned already)
+        case "${value}" in
+            /*) named_key="${value}" ;;
+            *) named_key="${data_dir}/${value}" ;;
+        esac
         for leftover in "${data_dir}/ca.key" "${data_dir}/ca.key.corevpn-old"; do
+            if [ -n "${value}" ] && [ "${leftover}" -ef "${named_key}" ]; then
+                continue
+            fi
             if [ -e "${leftover}" ] || [ -L "${leftover}" ]; then
                 warn "${leftover} is a CA key the VPN server can read, besides the" \
                      "one the environment names: remove it (or keep it elsewhere if" \
@@ -522,8 +552,10 @@ isolate() {
         fi
         # A backup an interrupted `setup` left (a hard link to the key) would
         # make the key look hard-linked elsewhere and keep it from moving
+        # (unlinked by the server's user, who owns the data directory: not
+        # root, whom a swapped directory could steer elsewhere)
         if [ -f "${old_key}.corevpn-old" ] && [ "${old_key}" -ef "${old_key}.corevpn-old" ]; then
-            unlink "${old_key}.corevpn-old"
+            as_user "${SERVER_USER}" 'unlink "$0"' "${old_key}.corevpn-old"
         fi
         if [ -e "${old_key}.corevpn-old" ] || [ -L "${old_key}.corevpn-old" ]; then
             warn "${old_key}.corevpn-old, a replaced CA key an interrupted setup" \

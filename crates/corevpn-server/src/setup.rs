@@ -132,7 +132,7 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
         .map_or_else(|| data_dir.join("ca.key"), |key| data_dir.join(key));
     // (one under the data directory is made with it)
     if let Some(dir) = key_path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        if !dir.starts_with(data_dir) && !dir.is_dir() {
+        if !corevpn_config::generator::key_dir_made_with(dir, data_dir) && !dir.is_dir() {
             anyhow::bail!(
                 "The CA key's directory {} does not exist: create it, owned by the \
                  user that issues certificates (e.g. the web UI's) and mode 0700",

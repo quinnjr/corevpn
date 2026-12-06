@@ -518,10 +518,10 @@ pub fn initialize_pki_with_ca_key(
     use std::fs;
 
     // (checked before the data directory is made, so a refusal leaves
-    // nothing; the data directory itself is made here)
-    // (one under the data directory is made with it, below)
+    // nothing; the data directory itself is made here, and a key directory
+    // directly in it, below)
     if let Some(dir) = ca_key.parent().filter(|d| !d.as_os_str().is_empty()) {
-        if !dir.starts_with(data_dir) && !dir.is_dir() {
+        if !key_dir_made_with(dir, data_dir) && !dir.is_dir() {
             return Err(ConfigError::ValidationError(format!(
                 "The CA key's directory {} does not exist: create it, owned by the \
                  user that issues certificates (e.g. the web UI's) and mode 0700",
@@ -535,17 +535,9 @@ pub fn initialize_pki_with_ca_key(
     // the key in it takes the directory's owner)
     if let Some(dir) = ca_key
         .parent()
-        .filter(|d| d.starts_with(data_dir) && !d.is_dir())
+        .filter(|d| key_dir_made_with(d, data_dir) && !d.is_dir())
     {
-        fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-            let owner = fs::metadata(data_dir)?;
-            // (not permitted, or a no-op, unless root)
-            let _ = std::os::unix::fs::chown(dir, Some(owner.uid()), Some(owner.gid()));
-        }
+        make_key_dir(dir, data_dir)?;
     }
 
     // Generate CA
@@ -880,6 +872,54 @@ fn rename_into_place(from: &Path, to: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::other("injected rename failure"));
     }
     std::fs::rename(from, to)
+}
+
+/// Whether `dir`, a CA key's directory, is one setup makes with `data_dir`:
+/// a directory directly in it (never through `..`, which could lead out of
+/// it). Any other must exist already.
+pub fn key_dir_made_with(dir: &Path, data_dir: &Path) -> bool {
+    dir == data_dir || dir.parent() == Some(data_dir) && dir.file_name().is_some_and(|n| n != "..")
+}
+
+/// Makes `dir`, directly in `data_dir`, private and `data_dir`'s owner's
+/// (not root's when setup runs as root: the key in it takes the directory's
+/// owner). The data directory's owner may write it, so the new directory is
+/// changed only through a handle to it: never through a link put there
+/// since, which could steer root's chown to another directory.
+fn make_key_dir(dir: &Path, data_dir: &Path) -> std::io::Result<()> {
+    if dir == data_dir {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+        // (fails if anything is there already, e.g. a link)
+        std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)?;
+        // (a directory swapped in since can only be one the data directory's
+        // owner could put there: made theirs, as this one would be anyway)
+        let made = handle.metadata()?;
+        if !made.is_dir() {
+            return Err(std::io::Error::other(format!(
+                "{} changed while being made",
+                dir.display()
+            )));
+        }
+        handle.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        let owner = std::fs::metadata(data_dir)?;
+        if (made.uid(), made.gid()) != (owner.uid(), owner.gid()) {
+            std::os::unix::fs::fchown(&handle, Some(owner.uid()), Some(owner.gid()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        std::fs::create_dir(dir)?;
+    }
+    Ok(())
 }
 
 /// Whether two paths name one file (the same device and inode)
@@ -1266,6 +1306,34 @@ mod tests {
             old_crt
         );
         assert!(!data.join("ca.crt.corevpn-old").exists());
+    }
+
+    #[test]
+    fn only_a_key_directory_directly_in_the_data_directory_is_made() {
+        let data = Path::new("/srv/vpn");
+        assert!(key_dir_made_with(Path::new("/srv/vpn/ca"), data));
+        assert!(key_dir_made_with(data, data));
+        assert!(!key_dir_made_with(
+            Path::new("/srv/vpn/../corevpn-ca"),
+            data
+        ));
+        assert!(!key_dir_made_with(Path::new("/srv/vpn/.."), data));
+        assert!(!key_dir_made_with(Path::new("/srv/vpn/a/b"), data));
+        assert!(!key_dir_made_with(Path::new("/srv/other"), data));
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("new");
+        let key = data.join("..").join("ca").join("ca.key");
+        assert!(initialize_pki_with_ca_key(&data, &key, "vpn.example.com", "Test Org").is_err());
+        assert!(!dir.path().join("ca").exists());
+        // (a link put where the directory goes is never followed)
+        std::fs::create_dir(&data).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&elsewhere, data.join("ca")).unwrap();
+            assert!(make_key_dir(&data.join("ca"), &data).is_err());
+        }
     }
 
     #[test]
