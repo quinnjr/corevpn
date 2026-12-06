@@ -55,11 +55,12 @@ case "$1" in
             # (not a server that cannot read its ta.key: it would not start
             # again; isolate-ca-key said how to fix it)
             /usr/lib/corevpn/isolate-ca-key --restart-running || true
-            # (an older package's prerm stopped them first: the enabled
-            # ones are started again)
-            if [ -e /run/corevpn-start-enabled ]; then
-                rm -f /run/corevpn-start-enabled
-                /usr/lib/corevpn/isolate-ca-key --start-enabled || true
+            # (an older package's prerm stopped them first: those it
+            # stopped, which preinst listed, are started again)
+            if [ -e /run/corevpn-stopped-for-upgrade ]; then
+                /usr/lib/corevpn/isolate-ca-key --start-stopped \
+                    /run/corevpn-stopped-for-upgrade || true
+                rm -f /run/corevpn-stopped-for-upgrade
             fi
         fi
 

@@ -416,25 +416,21 @@ unmask_held() {
     fi
     while read -r unit; do
         systemctl unmask --runtime "${unit}" >/dev/null 2>&1 || true
+        # (nor restarted later for the older package: newer RPM macros mark
+        # units for a restart after the transaction instead)
+        systemctl set-property --runtime "${unit}" Markers=-needs-restart \
+            >/dev/null 2>&1 || true
     done < "${HOLD}.masked"
     rm -f "${HOLD}.masked"
 }
 
-# start_enabled: starts the enabled VPN servers (except held ones) and web
-# UI, for an upgrade from a package that stopped them first
-start_enabled() {
-    if [ ! -d /run/systemd/system ]; then
+# start_stopped FILE: starts the units listed in FILE (those an older
+# package's prerm stopped for the upgrade), except held servers
+start_stopped() {
+    if [ ! -d /run/systemd/system ] || [ ! -f "$1" ]; then
         return 0
     fi
-    for unit in corevpn-server.service /etc/systemd/system/*.wants/corevpn-server@*.service \
-        corevpn-web.service; do
-        unit="$(basename "${unit}")"
-        case "${unit}" in
-            *'*'*) continue ;;
-        esac
-        if ! systemctl is-enabled --quiet "${unit}" 2>/dev/null; then
-            continue
-        fi
+    while read -r unit; do
         if [ -f "${HOLD}" ] && grep -qxF "${unit}" "${HOLD}"; then
             warn "${unit} was stopped for the upgrade and cannot start until its" \
                  "ta.key is fixed (see above): the VPN it serves is down until then"
@@ -450,7 +446,36 @@ start_enabled() {
             continue
         fi
         systemctl start "${unit}" >/dev/null 2>&1 || true
+    done < "$1"
+}
+
+# main_list_held MAIN_DATA_DIR MAIN_LIST: the unit of an instance reading
+# the main list (through the main data directory, by any name, or by
+# naming it) that cannot read its ta.key, if any: it keeps running on
+# that list, which then stays where it is
+main_list_held() {
+    for held_config in /etc/corevpn/*/config.toml; do
+        if [ ! -f "${held_config}" ]; then
+            continue
+        fi
+        held_dir="$(data_dir_of "${held_config}")"
+        held_list="$(effective "${held_config}" "${held_dir}" revocation_list revoked-clients.json \
+            COREVPN_REVOCATION_LIST)"
+        if { [ "${held_dir}" -ef "$1" ] || [ "${held_dir}" = "$1" ] \
+            || [ "$(as_under "$1" "${held_list}")" = "$(as_under "$1" "$2")" ]; } \
+            && ta_key_unreadable "${held_config}" "${held_dir}"; then
+            unit_of "${held_config}"
+            return 0
+        fi
     done
+}
+
+# unhold UNIT: takes UNIT off the hold list (checked afresh)
+unhold() {
+    if [ -f "${HOLD}" ] && grep -qxF "$1" "${HOLD}"; then
+        grep -vxF "$1" "${HOLD}" > "${HOLD}.tmp" || true
+        mv -f "${HOLD}.tmp" "${HOLD}"
+    fi
 }
 
 # restart_running: restarts the running VPN servers (except held ones) and
@@ -1131,7 +1156,7 @@ chmod 0750 "${REV_ROOT}"
 
 case "${1:-}" in
     --restart-running) restart_running; exit 0 ;;
-    --start-enabled) start_enabled; exit 0 ;;
+    --start-stopped) start_stopped "$2"; exit 0 ;;
     --mask-held) mask_held; exit 0 ;;
     --unmask-held) unmask_held; exit 0 ;;
 esac
@@ -1169,6 +1194,15 @@ if [ "$#" -gt 0 ]; then
             revoked-clients.json COREVPN_REVOCATION_LIST)"
         MAIN_OLD_LIST="${MAIN_NEW_LIST}"
     fi
+    # (its own server checked afresh; the main list kept for a held
+    # instance reading it, as in a full run)
+    unhold "$(unit_of "$1")"
+    MAIN_LIST_HELD=""
+    if [ "$1" = /etc/corevpn/config.toml ]; then
+        main_data_dir="$(data_dir_of "$1")"
+        MAIN_LIST_HELD="$(main_list_held "${main_data_dir}" "$(effective "$1" "${main_data_dir}" \
+            revocation_list revoked-clients.json COREVPN_REVOCATION_LIST)")"
+    fi
     status=0
     isolate "$1" "${2:-${ca_dir}}" "${3:-${rev_dir}}" "${4:-${inherited_key}}" \
         "${5:-${main_cert}}" || status=1
@@ -1193,19 +1227,7 @@ fi
 # list then stays where it is)
 MAIN_LIST_HELD=""
 if [ -f /etc/corevpn/config.toml ]; then
-    for config in /etc/corevpn/*/config.toml; do
-        if [ ! -f "${config}" ]; then
-            continue
-        fi
-        data_dir="$(data_dir_of "${config}")"
-        at="$(effective "${config}" "${data_dir}" revocation_list revoked-clients.json \
-            COREVPN_REVOCATION_LIST)"
-        if { [ "${data_dir}" = "${main_data_dir}" ] \
-            || [ "$(as_under "${main_data_dir}" "${at}")" = "$(as_under "${main_data_dir}" "${old_main_list}")" ]; } \
-            && ta_key_unreadable "${config}" "${data_dir}"; then
-            MAIN_LIST_HELD="$(unit_of "${config}")"
-        fi
-    done
+    MAIN_LIST_HELD="$(main_list_held "${main_data_dir}" "${old_main_list}")"
 fi
 isolate /etc/corevpn/config.toml "${CA_ROOT}" "${REV_ROOT}" || status=1
 main_key="${CA_ROOT}/ca.key"

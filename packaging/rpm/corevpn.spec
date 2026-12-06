@@ -116,7 +116,7 @@ fi
 # Keep the CA private key where only the web UI's user can open it, out of
 # the VPN server's reach, for the main config and each instance (moves a
 # key from an older install; idempotent)
-/usr/lib/corevpn/isolate-ca-key || true
+%{_prefix}/lib/corevpn/isolate-ca-key || true
 
 # On upgrade, restart running services with the new units (the old
 # package's %postun, which runs instead of this one's, does not restart

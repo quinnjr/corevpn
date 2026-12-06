@@ -28,6 +28,13 @@ struct PkiLocations {
     revocation_list: Option<PathBuf>,
 }
 
+/// Whether `key` is in `data_dir`, both resolved (a relative or linked
+/// spelling of either, or `..`, as the kernel opens them)
+fn key_in_data_dir(key: &Path, data_dir: &Path) -> bool {
+    use corevpn_config::server::joined;
+    joined(key, Path::new(".")).starts_with(joined(data_dir, Path::new(".")))
+}
+
 /// Refuses a revocation list whose directory (other than the data
 /// directory, which setup makes) does not exist
 fn check_list_dir(list: &Path, data_dir: &Path) -> Result<()> {
@@ -190,11 +197,7 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
     }
     // (a key in the data directory, e.g. a relative one, is the VPN
     // server's user's: allowed, but it can then issue certificates)
-    if key_path.starts_with(data_dir)
-        && !key_path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-    {
+    if key_in_data_dir(&key_path, data_dir) {
         eprintln!(
             "Note: the CA key {} is in the data directory, within the VPN server's \
              reach. To keep it out, set COREVPN_CA_KEY to a place only the issuing \
@@ -725,6 +728,21 @@ fn setup_okta_oauth(theme: &ColorfulTheme) -> Result<corevpn_config::server::OAu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_in_the_data_directory_is_found_by_any_spelling() {
+        let cwd = std::env::current_dir().unwrap();
+        assert!(key_in_data_dir(&cwd.join("data/ca.key"), Path::new("data")));
+        assert!(key_in_data_dir(Path::new("data/ca.key"), &cwd.join("data")));
+        assert!(!key_in_data_dir(
+            Path::new("data/../ca.key"),
+            Path::new("data")
+        ));
+        assert!(!key_in_data_dir(
+            Path::new("/srv/ca/ca.key"),
+            Path::new("data")
+        ));
+    }
 
     #[test]
     fn a_revocation_list_needs_its_directory() {
