@@ -74,6 +74,9 @@ install -m 0644 packaging/systemd/corevpn-server.service %{buildroot}%{_unitdir}
 install -m 0644 packaging/systemd/corevpn-server@.service %{buildroot}%{_unitdir}/
 install -m 0644 packaging/systemd/corevpn-web.service %{buildroot}%{_unitdir}/
 
+# Install the CA key isolation helper (run by %post)
+install -D -m 0755 packaging/scripts/isolate-ca-key.sh %{buildroot}%{_prefix}/lib/corevpn/isolate-ca-key
+
 # Install configuration
 install -m 0644 packaging/config/config.toml.example %{buildroot}%{_sysconfdir}/corevpn/
 install -m 0640 packaging/config/environment.example %{buildroot}%{_sysconfdir}/corevpn/
@@ -87,6 +90,10 @@ getent group corevpn >/dev/null || groupadd -r corevpn
 getent passwd corevpn >/dev/null || \
     useradd -r -g corevpn -d %{_sharedstatedir}/corevpn -s /sbin/nologin \
     -c "CoreVPN Server" corevpn
+# The web UI's own user: only it can read the CA private key
+getent passwd corevpn-web >/dev/null || \
+    useradd -r -g corevpn -d %{_sharedstatedir}/corevpn -s /sbin/nologin \
+    -c "CoreVPN Web Admin" corevpn-web
 exit 0
 
 %post server
@@ -94,6 +101,7 @@ exit 0
 
 # Set up directories
 install -d -m 0750 -o corevpn -g corevpn %{_sharedstatedir}/corevpn
+chmod 0750 %{_sharedstatedir}/corevpn
 install -d -m 0750 -o corevpn -g corevpn %{_localstatedir}/log/corevpn
 chown root:corevpn %{_sysconfdir}/corevpn
 chmod 0750 %{_sysconfdir}/corevpn
@@ -103,6 +111,26 @@ if [ ! -f %{_sysconfdir}/corevpn/config.toml ]; then
     cp %{_sysconfdir}/corevpn/config.toml.example %{_sysconfdir}/corevpn/config.toml
     chmod 0640 %{_sysconfdir}/corevpn/config.toml
     chown root:corevpn %{_sysconfdir}/corevpn/config.toml
+fi
+
+# Keep the CA private key where only the web UI's user can open it, out of
+# the VPN server's reach, for the main config and each instance (moves a
+# key from an older install; idempotent)
+%{_prefix}/lib/corevpn/isolate-ca-key || true
+
+# On upgrade, restart running services with the new units (the old
+# package's %postun, which runs instead of this one's, does not restart
+# the instances): the web UI still runs as the old user, which can no
+# longer read the moved CA key, and the servers still watch the revocation
+# list's old place
+if [ "$1" -ge 2 ] && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    # (not a server that cannot read its ta.key: it would not start again;
+    # isolate-ca-key said how to fix it)
+    %{_prefix}/lib/corevpn/isolate-ca-key --restart-running || true
+    # (the older package's %postun, which runs after this, restarts the
+    # servers: a held one is masked until %posttrans, so it keeps running)
+    %{_prefix}/lib/corevpn/isolate-ca-key --mask-held || true
 fi
 
 # Create environment file if missing
@@ -127,17 +155,24 @@ echo ""
 %preun server
 %systemd_preun corevpn-server.service corevpn-web.service
 
+%posttrans server
+%{_prefix}/lib/corevpn/isolate-ca-key --unmask-held || true
+
 %postun server
-%systemd_postun_with_restart corevpn-server.service corevpn-web.service
+# (no restart here: %post restarts running services, except a server that
+# would not start again)
+%systemd_postun corevpn-server.service corevpn-web.service
 
 %files server
 %{_bindir}/corevpn-server
 %{_unitdir}/corevpn-server.service
 %{_unitdir}/corevpn-server@.service
 %{_unitdir}/corevpn-web.service
+%dir %{_prefix}/lib/corevpn
 %dir %attr(0750,root,corevpn) %{_sysconfdir}/corevpn
 %config(noreplace) %attr(0644,root,corevpn) %{_sysconfdir}/corevpn/config.toml.example
 %config(noreplace) %attr(0600,root,root) %{_sysconfdir}/corevpn/environment.example
+%{_prefix}/lib/corevpn/isolate-ca-key
 %dir %attr(0750,corevpn,corevpn) %{_sharedstatedir}/corevpn
 %dir %attr(0750,corevpn,corevpn) %{_localstatedir}/log/corevpn
 

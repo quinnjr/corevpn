@@ -33,6 +33,8 @@ DeviceAllow=/dev/net/tun rw
 
 # Writable directories
 ReadWritePaths=/var/lib/corevpn /var/log/corevpn /run/corevpn
+# The CA private key's directory (the web UI's alone): the server never needs it
+InaccessiblePaths=-/var/lib/corevpn-ca
 
 # Environment and configuration
 Environment=RUST_LOG=info

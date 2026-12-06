@@ -64,6 +64,9 @@ package_corevpn-server() {
     install -Dm644 "${srcdir}/corevpn-server.sysusers" "${pkgdir}/usr/lib/sysusers.d/corevpn.conf"
     install -Dm644 "${srcdir}/corevpn-server.tmpfiles" "${pkgdir}/usr/lib/tmpfiles.d/corevpn.conf"
 
+    # Install the CA key isolation helper (run by the install script)
+    install -Dm755 packaging/scripts/isolate-ca-key.sh "${pkgdir}/usr/lib/corevpn/isolate-ca-key"
+
     # Install configuration
     install -Dm644 packaging/config/config.toml.example "${pkgdir}/etc/corevpn/config.toml"
     install -Dm600 packaging/config/environment.example "${pkgdir}/etc/corevpn/environment"

@@ -3,3 +3,5 @@
 
 g corevpn - -
 u corevpn - "CoreVPN Server" /var/lib/corevpn /usr/bin/nologin
+# The web UI, which alone can read the CA private key
+u corevpn-web -:corevpn "CoreVPN Web Admin" /var/lib/corevpn /usr/bin/nologin

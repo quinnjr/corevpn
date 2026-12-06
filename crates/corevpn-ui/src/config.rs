@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// UI configuration settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UiConfig {
     /// Window settings
     pub window: WindowConfig,
@@ -106,18 +106,6 @@ pub struct NotificationConfig {
     pub updates: bool,
     /// Notification sound
     pub sound: bool,
-}
-
-impl Default for UiConfig {
-    fn default() -> Self {
-        Self {
-            window: WindowConfig::default(),
-            theme: ThemeConfig::default(),
-            connection: ConnectionConfig::default(),
-            auth: AuthConfig::default(),
-            notifications: NotificationConfig::default(),
-        }
-    }
 }
 
 impl Default for WindowConfig {

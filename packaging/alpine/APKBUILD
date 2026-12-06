@@ -9,7 +9,7 @@ arch="all"
 license="MIT OR Apache-2.0"
 depends="openssl libgcc"
 makedepends="cargo rust openssl-dev"
-install="$pkgname-server.pre-install $pkgname-server.post-install $pkgname-server.pre-deinstall"
+install="$pkgname-server.pre-install $pkgname-server.post-install $pkgname-server.post-upgrade $pkgname-server.pre-deinstall $pkgname-server-openrc.post-upgrade"
 subpackages="$pkgname-server:server $pkgname-cli:cli $pkgname-server-openrc:server_openrc $pkgname-doc"
 source="$pkgname-$pkgver.tar.gz
 	corevpn-server.initd
@@ -52,6 +52,10 @@ server() {
 		"$subpkgdir"/etc/corevpn/config.toml.example
 	install -Dm600 "$builddir"/packaging/config/environment.example \
 		"$subpkgdir"/etc/corevpn/environment
+
+	# Install the CA key isolation helper (run by post-install/upgrade)
+	install -Dm755 "$builddir"/packaging/scripts/isolate-ca-key.sh \
+		"$subpkgdir"/usr/lib/corevpn/isolate-ca-key
 
 	# Create directories with proper permissions
 	install -d -m750 "$subpkgdir"/var/lib/corevpn

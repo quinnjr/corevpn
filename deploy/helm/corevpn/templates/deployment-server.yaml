@@ -29,6 +29,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "corevpn.serviceAccountName" . }}
+      # CoreVPN never calls the Kubernetes API: no token for a compromised
+      # process to use (e.g. to read the PKI Secret's CA key)
+      automountServiceAccountToken: false
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
 
@@ -89,6 +92,11 @@ spec:
             - name: pki
               mountPath: /var/lib/corevpn
               readOnly: true
+            {{- if .Values.revocation.persistence.enabled }}
+            - name: revocation
+              mountPath: /var/lib/corevpn-revocation
+              readOnly: true
+            {{- end }}
             - name: dev-net
               mountPath: /dev/net
             - name: run
@@ -117,9 +125,43 @@ spec:
           configMap:
             name: {{ include "corevpn.fullname" . }}-config
         - name: pki
-          secret:
-            secretName: {{ include "corevpn.pkiSecretName" . }}
+          # Everything but ca.key: only the web UI issues certificates, so a
+          # compromised VPN server cannot. The certificates and server key
+          # are required (a missing Secret still blocks the pod); every other
+          # file the server reads from its data directory (ta.key, the OAuth
+          # listener's oauth.crt/oauth.key, dh.pem, revoked-clients.json) is
+          # mounted only if the Secret has it.
+          projected:
             defaultMode: 0400
+            sources:
+              - secret:
+                  name: {{ include "corevpn.pkiSecretName" . }}
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+                    - key: server.crt
+                      path: server.crt
+                    - key: server.key
+                      path: server.key
+              - secret:
+                  name: {{ include "corevpn.pkiSecretName" . }}
+                  optional: true
+                  items:
+                    - key: ta.key
+                      path: ta.key
+                    - key: oauth.crt
+                      path: oauth.crt
+                    - key: oauth.key
+                      path: oauth.key
+                    - key: dh.pem
+                      path: dh.pem
+                    - key: revoked-clients.json
+                      path: revoked-clients.json
+        {{- if .Values.revocation.persistence.enabled }}
+        - name: revocation
+          persistentVolumeClaim:
+            claimName: {{ include "corevpn.revocationClaimName" . }}
+        {{- end }}
         - name: dev-net
           emptyDir: {}
         - name: run

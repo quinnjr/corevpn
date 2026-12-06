@@ -1,5 +1,12 @@
 ## CoreVPN Server Installation Script for Arch Linux
 
+isolate_ca_key() {
+    # Keep the CA private key where only the web UI's user can open it, out of
+    # the VPN server's reach, for the main config and each instance (moves a
+    # key from an older install; idempotent)
+    /usr/lib/corevpn/isolate-ca-key || true
+}
+
 post_install() {
     # Reload systemd
     systemctl daemon-reload
@@ -7,6 +14,7 @@ post_install() {
     # Create directories
     systemd-sysusers
     systemd-tmpfiles --create
+    isolate_ca_key
 
     # Load TUN module
     modprobe tun 2>/dev/null || true
@@ -40,15 +48,19 @@ post_install() {
 post_upgrade() {
     systemctl daemon-reload
 
-    # Restart services if running
-    if systemctl is-active --quiet corevpn-server; then
-        systemctl restart corevpn-server
-    fi
-    if systemctl is-active --quiet corevpn-web; then
-        systemctl restart corevpn-web
-    fi
+    # The web UI's own user and the CA key's directory (added in this
+    # release), before the services restart
+    systemd-sysusers
+    systemd-tmpfiles --create
+    isolate_ca_key
 
-    echo "CoreVPN Server upgraded. Services restarted if they were running."
+    # Restart running services, the instances too: the servers follow the
+    # revocation list to its new place, the web UI runs as its own user
+    # (not a server that cannot read its ta.key: it would not start again;
+    # isolate-ca-key said how to fix it)
+    /usr/lib/corevpn/isolate-ca-key --restart-running || true
+    echo "CoreVPN Server upgraded. Services restarted if they were running"
+    echo "(except any server named above, which keeps running until fixed)."
 }
 
 pre_remove() {
@@ -70,6 +82,8 @@ post_remove() {
     echo "The following directories are preserved:"
     echo "  /etc/corevpn     - Configuration files"
     echo "  /var/lib/corevpn - Data (certificates, database)"
+    echo "  /var/lib/corevpn-ca - The CA private key"
+    echo "  /var/lib/corevpn-revocation - Revoked clients"
     echo "  /var/log/corevpn - Logs"
     echo ""
     echo "Remove them manually if no longer needed."

@@ -34,12 +34,15 @@ pub fn create_router(state: WebUiState) -> Router {
         .route("/admin/clients/", get(clients_list))
         .route("/admin/clients/new", get(new_client_form))
         .route("/admin/clients", post(create_client))
-        .route("/admin/clients/:id/download", get(download_client_config))
+        // POST with a CSRF token: a download issues a certificate, so a
+        // cross-site GET (e.g. an <img> tag) must not trigger one
+        .route("/admin/clients/{id}/download", post(download_client_config))
         .route(
-            "/admin/clients/:id/download/mobile",
-            get(download_client_config_mobile),
+            "/admin/clients/{id}/download/mobile",
+            post(download_client_config_mobile),
         )
-        .route("/admin/clients/:id/revoke", post(revoke_client))
+        .route("/admin/clients/{id}/revoke", post(revoke_client))
+        .route("/admin/clients/revoke", post(revoke_client_by_name))
         .route("/admin/clients/quick-generate", get(quick_generate_form))
         .route(
             "/admin/clients/quick-generate",
@@ -48,7 +51,7 @@ pub fn create_router(state: WebUiState) -> Router {
         // Sessions
         .route("/admin/sessions", get(sessions_list))
         .route("/admin/sessions/", get(sessions_list))
-        .route("/admin/sessions/:id/disconnect", post(disconnect_session))
+        .route("/admin/sessions/{id}/disconnect", post(disconnect_session))
         .route(
             "/admin/sessions/disconnect-all",
             post(disconnect_all_sessions),
@@ -98,7 +101,37 @@ async fn dashboard(State(state): State<WebUiState>) -> Html<String> {
     Html(html)
 }
 
-async fn clients_list(State(state): State<WebUiState>) -> Html<String> {
+/// Result of a client action, from the query string of the redirect after it
+#[derive(Deserialize, Default)]
+struct ClientsQuery {
+    revoked: Option<String>,
+    error: Option<String>,
+}
+
+impl ClientsQuery {
+    fn notice(&self) -> Option<templates::Notice> {
+        use templates::Notice;
+        if let Some(error) = &self.error {
+            return Some(Notice::Error(match error.as_str() {
+                "csrf" => "The form expired; nothing was changed. Please try again.",
+                "invalid_id" => "That is not a valid client name; nothing was revoked.",
+                "revoke_failed" => {
+                    "Revocation FAILED: the revoked-clients list could not be written \
+                     (see the server log). The client is NOT revoked."
+                }
+                _ => "The action failed.",
+            }));
+        }
+        self.revoked
+            .as_ref()
+            .map(|_| Notice::Success("Client revoked; its sessions are disconnected shortly."))
+    }
+}
+
+async fn clients_list(
+    State(state): State<WebUiState>,
+    axum::extract::Query(query): axum::extract::Query<ClientsQuery>,
+) -> Html<String> {
     // In a real implementation, this would fetch from the database
     // For now, show empty list
     let clients: Vec<templates::ClientInfo> = vec![];
@@ -107,7 +140,11 @@ async fn clients_list(State(state): State<WebUiState>) -> Html<String> {
     let session_id = get_session_id_from_state(&state);
     let csrf_token = csrf::generate_token(&session_id);
 
-    Html(templates::clients_list(&clients, &csrf_token))
+    Html(templates::clients_list(
+        &clients,
+        &csrf_token,
+        query.notice().as_ref(),
+    ))
 }
 
 async fn new_client_form(State(state): State<WebUiState>) -> Html<String> {
@@ -142,32 +179,36 @@ async fn create_client(
         return error_response(403, "Invalid CSRF token");
     }
 
-    // Validate and sanitize input
-    let name = sanitize_filename(&form.name);
+    // The name becomes the certificate's Common Name, which revocation
+    // matches exactly: reject a name rather than rewrite it
+    let Some(name) = client_name_param(&form.name) else {
+        return error_response(
+            400,
+            "Invalid client name: 1-64 characters, no surrounding spaces or control characters",
+        );
+    };
     let email = sanitize_email(&form.email);
-
-    if name.is_empty() || name.len() > 64 {
-        return error_response(400, "Invalid client name");
-    }
 
     use corevpn_config::generator::ConfigGenerator;
     use corevpn_crypto::CertificateAuthority;
 
     // Load CA
-    let ca_cert = match std::fs::read_to_string(state.config.ca_cert_path()) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!("Failed to read CA cert: {}", e);
-            return error_response(500, "Failed to read CA certificate");
-        }
-    };
-    let ca_key = match std::fs::read_to_string(state.config.ca_key_path()) {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::error!("Failed to read CA key: {}", e);
-            return error_response(500, "Failed to read CA key");
-        }
-    };
+    let ca_cert =
+        match corevpn_config::generator::read_regular_file(&state.config.ca_cert_path(), 1 << 20) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("Failed to read CA cert: {}", e);
+                return error_response(500, "Failed to read CA certificate");
+            }
+        };
+    let ca_key =
+        match corevpn_config::generator::read_secret_file(&state.config.ca_key_path(), 1 << 20) {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::error!("Failed to read CA key: {}", e);
+                return error_response(500, "Failed to read CA key");
+            }
+        };
 
     let ca = match CertificateAuthority::from_pem(&ca_cert, &ca_key) {
         Ok(ca) => ca,
@@ -178,19 +219,27 @@ async fn create_client(
     };
 
     // Load tls-auth key
-    let ta_key = std::fs::read_to_string(state.config.ta_key_path()).ok();
+    let ta_key = match state.config.client_ta_key() {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!("Failed to read tls-auth key: {}", e);
+            return error_response(500, "Failed to read tls-auth key");
+        }
+    };
 
     // Generate config
     let config = (*state.config).clone();
     let generator = ConfigGenerator::new(config, ca, ta_key);
 
-    let generated = match generator.generate_client_config(&name, Some(&email)) {
-        Ok(g) => g,
-        Err(e) => {
-            tracing::error!("Failed to generate config: {}", e);
-            return error_response(500, "Failed to generate configuration");
-        }
-    };
+    let (user, mail) = (name.clone(), email.clone());
+    let generated =
+        match blocking(move || generator.generate_client_config(&user, Some(&mail))).await {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::error!("Failed to generate config: {}", e);
+                return error_response(500, "Failed to generate configuration");
+            }
+        };
 
     let filename = sanitize_filename_for_download(&generated.filename());
     let ovpn_content = generated.ovpn_content;
@@ -203,32 +252,38 @@ async fn create_client(
 async fn download_client_config(
     State(state): State<WebUiState>,
     Path(id): Path<String>,
+    Form(form): Form<CsrfForm>,
 ) -> Response {
-    // Validate and sanitize path parameter
-    let id = sanitize_path_param(&id);
-    if id.is_empty() || id.len() > 64 {
-        return error_response(400, "Invalid client ID");
+    if !csrf_valid(&state, &form.csrf_token) {
+        return error_response(403, "Invalid or expired form: reload the page");
     }
+    // Validate and sanitize path parameter
+    // The exact certificate name (it is never used as a path)
+    let Some(id) = client_name_param(&id) else {
+        return error_response(400, "Invalid client ID");
+    };
 
     use axum::http::header;
     use corevpn_config::generator::ConfigGenerator;
     use corevpn_crypto::CertificateAuthority;
 
     // Load CA
-    let ca_cert = match std::fs::read_to_string(state.config.ca_cert_path()) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!("Failed to read CA cert: {}", e);
-            return error_response(500, "Failed to read CA certificate");
-        }
-    };
-    let ca_key = match std::fs::read_to_string(state.config.ca_key_path()) {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::error!("Failed to read CA key: {}", e);
-            return error_response(500, "Failed to read CA key");
-        }
-    };
+    let ca_cert =
+        match corevpn_config::generator::read_regular_file(&state.config.ca_cert_path(), 1 << 20) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("Failed to read CA cert: {}", e);
+                return error_response(500, "Failed to read CA certificate");
+            }
+        };
+    let ca_key =
+        match corevpn_config::generator::read_secret_file(&state.config.ca_key_path(), 1 << 20) {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::error!("Failed to read CA key: {}", e);
+                return error_response(500, "Failed to read CA key");
+            }
+        };
 
     let ca = match CertificateAuthority::from_pem(&ca_cert, &ca_key) {
         Ok(ca) => ca,
@@ -238,18 +293,26 @@ async fn download_client_config(
         }
     };
 
-    let ta_key = std::fs::read_to_string(state.config.ta_key_path()).ok();
+    let ta_key = match state.config.client_ta_key() {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!("Failed to read tls-auth key: {}", e);
+            return error_response(500, "Failed to read tls-auth key");
+        }
+    };
 
     let config = (*state.config).clone();
     let generator = ConfigGenerator::new(config, ca, ta_key);
 
-    let generated = match generator.generate_client_config(&id, Some(&id)) {
-        Ok(g) => g,
-        Err(e) => {
-            tracing::error!("Failed to generate config: {}", e);
-            return error_response(500, "Failed to generate configuration");
-        }
-    };
+    let user = id.clone();
+    let generated =
+        match blocking(move || generator.generate_client_config(&user, Some(&user))).await {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::error!("Failed to generate config: {}", e);
+                return error_response(500, "Failed to generate configuration");
+            }
+        };
 
     let filename = sanitize_filename_for_download(&generated.filename());
     let content = generated.ovpn_content;
@@ -257,10 +320,7 @@ async fn download_client_config(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/x-openvpn-profile")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", filename),
-        )
+        .header(header::CONTENT_DISPOSITION, content_disposition(&filename))
         .body(content.into())
         .unwrap_or_else(|_| error_response(500, "Failed to build response"))
 }
@@ -270,58 +330,108 @@ struct RevokeClientForm {
     csrf_token: String,
 }
 
+/// A form carrying only its CSRF token (e.g. a config download)
+#[derive(Deserialize)]
+struct CsrfForm {
+    csrf_token: String,
+}
+
+/// Whether `token` is a CSRF token issued to this web UI session
+fn csrf_valid(state: &WebUiState, token: &str) -> bool {
+    csrf::validate_token(&get_session_id_from_state(state), token)
+}
+
 async fn revoke_client(
     State(state): State<WebUiState>,
     Path(id): Path<String>,
     Form(form): Form<RevokeClientForm>,
 ) -> Redirect {
+    revoke(state, id, form.csrf_token).await
+}
+
+/// Form on the clients page: revoke by the client's certificate name
+#[derive(Deserialize)]
+struct RevokeByNameForm {
+    name: String,
+    csrf_token: String,
+}
+
+async fn revoke_client_by_name(
+    State(state): State<WebUiState>,
+    Form(form): Form<RevokeByNameForm>,
+) -> Redirect {
+    revoke(state, form.name, form.csrf_token).await
+}
+
+async fn revoke(state: WebUiState, id: String, csrf_token: String) -> Redirect {
     // Validate CSRF token
     let session_id = get_session_id_from_state(&state);
-    if !csrf::validate_token(&session_id, &form.csrf_token) {
+    if !csrf::validate_token(&session_id, &csrf_token) {
         return Redirect::to("/admin/clients?error=csrf");
     }
 
-    // Validate path parameter
-    let id = sanitize_path_param(&id);
-    if id.is_empty() {
+    // Revoke exactly the certificate name: rewriting it (e.g. stripping
+    // '@') would revoke a name no certificate carries.
+    let Some(id) = client_name_param(&id) else {
         return Redirect::to("/admin/clients?error=invalid_id");
-    }
+    };
 
-    // In a real implementation, this would revoke the client certificate
-    // For now, just redirect back
-    Redirect::to("/admin/clients")
+    // Revoke every certificate issued to this client so far. VPN servers
+    // re-read the list every few seconds, refuse those certificates and
+    // drop connected sessions using them; a later reissue is valid.
+    let path = state.config.revocation_list_path();
+    let user = id.clone();
+    let result =
+        blocking(move || corevpn_config::RevocationList::update(&path, |list| list.revoke(&user)))
+            .await;
+    match result {
+        Ok(_) => {
+            tracing::info!("Revoked client certificates for {}", id);
+            Redirect::to("/admin/clients?revoked=1")
+        }
+        Err(e) => {
+            tracing::error!("Failed to revoke client {}: {}", id, e);
+            Redirect::to("/admin/clients?error=revoke_failed")
+        }
+    }
 }
 
 /// Download mobile-optimized client config
 async fn download_client_config_mobile(
     State(state): State<WebUiState>,
     Path(id): Path<String>,
+    Form(form): Form<CsrfForm>,
 ) -> Response {
-    // Validate and sanitize path parameter
-    let id = sanitize_path_param(&id);
-    if id.is_empty() || id.len() > 64 {
-        return error_response(400, "Invalid client ID");
+    if !csrf_valid(&state, &form.csrf_token) {
+        return error_response(403, "Invalid or expired form: reload the page");
     }
+    // Validate and sanitize path parameter
+    // The exact certificate name (it is never used as a path)
+    let Some(id) = client_name_param(&id) else {
+        return error_response(400, "Invalid client ID");
+    };
 
     use axum::http::header;
     use corevpn_config::generator::ConfigGenerator;
     use corevpn_crypto::CertificateAuthority;
 
     // Load CA
-    let ca_cert = match std::fs::read_to_string(state.config.ca_cert_path()) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!("Failed to read CA cert: {}", e);
-            return error_response(500, "Failed to read CA certificate");
-        }
-    };
-    let ca_key = match std::fs::read_to_string(state.config.ca_key_path()) {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::error!("Failed to read CA key: {}", e);
-            return error_response(500, "Failed to read CA key");
-        }
-    };
+    let ca_cert =
+        match corevpn_config::generator::read_regular_file(&state.config.ca_cert_path(), 1 << 20) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("Failed to read CA cert: {}", e);
+                return error_response(500, "Failed to read CA certificate");
+            }
+        };
+    let ca_key =
+        match corevpn_config::generator::read_secret_file(&state.config.ca_key_path(), 1 << 20) {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::error!("Failed to read CA key: {}", e);
+                return error_response(500, "Failed to read CA key");
+            }
+        };
 
     let ca = match CertificateAuthority::from_pem(&ca_cert, &ca_key) {
         Ok(ca) => ca,
@@ -331,19 +441,27 @@ async fn download_client_config_mobile(
         }
     };
 
-    let ta_key = std::fs::read_to_string(state.config.ta_key_path()).ok();
+    let ta_key = match state.config.client_ta_key() {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!("Failed to read tls-auth key: {}", e);
+            return error_response(500, "Failed to read tls-auth key");
+        }
+    };
 
     let config = (*state.config).clone();
     let generator = ConfigGenerator::new(config, ca, ta_key);
 
     // Generate mobile-optimized config
-    let generated = match generator.generate_mobile_config(&id, Some(&id)) {
-        Ok(g) => g,
-        Err(e) => {
-            tracing::error!("Failed to generate mobile config: {}", e);
-            return error_response(500, "Failed to generate configuration");
-        }
-    };
+    let user = id.clone();
+    let generated =
+        match blocking(move || generator.generate_mobile_config(&user, Some(&user))).await {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::error!("Failed to generate mobile config: {}", e);
+                return error_response(500, "Failed to generate configuration");
+            }
+        };
 
     let safe_id = id.replace(['@', '.', ' '], "_");
     let filename = sanitize_filename_for_download(&format!("{}-mobile.ovpn", safe_id));
@@ -352,10 +470,7 @@ async fn download_client_config_mobile(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/x-openvpn-profile")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", filename),
-        )
+        .header(header::CONTENT_DISPOSITION, content_disposition(&filename))
         .body(content.into())
         .unwrap_or_else(|_| error_response(500, "Failed to build response"))
 }
@@ -390,27 +505,31 @@ async fn quick_generate_download(
     use corevpn_config::generator::ConfigGenerator;
     use corevpn_crypto::CertificateAuthority;
 
-    // Validate and sanitize name
-    let name = sanitize_filename(form.name.trim());
-    if name.is_empty() || name.len() > 64 {
-        return error_response(400, "Invalid client name. Must be 1-64 characters.");
-    }
+    // Validate the name (used exactly as the certificate's Common Name)
+    let Some(name) = client_name_param(&form.name) else {
+        return error_response(
+            400,
+            "Invalid client name: 1-64 characters, no surrounding spaces or control characters",
+        );
+    };
 
     // Load CA
-    let ca_cert = match std::fs::read_to_string(state.config.ca_cert_path()) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!("Failed to read CA cert: {}", e);
-            return error_response(500, "Failed to read CA certificate");
-        }
-    };
-    let ca_key = match std::fs::read_to_string(state.config.ca_key_path()) {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::error!("Failed to read CA key: {}", e);
-            return error_response(500, "Failed to read CA key");
-        }
-    };
+    let ca_cert =
+        match corevpn_config::generator::read_regular_file(&state.config.ca_cert_path(), 1 << 20) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!("Failed to read CA cert: {}", e);
+                return error_response(500, "Failed to read CA certificate");
+            }
+        };
+    let ca_key =
+        match corevpn_config::generator::read_secret_file(&state.config.ca_key_path(), 1 << 20) {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::error!("Failed to read CA key: {}", e);
+                return error_response(500, "Failed to read CA key");
+            }
+        };
 
     let ca = match CertificateAuthority::from_pem(&ca_cert, &ca_key) {
         Ok(ca) => ca,
@@ -420,17 +539,27 @@ async fn quick_generate_download(
         }
     };
 
-    let ta_key = std::fs::read_to_string(state.config.ta_key_path()).ok();
+    let ta_key = match state.config.client_ta_key() {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::error!("Failed to read tls-auth key: {}", e);
+            return error_response(500, "Failed to read tls-auth key");
+        }
+    };
 
     let config = (*state.config).clone();
     let generator = ConfigGenerator::new(config, ca, ta_key);
 
     // Generate config (mobile or standard)
-    let generated = if form.mobile {
-        generator.generate_mobile_config(&name, None)
-    } else {
-        generator.generate_client_config(&name, None)
-    };
+    let (user, mobile) = (name.clone(), form.mobile);
+    let generated = blocking(move || {
+        if mobile {
+            generator.generate_mobile_config(&user, None)
+        } else {
+            generator.generate_client_config(&user, None)
+        }
+    })
+    .await;
 
     let generated = match generated {
         Ok(g) => g,
@@ -451,10 +580,7 @@ async fn quick_generate_download(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/x-openvpn-profile")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", filename),
-        )
+        .header(header::CONTENT_DISPOSITION, content_disposition(&filename))
         .body(content.into())
         .unwrap_or_else(|_| error_response(500, "Failed to build response"))
 }
@@ -626,12 +752,28 @@ fn get_session_id_from_state(_state: &WebUiState) -> String {
     "default".to_string()
 }
 
+/// A Content-Disposition attachment header for a (sanitized) file name:
+/// an ASCII `filename` for old clients and the exact name as RFC 6266/5987
+/// `filename*` (UTF-8, percent-encoded), which browsers prefer
+fn content_disposition(filename: &str) -> String {
+    let ascii: String = filename
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { '_' })
+        .collect();
+    format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii,
+        urlencoding::encode(filename)
+    )
+}
+
 /// Sanitize filename for use in Content-Disposition header
 fn sanitize_filename_for_download(filename: &str) -> String {
     // Remove path separators and control characters
     filename
         .chars()
-        .filter(|c| !matches!(c, '/' | '\\' | '\0'..='\x1f' | '\x7f'..='\u{9f}'))
+        // (and quotes, which would end the Content-Disposition filename)
+        .filter(|c| !matches!(c, '/' | '\\' | '"' | '\0'..='\x1f' | '\x7f'..='\u{9f}'))
         .collect::<String>()
         .trim()
         .to_string()
@@ -640,13 +782,24 @@ fn sanitize_filename_for_download(filename: &str) -> String {
         .collect()
 }
 
-/// Sanitize filename input
-fn sanitize_filename(input: &str) -> String {
-    input
-        .chars()
-        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .take(64)
-        .collect()
+/// Run blocking work (file locks, fsync, key generation) on the blocking
+/// thread pool instead of an async worker
+async fn blocking<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
+    f: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, String> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(e) => Err(format!("task failed: {e}")),
+    }
+}
+
+/// Validate a client name taken from the URL (already percent-decoded):
+/// it is used verbatim as the certificate Common Name, never as a path.
+/// Rejects empty, over-long, control-character and whitespace-padded names
+/// instead of rewriting them, since a rewritten name would match no
+/// certificate.
+fn client_name_param(name: &str) -> Option<String> {
+    corevpn_config::revocation::is_valid_client_name(name).then(|| name.to_string())
 }
 
 /// Sanitize email input
@@ -745,5 +898,106 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / KB as f64)
     } else {
         format!("{} B", bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state(dir: &std::path::Path) -> WebUiState {
+        let mut config = corevpn_config::ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.to_path_buf();
+        WebUiState::new(
+            config,
+            corevpn_core::SessionManager::new(4, chrono::Duration::seconds(60)),
+        )
+    }
+
+    #[tokio::test]
+    async fn downloads_need_a_csrf_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        for mobile in [false, true] {
+            let form = Form(CsrfForm {
+                csrf_token: "forged".to_string(),
+            });
+            let path = Path("alice".to_string());
+            let response = if mobile {
+                download_client_config_mobile(State(state.clone()), path, form).await
+            } else {
+                download_client_config(State(state.clone()), path, form).await
+            };
+            assert_eq!(response.status(), 403, "mobile: {mobile}");
+        }
+        // A token from the page passes the check (and fails later, as
+        // there is no CA here)
+        let token = csrf::generate_token(&get_session_id_from_state(&state));
+        let response = download_client_config(
+            State(state),
+            Path("alice".to_string()),
+            Form(CsrfForm { csrf_token: token }),
+        )
+        .await;
+        assert_eq!(response.status(), 500);
+    }
+
+    #[test]
+    fn download_names_keep_non_ascii_characters() {
+        assert_eq!(
+            super::content_disposition("jürgen_example_com.ovpn"),
+            "attachment; filename=\"j_rgen_example_com.ovpn\"; \
+             filename*=UTF-8''j%C3%BCrgen_example_com.ovpn"
+        );
+    }
+
+    #[test]
+    fn the_router_builds() {
+        // axum rejects malformed routes (e.g. 0.7-style `:id` captures) by
+        // panicking when the router is built, i.e. at web UI startup
+        let config = corevpn_config::ServerConfig::default_config("vpn.example.com");
+        let sessions = corevpn_core::SessionManager::new(8, chrono::Duration::hours(1));
+        let _ = super::create_router(super::WebUiState::new(config, sessions));
+    }
+
+    #[test]
+    fn the_clients_page_offers_revocation() {
+        let page = super::templates::clients_list(&[], "token<1>", None);
+        assert!(page.contains(r#"action="/admin/clients/revoke""#));
+        assert!(page.contains(r#"name="csrf_token" value="token&lt;1&gt;""#));
+    }
+
+    #[test]
+    fn a_failed_revoke_is_reported() {
+        use super::{ClientsQuery, templates::Notice};
+        let query = |revoked: Option<&str>, error: Option<&str>| ClientsQuery {
+            revoked: revoked.map(String::from),
+            error: error.map(String::from),
+        };
+        assert!(matches!(
+            query(None, Some("revoke_failed")).notice(),
+            Some(Notice::Error(text)) if text.contains("NOT revoked")
+        ));
+        assert!(matches!(
+            query(Some("1"), None).notice(),
+            Some(Notice::Success(_))
+        ));
+        assert!(query(None, None).notice().is_none());
+    }
+
+    #[test]
+    fn client_name_param_keeps_the_exact_name() {
+        assert_eq!(
+            super::client_name_param("alice@example.com").as_deref(),
+            Some("alice@example.com")
+        );
+        assert_eq!(
+            super::client_name_param("john.doe").as_deref(),
+            Some("john.doe")
+        );
+        assert_eq!(super::client_name_param(" bob "), None);
+        assert_eq!(super::client_name_param(""), None);
+        assert_eq!(super::client_name_param("a\nb"), None);
+        assert_eq!(super::client_name_param(&"x".repeat(65)), None);
     }
 }

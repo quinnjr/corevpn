@@ -240,10 +240,29 @@ impl Compression {
     }
 }
 
+/// OpenVPN keepalive ping: a data channel payload that is not an IP packet
+/// (it keeps the session alive and must not reach the tunnel device)
+pub const OPENVPN_PING_PAYLOAD: [u8; 16] = [
+    0x2a, 0x18, 0x7b, 0xf3, 0x64, 0x1e, 0xb4, 0xcb, 0x07, 0xed, 0x2d, 0x0a, 0x98, 0x1f, 0xc7, 0x48,
+];
+
+/// Whether a decrypted data channel payload is an OpenVPN keepalive ping
+pub fn is_keepalive_ping(payload: &[u8]) -> bool {
+    payload == OPENVPN_PING_PAYLOAD
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use corevpn_crypto::CipherSuite;
+
+    #[test]
+    fn keepalive_pings_are_recognized() {
+        assert!(is_keepalive_ping(&OPENVPN_PING_PAYLOAD));
+        assert!(!is_keepalive_ping(&OPENVPN_PING_PAYLOAD[..15]));
+        // An IPv4 packet is not one
+        assert!(!is_keepalive_ping(&[0x45; 16]));
+    }
 
     #[test]
     fn test_data_packet_v1() {

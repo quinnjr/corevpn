@@ -1,9 +1,75 @@
 # Docker Compose for CoreVPN
 # Quick local deployment for testing
-
-version: '3.8'
+# (needs Docker Compose v2: `depends_on` conditions are not in the legacy
+# v3 file format)
 
 services:
+  # Moves the CA private key out of the server's volume (corevpn-data) into
+  # the web UI's alone (corevpn-ca), once, before either starts: e.g. a key
+  # an older version or `setup` left there
+  corevpn-ca-init:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: corevpn:latest
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        old=/var/lib/corevpn/ca.key new=/var/lib/corevpn-ca/ca.key
+        if [ -e "$$old" ] || [ -L "$$old" ]; then
+          if [ -e "$$new" ] || [ -L "$$new" ]; then
+            echo "both $$old (corevpn-data) and $$new (corevpn-ca) exist:" \
+                 "keep the one matching ca.crt in corevpn-ca, remove the other" >&2
+            exit 1
+          fi
+          if [ -L "$$old" ] || [ ! -f "$$old" ]; then
+            echo "$$old is not a plain file: replace it with the CA key" >&2
+            exit 1
+          fi
+          if [ "$$(stat -c %h "$$old")" != 1 ]; then
+            echo "$$old has other hard links: replace it with a copy" >&2
+            exit 1
+          fi
+          # (copied, and on disk, before the original goes: the volumes are
+          # different filesystems, and a crash must never leave neither)
+          cp -P -p "$$old" "$$new" || exit 1
+          # (checked again where the server can no longer change it)
+          if [ -L "$$new" ] || [ ! -f "$$new" ] || [ "$$(stat -c %h "$$new")" != 1 ]; then
+            rm -f "$$new"
+            echo "$$old changed while being moved: run again" >&2
+            exit 1
+          fi
+          chmod 0600 "$$new" && sync && rm -f "$$old" || exit 1
+        fi
+    volumes:
+      - corevpn-data:/var/lib/corevpn
+      - corevpn-ca:/var/lib/corevpn-ca
+
+  # One-shot: creates the PKI and config, with the CA key in corevpn-ca
+  # (the only container that can write both volumes):
+  #   docker compose run --rm corevpn-setup
+  corevpn-setup:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: corevpn:latest
+    # (an old CA key is moved first: never a second one beside it)
+    depends_on:
+      corevpn-ca-init:
+        condition: service_completed_successfully
+    profiles: ["setup"]
+    restart: "no"
+    environment:
+      - COREVPN_REVOCATION_LIST=/var/lib/corevpn-revocation/revoked-clients.json
+      - COREVPN_CA_KEY=/var/lib/corevpn-ca/ca.key
+    volumes:
+      - ./config:/etc/corevpn
+      - corevpn-data:/var/lib/corevpn
+      - corevpn-revocation:/var/lib/corevpn-revocation
+      - corevpn-ca:/var/lib/corevpn-ca
+    command: ["setup", "--data-dir", "/var/lib/corevpn"]
+
   corevpn-server:
     build:
       context: ..
@@ -31,13 +97,23 @@ services:
     environment:
       - RUST_LOG=info
       - COREVPN_ADMIN_PASSWORD=${COREVPN_ADMIN_PASSWORD:-changeme}
+      - COREVPN_REVOCATION_LIST=/var/lib/corevpn-revocation/revoked-clients.json
+      # (not mounted here: `setup` in this container refuses rather than
+      # leave a new CA key in corevpn-data; run corevpn-setup)
+      - COREVPN_CA_KEY=/var/lib/corevpn-ca/ca.key
 
     volumes:
       - ./config:/etc/corevpn:ro
       - corevpn-data:/var/lib/corevpn
       - corevpn-logs:/var/log/corevpn
+      # Revoked clients: written by the web UI (or `docker compose exec
+      # corevpn-web corevpn-server revoke --user <name>`), re-read here
+      - corevpn-revocation:/var/lib/corevpn-revocation:ro
 
     command: ["run", "--config", "/etc/corevpn/config.toml"]
+
+    # (not on corevpn-ca-init: only the web UI needs the moved CA key, and
+    # the VPN keeps running while ca-init refuses, e.g. with two keys)
 
     healthcheck:
       test: ["CMD", "pgrep", "corevpn-server"]
@@ -59,15 +135,24 @@ services:
     environment:
       - RUST_LOG=info
       - COREVPN_ADMIN_PASSWORD=${COREVPN_ADMIN_PASSWORD:-changeme}
+      - COREVPN_REVOCATION_LIST=/var/lib/corevpn-revocation/revoked-clients.json
+      # The CA private key, in a volume only this container mounts, so the
+      # VPN server cannot issue certificates (it warns if it can read one)
+      - COREVPN_CA_KEY=/var/lib/corevpn-ca/ca.key
 
     volumes:
       - ./config:/etc/corevpn:ro
       - corevpn-data:/var/lib/corevpn:ro
+      - corevpn-revocation:/var/lib/corevpn-revocation
+      - corevpn-ca:/var/lib/corevpn-ca
 
     command: ["web", "--config", "/etc/corevpn/config.toml", "--listen", "0.0.0.0:8080"]
 
     depends_on:
-      - corevpn-server
+      corevpn-server:
+        condition: service_started
+      corevpn-ca-init:
+        condition: service_completed_successfully
 
     healthcheck:
       test: ["CMD", "wget", "-q", "-O-", "http://localhost:8080/health"]
@@ -78,6 +163,8 @@ services:
 volumes:
   corevpn-data:
   corevpn-logs:
+  corevpn-revocation:
+  corevpn-ca:
 
 networks:
   default:

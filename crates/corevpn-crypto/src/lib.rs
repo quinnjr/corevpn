@@ -1,7 +1,8 @@
 //! CoreVPN Cryptographic Primitives
 //!
-//! This crate provides the cryptographic foundation for CoreVPN, using only
-//! audited, pure-Rust implementations. No OpenSSL dependency.
+//! This crate provides the cryptographic foundation for CoreVPN. Symmetric
+//! primitives are pure Rust; ML-DSA comes from AWS-LC via `aws-lc-rs`.
+//! No OpenSSL dependency. See [`pq`] for the post-quantum policy.
 //!
 //! # Security Principles
 //! - All key material implements `Zeroize` for secure memory clearing
@@ -18,8 +19,12 @@ pub mod error;
 pub mod hmac_auth;
 pub mod kdf;
 pub mod keys;
+pub mod pq;
 
-pub use cert::{Certificate, CertificateAuthority, CertificateRequest, parse_static_key};
+pub use cert::{
+    Certificate, CertificateAuthority, CertificateIdentity, CertificateRequest,
+    client_trust_anchors, parse_static_key,
+};
 pub use cipher::{Cipher, CipherSuite, DataChannelKey, PacketCipher};
 pub use error::{CryptoError, Result};
 pub use hmac_auth::HmacAuth;
@@ -27,6 +32,7 @@ pub use kdf::{KeyMaterial, derive_keys, openvpn_prf};
 pub use keys::{
     KeyPair, PublicKey, SharedSecret, Signature, SigningKey, StaticSecret, VerifyingKey,
 };
+pub use pq::{ACCEPTED_SIGNATURE_ALGORITHMS, ISSUANCE_ALGORITHM};
 
 /// Securely generate random bytes
 pub fn random_bytes<const N: usize>() -> [u8; N] {

@@ -6,12 +6,15 @@ description="Web-based administration interface for CoreVPN"
 
 command="/usr/bin/corevpn-server"
 command_args="web --config ${COREVPN_CONFIG:-/etc/corevpn/config.toml} --listen ${COREVPN_WEB_LISTEN:-127.0.0.1:8080}"
-command_user="${COREVPN_USER:-corevpn}:${COREVPN_GROUP:-corevpn}"
+# Its own user, the only one that can read the CA private key (the
+# packages keep /var/lib/corevpn-ca and /var/lib/corevpn-revocation its)
+command_user="corevpn-web:${COREVPN_GROUP:-corevpn}"
 command_background=true
 
-pidfile="/run/corevpn/corevpn-web.pid"
-output_log="/var/log/corevpn/web.log"
-error_log="/var/log/corevpn/web.err"
+# Its own directories, writable by its user
+pidfile="/run/corevpn-web/corevpn-web.pid"
+output_log="/var/log/corevpn-web/web.log"
+error_log="/var/log/corevpn-web/web.err"
 
 # Additional options
 extra_started_commands="reload"
@@ -22,15 +25,46 @@ depend() {
 }
 
 start_pre() {
+    # The CA key's and revocation list's places, as systemd's units take
+    # them: from /etc/corevpn/environment, else this service's conf.d
+    # (an empty value there sets nothing, as the install tools read it)
+    for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
+        value="$(unset "${var}"
+        if [ -f /etc/corevpn/environment ]; then
+            . /etc/corevpn/environment
+        fi
+        eval "printf '%s' \"\${${var}:-}\"")"
+        if [ -z "${value}" ]; then
+            eval "value=\"\${${var}:-}\""
+        fi
+        if [ -n "${value}" ]; then
+            export "${var}=${value}"
+        fi
+        eval "chosen_${var}=\"\${value}\""
+    done
+
     # Create necessary directories
-    checkpath -d -m 0750 -o ${command_user} /run/corevpn
-    checkpath -d -m 0750 -o ${command_user} /var/log/corevpn
+    if [ -n "${COREVPN_USER:-}" ]; then
+        ewarn "COREVPN_USER no longer applies to ${RC_SVCNAME}: it runs as ${command_user%%:*}"
+        ewarn "the owner of the CA key in /var/lib/corevpn-ca"
+    fi
+
+    checkpath -d -m 0750 -o ${command_user} /run/corevpn-web
+    checkpath -d -m 0750 -o ${command_user} /var/log/corevpn-web
 
     # Check for admin password
     if [ -z "${COREVPN_ADMIN_PASSWORD}" ]; then
         if [ -f /etc/corevpn/environment ]; then
             . /etc/corevpn/environment
         fi
+        # (the CA key's and revocation list's places chosen above, which
+        # sourcing the file may have changed, e.g. to an empty value)
+        for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
+            eval "value=\"\${chosen_${var}}\""
+            if [ -n "${value}" ]; then
+                export "${var}=${value}"
+            fi
+        done
     fi
 
     if [ -z "${COREVPN_ADMIN_PASSWORD}" ]; then
@@ -48,6 +82,14 @@ reload() {
     ebegin "Reloading ${name}"
     start-stop-daemon --signal HUP --pidfile "${pidfile}"
     eend $?
+}
+
+stop_pre() {
+    # A web UI started before the upgrade that moved the pidfile
+    if [ ! -f "${pidfile}" ] && [ -f /run/corevpn/corevpn-web.pid ]; then
+        pidfile=/run/corevpn/corevpn-web.pid
+    fi
+    return 0
 }
 
 stop_post() {

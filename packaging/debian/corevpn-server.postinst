@@ -14,8 +14,16 @@ case "$1" in
                     --gecos "CoreVPN Server" corevpn
         fi
 
+        # The web UI's own user: only it can read the CA private key
+        if ! getent passwd corevpn-web >/dev/null; then
+            adduser --system --ingroup corevpn --home /var/lib/corevpn \
+                    --no-create-home --shell /usr/sbin/nologin \
+                    --gecos "CoreVPN Web Admin" corevpn-web
+        fi
+
         # Create directories
         install -d -m 0750 -o corevpn -g corevpn /var/lib/corevpn
+        chmod 0750 /var/lib/corevpn
         install -d -m 0750 -o corevpn -g corevpn /var/log/corevpn
         install -d -m 0750 -o root -g corevpn /etc/corevpn
 
@@ -31,6 +39,31 @@ case "$1" in
                 chmod 0640 /etc/corevpn/config.toml
                 chown root:corevpn /etc/corevpn/config.toml
                 echo "Please edit /etc/corevpn/config.toml and run 'corevpn-server setup'"
+            fi
+        fi
+
+        # Keep the CA private key where only the web UI's user can open it, out of
+        # the VPN server's reach, for the main config and each instance (moves a
+        # key from an older install; idempotent)
+        /usr/lib/corevpn/isolate-ca-key || true
+
+        # On upgrade, restart running services with the new units: the web UI
+        # still runs as the old user, which can no longer read the moved CA
+        # key, and the servers still watch the revocation list's old place
+        if [ -n "${2:-}" ] && [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            # (not a server that cannot read its ta.key: it would not start
+            # again; isolate-ca-key said how to fix it)
+            /usr/lib/corevpn/isolate-ca-key --restart-running || true
+            # (an older package's prerm stopped them first: which were
+            # running is not known here, so the admin is told)
+            if [ -e /run/corevpn-stopped-for-upgrade ]; then
+                rm -f /run/corevpn-stopped-for-upgrade
+                echo "corevpn: the previous package stopped corevpn-server and" \
+                     "corevpn-web for this upgrade: start again those you run" \
+                     "(systemctl start corevpn-server corevpn-web); a server named" \
+                     "above as unable to read its ta.key cannot start until that" \
+                     "is fixed" >&2
             fi
         fi
 

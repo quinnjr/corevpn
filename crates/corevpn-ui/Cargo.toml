@@ -20,8 +20,6 @@ path = "src/main.rs"
 [dependencies]
 # Internal crates
 corevpn-core = { workspace = true }
-corevpn-auth = { workspace = true }
-corevpn-config = { workspace = true }
 corevpn-cli = { workspace = true }
 
 # UI Framework
@@ -48,7 +46,6 @@ anyhow = { workspace = true }
 chrono = { workspace = true }
 
 # Async utilities
-futures = { workspace = true }
 parking_lot = { workspace = true }
 
 # File dialogs

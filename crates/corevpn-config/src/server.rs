@@ -73,6 +73,219 @@ fn default_max_clients() -> u32 {
     1000
 }
 
+/// The value `file` (a systemd environment file or OpenRC conf.d file) gives
+/// `var` (its last assignment, quotes removed), if any. A missing file sets
+/// nothing; one that cannot be read is an error (it may set `var`).
+pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let openrc = Path::new("/run/openrc").is_dir();
+    // (systemd may ignore an `export` line: which value the units get is
+    // unclear, so the caller is told, never left to guess)
+    if !openrc && exports(&text, var) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} sets {var} on an `export` line, which systemd may ignore: remove \
+                 `export` there",
+                file.display()
+            ),
+        ));
+    }
+    let value = env_text_value(&text, var, openrc);
+    // (a quoted value followed by other text, kept as written: systemd reads
+    // it otherwise, so the caller is told, never left to guess)
+    if !openrc && value.as_ref().is_some_and(|v| v.starts_with(['"', '\''])) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} quotes {var} with other text after the quote, which systemd reads \
+                 otherwise: quote only the value",
+                file.display()
+            ),
+        ));
+    }
+    Ok(value)
+}
+
+/// Whether `text` assigns `var` on an `export` line
+fn exports(text: &str, var: &str) -> bool {
+    text.lines().any(|line| {
+        line.trim()
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .and_then(|rest| rest.trim_start().strip_prefix(var))
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    })
+}
+
+/// Whether two paths name one place, each resolved as the kernel opens it
+/// (from the current directory if relative)
+pub fn same_place(a: &Path, b: &Path) -> bool {
+    joined(a, Path::new(".")) == joined(b, Path::new("."))
+}
+
+/// The value environment file `text` gives `var`, as `env_file_value`;
+/// with `openrc`, as the OpenRC services' shell reads it (an unquoted value
+/// ends at a blank before `#`)
+fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
+    let mut value = None;
+    for line in text.lines() {
+        let line = line.trim();
+        // (`export` and any blank, as a shell reads it)
+        let line = line
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map_or(line, str::trim_start);
+        // (blanks around `=` too, as systemd reads the file; under OpenRC,
+        // where the shell reads it, `VAR =` is no assignment, and a blank
+        // right after `=` ends an empty value)
+        let Some(rest) = line.strip_prefix(var).and_then(|r| {
+            if openrc {
+                r.strip_prefix('=')
+            } else {
+                r.trim_start().strip_prefix('=')
+            }
+        }) else {
+            continue;
+        };
+        if openrc && rest.starts_with(char::is_whitespace) {
+            value = None;
+            continue;
+        }
+        let mut rest = rest.trim();
+        // A quoted value is what is between its quotes, when only blanks or
+        // (under OpenRC) a blank and a comment follow them (`"x"#y` is
+        // `x#y` to the shell)
+        if let Some(q) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            if let Some(end) = rest[1..].find(q) {
+                let after = &rest[1 + end + 1..];
+                let comment =
+                    after.starts_with(char::is_whitespace) && after.trim_start().starts_with('#');
+                if after.trim_start().is_empty() || openrc && comment {
+                    value = Some(rest[1..1 + end].to_string());
+                    continue;
+                }
+                // (under OpenRC, text straight after the quote joins the
+                // value, up to a blank, as the shell reads `"x"#y`)
+                if openrc && !after.starts_with(char::is_whitespace) {
+                    let tail = after.split(char::is_whitespace).next().unwrap_or("");
+                    value = Some(format!("{}{tail}", &rest[1..1 + end]));
+                    continue;
+                }
+                // (other text after the quote: kept as written, quotes and
+                // all, as the helper keeps it)
+                value = Some(rest.to_string());
+                continue;
+            }
+        }
+        // (under OpenRC the services source the file: a blank and `#` end
+        // an unquoted value there)
+        if openrc && !rest.starts_with(['"', '\'']) {
+            // (the first blank, space or tab, before a `#`)
+            let comment = rest
+                .char_indices()
+                .zip(rest.chars().skip(1))
+                .find(|((_, c), next)| c.is_whitespace() && *next == '#');
+            if let Some(((at, _), _)) = comment {
+                rest = rest[..at].trim_end();
+            }
+        }
+        let unquoted = ['"', '\'']
+            .iter()
+            .find_map(|q| rest.strip_prefix(*q).and_then(|r| r.strip_suffix(*q)))
+            .unwrap_or(rest);
+        value = Some(unquoted.to_string());
+    }
+    value.filter(|v| !v.is_empty())
+}
+
+/// `path` resolved where it can be: `./data` and `data`, or a link and its
+/// target, are one path
+fn resolve(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    // (one not there yet: its nearest existing ancestor resolved, the rest
+    // by name, `..` included)
+    let Ok(absolute) = std::path::absolute(path) else {
+        return path.to_path_buf();
+    };
+    let mut rest = Vec::new();
+    let mut at = absolute.as_path();
+    while let Some(parent) = at.parent() {
+        rest.push(
+            at.file_name()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("..")),
+        );
+        if let Ok(real) = parent.canonicalize() {
+            let mut out = real;
+            for part in rest.iter().rev() {
+                if part == Path::new("..") {
+                    out.pop();
+                } else {
+                    out.push(part);
+                }
+            }
+            return out;
+        }
+        at = parent;
+    }
+    absolute
+}
+
+/// Whether two directory paths name one directory, compared resolved
+fn same_dir(a: &Path, b: &Path) -> bool {
+    resolve(a) == resolve(b)
+}
+
+/// Whether `path` is somewhere under directory `dir`, compared resolved
+/// (its parent resolved, for a file that does not exist)
+fn within(path: &Path, dir: &Path) -> bool {
+    let path = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !path.exists() => resolve(parent).join(name),
+        _ => resolve(path),
+    };
+    path.starts_with(resolve(dir))
+}
+
+/// `path` (relative to `dir` unless absolute) as the kernel opens it: links
+/// that exist followed, `..` taken from where they lead (`dir` need not
+/// exist yet)
+pub fn joined(path: &Path, dir: &Path) -> PathBuf {
+    use std::path::Component;
+    if path.is_absolute() {
+        return resolve(path);
+    }
+    let mut at = resolve(dir);
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                at.pop();
+            }
+            Component::Normal(name) => {
+                at.push(name);
+                // (a link on the way is followed before any `..` after it,
+                // as the kernel does)
+                if let Ok(real) = at.canonicalize() {
+                    at = real;
+                }
+            }
+            _ => {}
+        }
+    }
+    at
+}
+
+/// Whether relative `path`, joined to `dir`, leads out of it (through `..`)
+fn escapes(path: &Path, dir: &Path) -> bool {
+    !joined(path, dir).starts_with(resolve(dir))
+}
+
 fn default_data_dir() -> PathBuf {
     PathBuf::from("/var/lib/corevpn")
 }
@@ -146,6 +359,17 @@ pub struct SecuritySettings {
     /// Enable perfect forward secrecy
     #[serde(default = "default_true")]
     pub pfs: bool,
+    /// Revoked-clients list. Defaults to `revoked-clients.json` in the data
+    /// directory; set it to storage shared by the web UI and every VPN
+    /// server instance when they run separately (e.g. on Kubernetes).
+    #[serde(default)]
+    pub revocation_list: Option<PathBuf>,
+    /// The CA's private key, which only issuing (the web UI and the
+    /// `client` command) needs. Defaults to `ca.key` in the data directory;
+    /// set it outside the VPN server's reach (e.g. a volume only the web UI
+    /// mounts) so the server process cannot issue certificates.
+    #[serde(default)]
+    pub ca_key: Option<PathBuf>,
 }
 
 fn default_cipher() -> String {
@@ -768,6 +992,8 @@ impl ServerConfig {
                 client_cert_lifetime_days: default_client_cert_lifetime(),
                 reneg_sec: default_reneg_sec(),
                 pfs: true,
+                revocation_list: None,
+                ca_key: None,
             },
             oauth: None,
             logging: LoggingSettings::default(),
@@ -777,11 +1003,32 @@ impl ServerConfig {
     }
 
     /// Load from TOML file
+    ///
+    /// `COREVPN_REVOCATION_LIST`, if set, overrides `security.revocation_list`
+    /// (lets a deployment point every instance at shared storage without
+    /// editing the config file), and `COREVPN_CA_KEY` overrides
+    /// `security.ca_key`.
     pub fn load(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        let config: Self = toml::from_str(&content)?;
+        let mut config: Self = toml::from_str(&content)?;
+        config.apply_revocation_list_override(std::env::var_os("COREVPN_REVOCATION_LIST"));
+        config.apply_ca_key_override(std::env::var_os("COREVPN_CA_KEY"));
         config.validate()?;
         Ok(config)
+    }
+
+    /// Apply a `COREVPN_REVOCATION_LIST` value (ignored if unset or empty)
+    pub fn apply_revocation_list_override(&mut self, value: Option<std::ffi::OsString>) {
+        if let Some(list) = value.filter(|v| !v.is_empty()) {
+            self.security.revocation_list = Some(PathBuf::from(list));
+        }
+    }
+
+    /// Apply a `COREVPN_CA_KEY` value (ignored if unset or empty)
+    pub fn apply_ca_key_override(&mut self, value: Option<std::ffi::OsString>) {
+        if let Some(key) = value.filter(|v| !v.is_empty()) {
+            self.security.ca_key = Some(PathBuf::from(key));
+        }
     }
 
     /// Save to TOML file
@@ -868,6 +1115,17 @@ impl ServerConfig {
 
         // Validate hostname or IP address
         Self::validate_hostname_or_ip(&self.server.public_host)?;
+
+        // Data channel: 256-bit AEADs only (post-quantum strength)
+        if !matches!(
+            self.security.cipher.to_lowercase().as_str(),
+            "chacha20-poly1305" | "aes-256-gcm"
+        ) {
+            return Err(ConfigError::ValidationError(format!(
+                "security.cipher must be chacha20-poly1305 or aes-256-gcm, got '{}'",
+                self.security.cipher
+            )));
+        }
 
         // Validate subnet
         self.network
@@ -1011,9 +1269,24 @@ impl ServerConfig {
         self.server.data_dir.join("ca.crt")
     }
 
-    /// Get CA key path
+    /// Get CA key path (`security.ca_key`; relative to the data directory)
     pub fn ca_key_path(&self) -> PathBuf {
-        self.server.data_dir.join("ca.key")
+        match &self.security.ca_key {
+            // (an empty value, e.g. from a template, means the default)
+            Some(path) if !path.as_os_str().is_empty() => self.server.data_dir.join(path),
+            _ => self.server.data_dir.join("ca.key"),
+        }
+    }
+
+    /// Get the revoked-clients list path. A relative `revocation_list` is
+    /// resolved against the data directory, so the server, the CLI and the
+    /// web UI agree on the file whatever their working directories.
+    pub fn revocation_list_path(&self) -> PathBuf {
+        match &self.security.revocation_list {
+            // (an empty value, e.g. from a template, means the default)
+            Some(path) if !path.as_os_str().is_empty() => self.server.data_dir.join(path), // join keeps absolute paths
+            _ => self.server.data_dir.join("revoked-clients.json"),
+        }
     }
 
     /// Get server certificate path
@@ -1029,6 +1302,206 @@ impl ServerConfig {
     /// Get tls-auth key path
     pub fn ta_key_path(&self) -> PathBuf {
         self.server.data_dir.join("ta.key")
+    }
+
+    /// The tls-auth key to put in client configs: only while the server
+    /// uses tls-auth (`security.tls_auth`). A client wrapping its packets
+    /// in tls-auth cannot talk to a server that does not.
+    /// A missing key is `None`, as for the server, which then runs without
+    /// tls-auth (both read the same file: one data directory, or in
+    /// Kubernetes one Secret); one that exists but cannot be read (e.g. not
+    /// readable by the web UI's user) is an error, so no config is issued
+    /// that its client could not connect with.
+    ///
+    /// The VPN server can write the data directory, and the web UI that
+    /// calls this can read the CA key, so the file is trusted for nothing
+    /// but a static key: it is opened without blocking (a FIFO cannot hang
+    /// it), must be a regular file (after links, as Kubernetes Secret files
+    /// are), must parse as an OpenVPN static key, and only that key,
+    /// re-formatted, is returned: a link to any other file (e.g. the CA key)
+    /// cannot carry its contents into a client config.
+    pub fn client_ta_key(&self) -> std::io::Result<Option<String>> {
+        if !self.security.tls_auth {
+            return Ok(None);
+        }
+        let path = self.ta_key_path();
+        let text = match crate::generator::read_regular_file(&path, crate::TA_KEY_LIMIT) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            // Not a key the server could use either (not a regular file,
+            // not text, too large): it runs without tls-auth, so its
+            // clients must too
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                tracing::debug!("{e}; issuing without tls-auth, as the server runs");
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        // Not a static key (e.g. empty): the server, reading the same file,
+        // runs without tls-auth, so its clients must too
+        let Ok(key) = corevpn_crypto::cert::parse_static_key(&text) else {
+            // (debug: the web UI warns once, at startup)
+            tracing::debug!(
+                "{}: not an OpenVPN static key; issuing without tls-auth, as the \
+                 server runs",
+                path.display()
+            );
+            return Ok(None);
+        };
+        Ok(Some(corevpn_crypto::cert::format_static_key(&key)))
+    }
+
+    /// The replaced config's `security.revocation_list`, for a new PKI in
+    /// `data_dir` (see [`Self::ca_key_for_new_pki`]): kept if it is relative
+    /// or that config is for `data_dir` (e.g. the packaged
+    /// /var/lib/corevpn-revocation, which the web UI's user can write);
+    /// `None` (the default, in `data_dir`) if it was in the old data
+    /// directory. A list kept apart for another data directory (there yet or
+    /// not) is an error:
+    /// the caller must say where the new one goes (`COREVPN_REVOCATION_LIST`),
+    /// so it neither silently shares that list nor lands where the web UI
+    /// cannot write.
+    pub fn revocation_list_for_new_pki(
+        path: &Path,
+        data_dir: &Path,
+    ) -> std::result::Result<Option<PathBuf>, String> {
+        // (no config, or an invalid one, e.g. an example, counts as none;
+        // one that cannot be read may name a place: an error)
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "Cannot read {}, which may say where the CA key or revocation list \
+                     goes: run setup as a user that can (e.g. root)",
+                    path.display()
+                ) + &format!(" ({e})"));
+            }
+        };
+        let Ok(value) = toml::from_str::<toml::Value>(&content) else {
+            return Ok(None);
+        };
+        let Some(list) = value
+            .get("security")
+            .and_then(|s| s.get("revocation_list"))
+            .and_then(|k| k.as_str())
+            .filter(|k| !k.is_empty())
+            .map(PathBuf::from)
+        else {
+            return Ok(None);
+        };
+        let configured_dir = value
+            .get("server")
+            .and_then(|s| s.get("data_dir"))
+            .and_then(|d| d.as_str())
+            .map_or_else(default_data_dir, PathBuf::from);
+        // (a relative one is in the new data directory, unless `..` leads
+        // out of it: then it is a place apart, like an absolute one)
+        if same_dir(&configured_dir, data_dir) || list.is_relative() && !escapes(&list, data_dir) {
+            return Ok(Some(list));
+        }
+        // (where the old config's servers read it: a relative one from
+        // their own data directory)
+        let list = if list.is_relative() {
+            joined(&list, &configured_dir)
+        } else {
+            list
+        };
+        if within(&list, &configured_dir) {
+            return Ok(None);
+        }
+        // (also one not there yet: the first revocation creates it, and
+        // the old data directory's servers would watch it too)
+        Err(format!(
+            "{} keeps its revocation list apart, in {}, for the data directory {}. \
+             Set COREVPN_REVOCATION_LIST to where the list for {} goes (e.g. \
+             /var/lib/corevpn-revocation/<name>.json, which the web UI can write; \
+             or the same list, to share it)",
+            path.display(),
+            list.display(),
+            configured_dir.display(),
+            data_dir.display()
+        ))
+    }
+
+    /// Where `setup` should put the CA key of a new PKI in `data_dir`,
+    /// given the config file at `path` it replaces: that config's
+    /// `security.ca_key` if it is relative (under the data directory) or the
+    /// config is for `data_dir` (its `server.data_dir`, default included),
+    /// else `None` (the default, `data_dir/ca.key`). An absolute key kept
+    /// apart for another data directory is an error: replacing it would lose
+    /// that CA, and the default would put the new key in the server's reach,
+    /// so the caller must say where it goes (`COREVPN_CA_KEY`). A missing or
+    /// invalid config (e.g. an example) counts as none; an unreadable one is
+    /// an error.
+    pub fn ca_key_for_new_pki(
+        path: &Path,
+        data_dir: &Path,
+    ) -> std::result::Result<Option<PathBuf>, String> {
+        // (no config, or an invalid one, e.g. an example, counts as none;
+        // one that cannot be read may name a place: an error)
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "Cannot read {}, which may say where the CA key or revocation list \
+                     goes: run setup as a user that can (e.g. root)",
+                    path.display()
+                ) + &format!(" ({e})"));
+            }
+        };
+        let Ok(value) = toml::from_str::<toml::Value>(&content) else {
+            return Ok(None);
+        };
+        let Some(key) = value
+            .get("security")
+            .and_then(|s| s.get("ca_key"))
+            .and_then(|k| k.as_str())
+            .filter(|k| !k.is_empty())
+            .map(PathBuf::from)
+        else {
+            return Ok(None);
+        };
+        let configured_dir = value
+            .get("server")
+            .and_then(|s| s.get("data_dir"))
+            .and_then(|d| d.as_str())
+            .map_or_else(default_data_dir, PathBuf::from);
+        // (a relative one is in the new data directory, unless `..` leads
+        // out of it: then it is a place apart, like an absolute one, and may
+        // be the old CA's key)
+        if same_dir(&configured_dir, data_dir) || key.is_relative() && !escapes(&key, data_dir) {
+            return Ok(Some(key));
+        }
+        // (where the old config's services read it: a relative one from
+        // their own data directory; and where the same name puts it now)
+        let (key, new_key) = if key.is_relative() {
+            (joined(&key, &configured_dir), joined(&key, data_dir))
+        } else {
+            (key.clone(), key)
+        };
+        // In the old data directory, not kept apart: the new one's default
+        if within(&key, &configured_dir) {
+            return Ok(None);
+        }
+        // (a key that does not exist yet, e.g. the packaged default on a
+        // fresh install, belongs to no CA: the new one's goes there; nor
+        // may it replace another key where the name now leads)
+        if !key.exists() && !new_key.exists() {
+            return Ok(Some(new_key));
+        }
+        Err(format!(
+            "{} keeps its CA key apart, in {}, for the data directory {}. Set \
+             COREVPN_CA_KEY to where the new CA's key for {} goes (e.g. \
+             /var/lib/corevpn-ca/<name>.key, out of the VPN server's reach; \
+             or {}/ca.key to keep it with the data)",
+            path.display(),
+            key.display(),
+            configured_dir.display(),
+            data_dir.display(),
+            data_dir.display()
+        ))
     }
 
     /// Get DH parameters path (for compatibility)
@@ -1059,6 +1532,355 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dot_dot_after_a_link_is_taken_where_the_link_leads() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let elsewhere = dir.path().join("ca/sub");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&elsewhere, data.join("keys")).unwrap();
+            let key = Path::new("keys/../ca.key");
+            assert_eq!(
+                super::joined(key, &data),
+                dir.path().canonicalize().unwrap().join("ca/ca.key")
+            );
+            assert!(super::escapes(key, &data));
+        }
+    }
+
+    #[test]
+    fn directories_not_there_yet_compare_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("srv/corevpn");
+        let spelled = dir.path().join("srv/vpn/../corevpn");
+        assert!(same_dir(&new, &spelled));
+        assert!(!same_dir(&new, &dir.path().join("srv/other")));
+        assert!(within(&spelled.join("ca.key"), &new));
+    }
+
+    #[test]
+    fn a_new_pki_reuses_only_its_own_ca_key_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let data = Path::new("/var/lib/corevpn");
+        let read = |content: &str, data_dir: &Path| {
+            std::fs::write(&path, content).unwrap();
+            ServerConfig::ca_key_for_new_pki(&path, data_dir)
+        };
+        assert_eq!(
+            ServerConfig::ca_key_for_new_pki(&path, data),
+            Ok(None),
+            "absent"
+        );
+        assert_eq!(read("not toml [", data), Ok(None), "invalid");
+        // (one that cannot be read may name a place: an error, for both)
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            ServerConfig::ca_key_for_new_pki(&path, data).is_err(),
+            "unreadable"
+        );
+        assert!(
+            ServerConfig::revocation_list_for_new_pki(&path, data).is_err(),
+            "unreadable"
+        );
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(
+            read("[server]\npublic_host = \"x\"\n", data),
+            Ok(None),
+            "unset"
+        );
+        assert_eq!(read("[security]\nca_key = \"\"\n", data), Ok(None), "empty");
+        // (a relative key leading out of the new data directory through
+        // `..` is a place apart: the old CA's key there is never replaced)
+        let new = dir.path().join("new");
+        std::fs::create_dir_all(dir.path().join("ca")).unwrap();
+        let up = "[server]\ndata_dir = \"/var/lib/corevpn\"\n[security]\nca_key = \"../ca/ca.key\"\nrevocation_list = \"../ca/list.json\"\n";
+        assert_eq!(
+            read(up, &new),
+            Ok(Some(dir.path().canonicalize().unwrap().join("ca/ca.key"))),
+            "none there yet"
+        );
+        std::fs::write(dir.path().join("ca/ca.key"), "old").unwrap();
+        assert!(read(up, &new).is_err(), "the old CA's");
+        std::fs::write(&path, up).unwrap();
+        std::fs::write(dir.path().join("ca/list.json"), "[]").unwrap();
+        assert!(
+            ServerConfig::revocation_list_for_new_pki(&path, &new).is_err(),
+            "the old list"
+        );
+        // (the old config's services read a relative key from their own
+        // data directory: that is the key kept apart)
+        let old_dir = dir.path().join("a/b");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let deep = format!(
+            "[server]\ndata_dir = \"{}\"\n[security]\nca_key = \"../../ca/ca.key\"\n\
+             revocation_list = \"../../ca/list.json\"\n",
+            old_dir.display()
+        );
+        let elsewhere = dir.path().join("n1/n2/n3");
+        assert!(
+            read(&deep, &elsewhere).is_err(),
+            "the old CA's, by its own data directory"
+        );
+        std::fs::write(&path, &deep).unwrap();
+        assert!(
+            ServerConfig::revocation_list_for_new_pki(&path, &elsewhere)
+                .unwrap_err()
+                .contains(
+                    &dir.path()
+                        .canonicalize()
+                        .unwrap()
+                        .join("ca/list.json")
+                        .display()
+                        .to_string()
+                ),
+            "the old list, by its own data directory"
+        );
+        assert_eq!(
+            read("[security]\nca_key = \"keys/ca.key\"\n", &new),
+            Ok(Some(PathBuf::from("keys/ca.key"))),
+            "inside"
+        );
+        let key = PathBuf::from("/var/lib/corevpn-ca/ca.key");
+        let same = "[server]\ndata_dir = \"/var/lib/corevpn\"\n\
+                    [security]\nca_key = \"/var/lib/corevpn-ca/ca.key\"\n";
+        assert_eq!(read(same, data), Ok(Some(key.clone())));
+        // Without data_dir, the config is for the default one
+        let default = "[security]\nca_key = \"/var/lib/corevpn-ca/ca.key\"\n";
+        assert_eq!(read(default, &default_data_dir()), Ok(Some(key.clone())));
+        // A key that does not exist yet (e.g. the packaged default on a
+        // fresh install) belongs to no CA: a new PKI anywhere uses it
+        assert_eq!(read(same, Path::new("/srv/new")), Ok(Some(key.clone())));
+        // An existing CA's key, for another directory: a new PKI elsewhere
+        // neither takes it over nor silently puts its own in the server's
+        // reach
+        let existing = dir.path().join("kept.key");
+        std::fs::write(&existing, "key").unwrap();
+        let kept = format!(
+            "[server]\ndata_dir = \"/var/lib/corevpn\"\n[security]\nca_key = {:?}\n",
+            existing.display().to_string()
+        );
+        assert!(read(&kept, Path::new("/srv/new")).is_err());
+        // A key in the old data directory (even spelled out) was not kept
+        // apart: the new directory's default
+        let inside = "[server]\ndata_dir = \"/var/lib/corevpn\"\n\
+                      [security]\nca_key = \"/var/lib/corevpn/sub/ca.key\"\n";
+        assert_eq!(read(inside, Path::new("/srv/new")), Ok(None));
+        // Spelled differently, the same directory
+        let here = std::env::current_dir().unwrap();
+        let dotted = "[server]\ndata_dir = \"./y\"\n[security]\nca_key = \"/k/ca.key\"\n";
+        assert_eq!(
+            read(dotted, Path::new("y")),
+            Ok(Some(PathBuf::from("/k/ca.key")))
+        );
+        assert_eq!(
+            read(dotted, &here.join("y")),
+            Ok(Some(PathBuf::from("/k/ca.key")))
+        );
+        // The services' environment file
+        let env = dir.path().join("environment");
+        std::fs::write(
+            &env,
+            "# x\nCOREVPN_CA_KEY=/a\nexport\tCOREVPN_CA_KEY=\"/b\"\nexportX=1\nOTHER=1\n",
+        )
+        .unwrap();
+        // (`export`, as the OpenRC services' shell reads it; under systemd
+        // an `export` line for the variable is refused as unclear)
+        let text = std::fs::read_to_string(&env).unwrap();
+        assert_eq!(
+            env_text_value(&text, "COREVPN_CA_KEY", true).as_deref(),
+            Some("/b")
+        );
+        assert!(exports(&text, "COREVPN_CA_KEY"));
+        // (a quoted value followed by other text is refused under systemd)
+        if !Path::new("/run/openrc").is_dir() {
+            let quoted = dir.path().join("quoted");
+            std::fs::write(&quoted, "COREVPN_CA_KEY=\"/k\" # moved\n").unwrap();
+            assert!(env_file_value(&quoted, "COREVPN_CA_KEY").is_err());
+            std::fs::write(&quoted, "COREVPN_CA_KEY=\"/k\" \n").unwrap();
+            assert_eq!(
+                env_file_value(&quoted, "COREVPN_CA_KEY")
+                    .unwrap()
+                    .as_deref(),
+                Some("/k")
+            );
+        }
+        // (a variable no `export` line sets reads as ever)
+        assert_eq!(
+            env_file_value(&env, "COREVPN_REVOCATION_LIST").unwrap(),
+            None
+        );
+        // (blanks around `=`, as systemd reads it; a longer name is another)
+        // (parsed as systemd reads it, whatever this host runs)
+        assert_eq!(
+            env_text_value(
+                "COREVPN_CA_KEY = /c \nCOREVPN_CA_KEYS=/d\n",
+                "COREVPN_CA_KEY",
+                false
+            )
+            .as_deref(),
+            Some("/c")
+        );
+        // (under OpenRC, a blank after `=` ends an empty value, and `VAR =`
+        // sets nothing)
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY= # set later\n", "COREVPN_CA_KEY", true),
+            None
+        );
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY = /x\n", "COREVPN_CA_KEY", true),
+            None
+        );
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY = /x\n", "COREVPN_CA_KEY", false).as_deref(),
+            Some("/x")
+        );
+        assert!(exports("export COREVPN_CA_KEY=/x\n", "COREVPN_CA_KEY"));
+        assert!(!exports(
+            "COREVPN_CA_KEY=/x\nexport OTHER=1\n",
+            "COREVPN_CA_KEY"
+        ));
+        assert!(same_place(
+            Path::new("rel/ta.key"),
+            &Path::new("rel").join("ta.key")
+        ));
+        assert!(same_place(
+            Path::new("rel/keys/../ta.key"),
+            Path::new("rel/ta.key")
+        ));
+        assert!(!same_place(
+            Path::new("rel/ca.key"),
+            Path::new("rel/ta.key")
+        ));
+        let comment = "COREVPN_CA_KEY=/k/ca.key\t#old #note\n";
+        assert_eq!(
+            env_text_value(comment, "COREVPN_CA_KEY", true).as_deref(),
+            Some("/k/ca.key"),
+            "openrc"
+        );
+        assert_eq!(
+            env_text_value(comment, "COREVPN_CA_KEY", false).as_deref(),
+            Some("/k/ca.key\t#old #note"),
+            "systemd"
+        );
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY=\"/k # x\"\n", "COREVPN_CA_KEY", true).as_deref(),
+            Some("/k # x"),
+            "quoted"
+        );
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY=\"/k\"  # note\n", "COREVPN_CA_KEY", true).as_deref(),
+            Some("/k"),
+            "quoted, then a comment"
+        );
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY='/k'\t#n\n", "COREVPN_CA_KEY", true).as_deref(),
+            Some("/k"),
+            "single-quoted, then a comment"
+        );
+        // (a `#` straight after the quote is no comment: not the quoted form)
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY=\"/k\"#x\n", "COREVPN_CA_KEY", true).as_deref(),
+            Some("/k#x")
+        );
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY=\"/a\" \"/b\"\n", "COREVPN_CA_KEY", false).as_deref(),
+            Some("\"/a\" \"/b\"")
+        );
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY=\"/a\" \"/b\"\n", "COREVPN_CA_KEY", true).as_deref(),
+            Some("\"/a\" \"/b\"")
+        );
+        std::fs::write(&env, "COREVPN_CA_KEY=/a\n").unwrap();
+        assert_eq!(
+            env_file_value(&dir.path().join("none"), "COREVPN_CA_KEY").unwrap(),
+            None
+        );
+        // One that cannot be read may set it: an error, not "unset"
+        assert!(env_file_value(dir.path(), "COREVPN_CA_KEY").is_err());
+
+        // The revocation list carries over only for the same directory
+        let list = "[server]\ndata_dir = \"/var/lib/corevpn\"\n\
+                    [security]\nrevocation_list = \"/var/lib/corevpn-revocation/r.json\"\n";
+        std::fs::write(&path, list).unwrap();
+        assert_eq!(
+            ServerConfig::revocation_list_for_new_pki(&path, data),
+            Ok(Some(PathBuf::from("/var/lib/corevpn-revocation/r.json")))
+        );
+        // Not there yet, for another directory: still the caller's choice
+        // (the old directory's servers would watch it once created)
+        assert!(ServerConfig::revocation_list_for_new_pki(&path, Path::new("/srv/new")).is_err());
+        // An existing list kept apart for another directory: the caller
+        // must choose
+        let existing = dir.path().join("kept.json");
+        std::fs::write(&existing, "{}").unwrap();
+        let kept = format!(
+            "[server]\ndata_dir = \"/var/lib/corevpn\"\n[security]\nrevocation_list = {:?}\n",
+            existing.display().to_string()
+        );
+        std::fs::write(&path, kept).unwrap();
+        assert!(ServerConfig::revocation_list_for_new_pki(&path, Path::new("/srv/new")).is_err());
+        // In the old data directory: the new one's default
+        let inside = "[server]\ndata_dir = \"/var/lib/corevpn\"\n\
+                      [security]\nrevocation_list = \"/var/lib/corevpn/sub/r.json\"\n";
+        std::fs::write(&path, inside).unwrap();
+        assert_eq!(
+            ServerConfig::revocation_list_for_new_pki(&path, Path::new("/srv/new")),
+            Ok(None)
+        );
+        // A relative key is under whichever data directory
+        let relative = "[server]\ndata_dir = \"/srv/old\"\n[security]\nca_key = \"ca/ca.key\"\n";
+        assert_eq!(read(relative, data), Ok(Some(PathBuf::from("ca/ca.key"))));
+    }
+
+    #[test]
+    fn ca_key_location() {
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        assert_eq!(config.ca_key_path(), config.server.data_dir.join("ca.key"));
+        config.apply_ca_key_override(Some("".into()));
+        assert_eq!(config.ca_key_path(), config.server.data_dir.join("ca.key"));
+        config.apply_ca_key_override(Some("/var/lib/corevpn-ca/ca.key".into()));
+        assert_eq!(
+            config.ca_key_path(),
+            PathBuf::from("/var/lib/corevpn-ca/ca.key")
+        );
+        config.security.ca_key = Some(PathBuf::from("ca/ca.key"));
+        assert_eq!(
+            config.ca_key_path(),
+            config.server.data_dir.join("ca/ca.key")
+        );
+    }
+
+    #[test]
+    fn revocation_list_env_override() {
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        let default = config.revocation_list_path();
+        config.apply_revocation_list_override(None);
+        config.apply_revocation_list_override(Some("".into()));
+        assert_eq!(config.revocation_list_path(), default);
+        config.apply_revocation_list_override(Some("/shared/revoked.json".into()));
+        assert_eq!(
+            config.revocation_list_path(),
+            PathBuf::from("/shared/revoked.json")
+        );
+        // An empty value is the default, not the data directory itself
+        config.security.revocation_list = Some(PathBuf::new());
+        assert_eq!(
+            config.revocation_list_path(),
+            config.server.data_dir.join("revoked-clients.json")
+        );
+        // Relative paths are under the data directory, not the CWD
+        config.apply_revocation_list_override(Some("lists/revoked.json".into()));
+        assert_eq!(
+            config.revocation_list_path(),
+            config.server.data_dir.join("lists/revoked.json")
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -1077,5 +1899,14 @@ mod tests {
 
         config.server.public_host = String::new();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_rejects_128_bit_data_cipher() {
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.security.cipher = "aes-128-gcm".into();
+        assert!(config.validate().is_err());
+        config.security.cipher = "aes-256-gcm".into();
+        assert!(config.validate().is_ok());
     }
 }

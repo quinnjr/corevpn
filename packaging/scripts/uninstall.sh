@@ -60,6 +60,7 @@ fi
 echo "Removing binaries..."
 rm -f "${PREFIX}/bin/corevpn-server"
 rm -f "${PREFIX}/bin/corevpn-cli"
+rm -rf "${PREFIX}/lib/corevpn"
 
 # Remove systemd units
 echo "Removing systemd units..."
@@ -80,14 +81,16 @@ rm -f /etc/conf.d/corevpn-web
 # Purge data if requested
 if [[ "${PURGE}" == "true" ]]; then
     echo "Purging data..."
-    rm -rf /var/lib/corevpn
-    rm -rf /var/log/corevpn
+    rm -rf /var/lib/corevpn /var/lib/corevpn-ca /var/lib/corevpn-revocation
+    rm -rf /var/log/corevpn /var/log/corevpn-web /run/corevpn-web
     rm -rf /etc/corevpn
 
     # Remove user and group
-    if getent passwd corevpn >/dev/null; then
-        userdel corevpn 2>/dev/null || true
-    fi
+    for user in corevpn-web corevpn; do
+        if getent passwd "${user}" >/dev/null; then
+            userdel "${user}" 2>/dev/null || true
+        fi
+    done
     if getent group corevpn >/dev/null; then
         groupdel corevpn 2>/dev/null || true
     fi

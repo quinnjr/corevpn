@@ -24,6 +24,9 @@ spec:
         checksum/config: "{{ include (print $.Template.BasePath \"/configmap.yaml\") . | sha256sum }}"
     spec:
       serviceAccountName: corevpn
+      # CoreVPN never calls the Kubernetes API: no token for a compromised
+      # process to use (e.g. to read the PKI Secret's CA key)
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: false  # Required for TUN device access
         fsGroup: 1000
@@ -129,9 +132,38 @@ spec:
           configMap:
             name: corevpn-config
         - name: pki
-          secret:
-            secretName: corevpn-pki
+          # Everything but ca.key: only the web UI issues certificates, so a
+          # compromised VPN server cannot. The certificates and server key
+          # are required (a missing Secret still blocks the pod); every other
+          # file the server reads from its data directory (ta.key, the OAuth
+          # listener's oauth.crt/oauth.key, dh.pem, revoked-clients.json) is
+          # mounted only if the Secret has it.
+          projected:
             defaultMode: 0400
+            sources:
+              - secret:
+                  name: corevpn-pki
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+                    - key: server.crt
+                      path: server.crt
+                    - key: server.key
+                      path: server.key
+              - secret:
+                  name: corevpn-pki
+                  optional: true
+                  items:
+                    - key: ta.key
+                      path: ta.key
+                    - key: oauth.crt
+                      path: oauth.crt
+                    - key: oauth.key
+                      path: oauth.key
+                    - key: dh.pem
+                      path: dh.pem
+                    - key: revoked-clients.json
+                      path: revoked-clients.json
         - name: dev-net
           emptyDir: {}
         - name: run
@@ -165,6 +197,9 @@ spec:
         app.kubernetes.io/component: web
     spec:
       serviceAccountName: corevpn
+      # CoreVPN never calls the Kubernetes API: no token for a compromised
+      # process to use (e.g. to read the PKI Secret's CA key)
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

@@ -176,7 +176,7 @@ impl FormatEncoder {
         }
 
         extensions.push(format!("dvchost={}", escape_cef(&event.host)));
-        extensions.push(format!("externalId={}", &event.id));
+        extensions.push(format!("externalId={}", event.id));
 
         let extension_str = extensions.join(" ");
 

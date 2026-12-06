@@ -50,12 +50,19 @@ Get password:
 {{- end }}
 
 === Generate Client Config ===
+{{- if .Values.web.enabled }}
 
 1. Access the web UI and use the "Generate Client" feature, or
 
-2. Run the CLI:
-   kubectl exec -it deploy/{{ include "corevpn.fullname" . }}-server -n {{ .Release.Namespace }} -- \
-     corevpn-server client --user user@example.com
+2. Run the CLI in the web pod (only it has the CA key):
+   kubectl exec deploy/{{ include "corevpn.fullname" . }}-web -n {{ .Release.Namespace }} -- \
+     corevpn-server client --user user@example.com --output /dev/stdout > user.ovpn
+{{- else }}
+
+The web UI is disabled, and the server pod has no CA key: issue client
+configs where the PKI was made, with the same config.toml:
+   corevpn-server client --config config.toml --user user@example.com
+{{- end }}
 
 === PKI Setup ===
 
@@ -63,7 +70,8 @@ Get password:
 ⚠️  PKI certificates not configured!
 
 Generate certificates:
-  1. Run locally: corevpn-server setup --data-dir /tmp/pki
+  1. Run locally (the CA key with the rest, for the Secret):
+     COREVPN_CA_KEY=/tmp/pki/ca.key corevpn-server setup --data-dir /tmp/pki
   2. Create the secret:
      kubectl create secret generic {{ include "corevpn.fullname" . }}-pki \
        --from-file=ca.crt=/tmp/pki/ca.crt \
@@ -74,6 +82,33 @@ Generate certificates:
        -n {{ .Release.Namespace }}
   3. Restart the deployment:
      kubectl rollout restart deploy/{{ include "corevpn.fullname" . }}-server -n {{ .Release.Namespace }}
+{{- end }}
+
+=== Post-Quantum TLS ===
+
+CoreVPN accepts only ML-KEM key exchange. Clients need OpenSSL 3.5+, and every
+client needs a certificate from this CA; expired client certificates must be
+reissued (corevpn-server client --user <name>).
+{{- if .Values.revocation.persistence.enabled }}
+{{- if .Values.web.enabled }}
+
+Revoke a client from the web UI (Clients page) or the web pod (it has the writable list):
+   kubectl exec -it deploy/{{ include "corevpn.fullname" . }}-web -n {{ .Release.Namespace }} -- \
+     corevpn-server revoke --user user@example.com
+{{- else }}
+
+Revoke a client from a one-off pod with the list's claim mounted read-write
+(the server pods mount it read-only):
+   kubectl run corevpn-revoke -n {{ .Release.Namespace }} --rm -it --restart=Never \
+     --image={{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }} \
+     --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":1000,"runAsGroup":1000,"fsGroup":1000},"volumes":[{"name":"config","configMap":{"name":"{{ include "corevpn.fullname" . }}-config"}},{"name":"revocation","persistentVolumeClaim":{"claimName":"{{ include "corevpn.revocationClaimName" . }}"}}],"containers":[{"name":"corevpn-revoke","image":"{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}","args":["revoke","--user","user@example.com"],"volumeMounts":[{"name":"config","mountPath":"/etc/corevpn"},{"name":"revocation","mountPath":"/var/lib/corevpn-revocation"}]}]}}'
+{{- end }}
+Servers drop the client's sessions within a few seconds.
+{{- else }}
+
+⚠️  Client revocation is disabled: the PKI volume is read-only, so revoking a
+   client fails. Set revocation.persistence.enabled=true (ReadWriteMany
+   storage if web and server pods can run on different nodes).
 {{- end }}
 
 === Documentation ===

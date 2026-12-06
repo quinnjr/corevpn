@@ -7,7 +7,12 @@ BindsTo=corevpn-server.service
 
 [Service]
 Type=simple
-User=corevpn
+# Its own user, the only one that can read the CA private key
+# (/var/lib/corevpn-ca, security.ca_key); in the corevpn group to read the
+# server's certificates and ta.key (it writes the revocation list in
+# /var/lib/corevpn-revocation, which the server reads). The packages keep
+# /var/lib/corevpn-ca and /var/lib/corevpn-revocation this user's.
+User=corevpn-web
 Group=corevpn
 
 # Security hardening
@@ -26,7 +31,7 @@ LockPersonality=yes
 CapabilityBoundingSet=
 
 # Writable directories
-ReadWritePaths=/var/lib/corevpn /var/log/corevpn
+ReadWritePaths=-/var/lib/corevpn-revocation /var/log/corevpn
 
 # Environment
 Environment=RUST_LOG=info

@@ -1,0 +1,25 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    upgrade)
+        # An older package's prerm (still in place now) stopped the services
+        # on upgrade: postinst says so (which were running is not known)
+        if [ -d /run/systemd/system ] \
+            && grep -q 'remove|upgrade|deconfigure' /var/lib/dpkg/info/corevpn-server.prerm 2>/dev/null; then
+            : > /run/corevpn-stopped-for-upgrade
+        fi
+        ;;
+
+    install|abort-upgrade)
+        ;;
+
+    *)
+        echo "preinst called with unknown argument \`$1'" >&2
+        exit 1
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

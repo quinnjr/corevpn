@@ -257,28 +257,29 @@ ipv6_enabled = false
 ipv6_subnet = "fd00::/64"`;
 
   securityConfig = `[security]
-# TLS version (1.2 or 1.3)
-tls_version = "1.3"
+# TLS is always 1.3 with post-quantum (ML-KEM) key exchange only.
+# Clients need OpenSSL 3.5+ and a client certificate from this CA.
 
-# Data channel cipher
-cipher = "AES-256-GCM"
+# Data channel cipher: chacha20-poly1305 or aes-256-gcm (256-bit only)
+cipher = "chacha20-poly1305"
 
-# HMAC authentication
-auth = "SHA512"
+# HMAC authentication of control packets
+tls_auth = true
 
-# Certificate paths
-tls_cert = "/etc/corevpn/server.crt"
-tls_key = "/etc/corevpn/server.key"
-ca_cert = "/etc/corevpn/ca.crt"
+# Certificate lifetimes (new certificates use ML-DSA-65)
+cert_lifetime_days = 3650
+client_cert_lifetime_days = 90
 
-# Diffie-Hellman parameters (optional for TLS 1.3)
-dh_params = "/etc/corevpn/dh.pem"
+# Key renegotiation interval in seconds
+reneg_sec = 3600
 
-# Client certificate verification
-verify_client_cert = true
+# Revoked-clients list (default: revoked-clients.json in the data directory).
+# Revoke with: corevpn-server revoke --user <name>
+# revocation_list = "/var/lib/corevpn-revocation/revoked-clients.json"
 
-# Certificate revocation list
-crl_file = "/etc/corevpn/crl.pem"`;
+# CA private key (default: ca.key in the data directory). Only issuing needs it;
+# keep it where the VPN server cannot read it (also COREVPN_CA_KEY).
+# ca_key = "/var/lib/corevpn-ca/ca.key"`;
 
   oauth2Config = `[auth.oauth2]
 enabled = true

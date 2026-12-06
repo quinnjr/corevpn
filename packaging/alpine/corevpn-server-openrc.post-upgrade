@@ -1,0 +1,12 @@
+#!/bin/sh
+
+# Restart running services with the new init scripts, installed by this
+# package (upgraded after corevpn-server, whose post-upgrade moved the CA
+# key and revocation list): the web UI still runs as the old user, which
+# can no longer read the moved CA key, and the server still watches the
+# revocation list's old place
+# (not the server if it cannot read its ta.key: it would not start again;
+# isolate-ca-key said how to fix it)
+/usr/lib/corevpn/isolate-ca-key --restart-running || true
+
+exit 0

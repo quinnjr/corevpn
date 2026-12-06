@@ -74,6 +74,12 @@ if ! getent passwd corevpn >/dev/null; then
             --shell /usr/sbin/nologin --comment "CoreVPN Server" corevpn
 fi
 
+# The web UI's own user: only it can read the CA private key
+if ! getent passwd corevpn-web >/dev/null; then
+    useradd --system --gid corevpn --home "${DATA_DIR}" \
+            --shell /usr/sbin/nologin --comment "CoreVPN Web Admin" corevpn-web
+fi
+
 # Install binaries
 echo "Installing binaries..."
 install -d -m 0755 "${PREFIX}/bin"
@@ -100,6 +106,18 @@ if [[ ! -f "${CONFIG_DIR}/environment" ]]; then
         "${CONFIG_DIR}/environment"
 fi
 
+# Keep the CA private key where only the web UI's user can open it, out of
+# the VPN server's reach, for the main config and each instance (moves a
+# key from an older install; idempotent)
+install -D -m 0755 "${PROJECT_ROOT}/packaging/scripts/isolate-ca-key.sh" "${PREFIX}/lib/corevpn/isolate-ca-key"
+"${PREFIX}/lib/corevpn/isolate-ca-key" || true
+if [[ "${INSTALL_SYSTEMD}" != "true" && "${INSTALL_OPENRC}" != "true" ]]; then
+    # (no units installed here, which restart them below)
+    echo "If CoreVPN is running, restart its server(s) and web UI now: the CA key"
+    echo "and revocation list may have moved, and a running server would keep"
+    echo "watching the list's old place"
+fi
+
 # Install systemd units
 if [[ "${INSTALL_SYSTEMD}" == "true" ]]; then
     echo "Installing systemd units..."
@@ -117,6 +135,12 @@ if [[ "${INSTALL_SYSTEMD}" == "true" ]]; then
     fi
 
     systemctl daemon-reload
+    # Running services restart with the new units: the web UI as its own
+    # user (it alone reads the moved CA key), the servers to follow the
+    # revocation list's new place
+    # (not a server that cannot read its ta.key: it would not start again;
+    # isolate-ca-key said how to fix it)
+    "${PREFIX}/lib/corevpn/isolate-ca-key" --restart-running || true
     echo "  Installed: corevpn-server.service"
     echo "  Installed: corevpn-server@.service"
     echo "  Installed: corevpn-web.service"
@@ -130,8 +154,13 @@ if [[ "${INSTALL_OPENRC}" == "true" ]]; then
 
     install -m 0755 "${PROJECT_ROOT}/packaging/openrc/corevpn-server" /etc/init.d/
     install -m 0755 "${PROJECT_ROOT}/packaging/openrc/corevpn-web" /etc/init.d/
-    install -m 0644 "${PROJECT_ROOT}/packaging/openrc/conf.d/corevpn-server" /etc/conf.d/
-    install -m 0644 "${PROJECT_ROOT}/packaging/openrc/conf.d/corevpn-web" /etc/conf.d/
+    # (an existing one is the admin's, and isolate-ca-key may have renamed
+    # the CA key or revocation list in it: kept)
+    for confd in corevpn-server corevpn-web; do
+        if [[ ! -e "/etc/conf.d/${confd}" ]]; then
+            install -m 0644 "${PROJECT_ROOT}/packaging/openrc/conf.d/${confd}" /etc/conf.d/
+        fi
+    done
 
     # Update binary path if prefix is not /usr
     if [[ "${PREFIX}" != "/usr" ]]; then
@@ -139,6 +168,10 @@ if [[ "${INSTALL_OPENRC}" == "true" ]]; then
             /etc/init.d/corevpn-server /etc/init.d/corevpn-web
     fi
 
+    # Running services restart with the new scripts: the web UI as its own
+    # user (it alone reads the moved CA key), the server to follow the
+    # revocation list's new place
+    "${PREFIX}/lib/corevpn/isolate-ca-key" --restart-running || true
     echo "  Installed: /etc/init.d/corevpn-server"
     echo "  Installed: /etc/init.d/corevpn-web"
 fi

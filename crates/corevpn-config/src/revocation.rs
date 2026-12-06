@@ -1,0 +1,576 @@
+//! Client certificate revocation
+//!
+//! Clients are identified by certificate Common Name. Each client
+//! certificate also carries a revocation *generation* (see
+//! [`corevpn_crypto::CertificateIdentity::revocation_generation`]).
+//! Revoking a name revokes every generation issued to it so far; a reissue
+//! gets the next generation and is valid. Nothing depends on clocks, so
+//! hosts that issue and revoke need not agree on the time.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{ConfigError, Result};
+
+/// Whether `name` can be a client name (certificate Common Name) to revoke:
+/// non-empty, at most 64 characters, no surrounding whitespace and no
+/// control characters. Names are matched exactly, so a name is rejected
+/// rather than rewritten (a rewritten name would match no certificate).
+pub fn is_valid_client_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.trim() == name
+        && name.chars().count() <= 64
+        && !name.chars().any(char::is_control)
+}
+
+/// How long to wait for another process holding the list's lock
+const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A revoked client
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokedClient {
+    /// Client name (certificate Common Name)
+    pub name: String,
+    /// Certificates for `name` with this generation or lower are revoked
+    pub revoked_through_generation: u64,
+}
+
+/// The persisted list of revoked clients
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevocationList {
+    /// Revoked clients, one entry per name
+    #[serde(default)]
+    pub revoked: Vec<RevokedClient>,
+}
+
+impl RevocationList {
+    /// Load the list; a missing or empty file is an empty list. Read
+    /// without blocking and only from a regular file (see
+    /// [`crate::generator::read_regular_file`]).
+    pub fn load(path: &Path) -> Result<Self> {
+        match crate::generator::read_regular_file(path, 64 * 1024 * 1024) {
+            Ok(text) if text.trim().is_empty() => Ok(Self::default()),
+            Ok(text) => serde_json::from_str::<Self>(&text)
+                .map(Self::collapsed)
+                .map_err(|e| ConfigError::SerializationError(format!("{}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Run `f` on the list while holding the list's exclusive lock, so no
+    /// revocation can happen in between (used to issue a certificate for
+    /// the current generation).
+    ///
+    /// If the lock cannot be taken (e.g. the list is on a read-only mount,
+    /// as in a Kubernetes server pod), the list is read without it. That is
+    /// safe: a revocation racing with issuance can only leave the new
+    /// certificate revoked, never let a revoked one through.
+    pub fn with_lock<T>(path: &Path, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let _in_process = in_process_lock();
+        let _lock = match Self::lock(path) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                tracing::debug!("Reading {} without its lock: {e}", path.display());
+                None
+            }
+        };
+        f(&Self::load(path)?)
+    }
+
+    /// Load, change and save the list under an exclusive file lock, so
+    /// concurrent writers (e.g. several web UI replicas) cannot lose an
+    /// update
+    pub fn update(path: &Path, change: impl FnOnce(&mut Self)) -> Result<Self> {
+        let _in_process = in_process_lock();
+        let _lock = Self::lock(path)?;
+        let mut list = Self::load(path)?;
+        change(&mut list);
+        list.save(path)?;
+        Ok(list)
+    }
+
+    /// Take the exclusive lock (released when the returned file is dropped).
+    ///
+    /// The lock file is shared by the users that manage the list (root
+    /// running `corevpn-server revoke` and the user that owns the list's
+    /// directory, e.g. the web UI's): it gets the directory's owner and mode
+    /// 0600, or 0660 when the directory is group-writable (its group can
+    /// replace the lock anyway), so no other user, e.g. the VPN server's in
+    /// the directory's group, can open it to hold the lock and block every
+    /// revocation.
+    fn lock(path: &Path) -> Result<std::fs::File> {
+        Self::lock_within(path, LOCK_TIMEOUT)
+    }
+
+    fn lock_within(path: &Path, timeout: std::time::Duration) -> Result<std::fs::File> {
+        let lock_path = path.with_extension("json.lock");
+        let lock = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(created) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let dir = lock_path
+                        .parent()
+                        .filter(|d| !d.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."));
+                    if let Ok(owner) = std::fs::metadata(dir) {
+                        // Only root can give it away; otherwise it is ours
+                        let _ = std::os::unix::fs::fchown(
+                            &created,
+                            Some(owner.uid()),
+                            Some(owner.gid()),
+                        );
+                    }
+                }
+                created
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true);
+                // Never through a symlink: root (e.g. `corevpn-server revoke`)
+                // would lock and chmod whatever a planted link points to.
+                // Non-blocking, so a planted FIFO cannot hang the open (the
+                // flag does not affect flock on the regular file it must be)
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                }
+                options.open(&lock_path)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if !lock.metadata()?.file_type().is_file() {
+            return Err(ConfigError::ValidationError(format!(
+                "{} is not a regular file",
+                lock_path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            // Group-shared, never world-accessible (also tightens a lock
+            // file an earlier version created world-writable; only its
+            // owner or root can, which is fine)
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = lock_path
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let group = std::fs::metadata(dir)
+                .map(|m| m.permissions().mode() & 0o020 != 0)
+                .unwrap_or(false);
+            let mode = if group { 0o660 } else { 0o600 };
+            let _ = lock.set_permissions(std::fs::Permissions::from_mode(mode));
+        }
+        // Bounded wait: a stuck holder (e.g. a stale NFS lock) must not hang
+        // every config download and revocation forever
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match fs4::FileExt::try_lock(&lock) {
+                Ok(()) => return Ok(lock),
+                Err(fs4::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(fs4::TryLockError::WouldBlock) => {
+                    return Err(ConfigError::ValidationError(format!(
+                        "{} is locked by another process (waited {:?})",
+                        lock_path.display(),
+                        timeout
+                    )));
+                }
+                Err(fs4::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Save the list atomically and durably (write and fsync a uniquely
+    /// named temporary file, rename it over the list, fsync the directory)
+    pub fn save(&self, path: &Path) -> Result<()> {
+        use std::io::Write as _;
+
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|e| ConfigError::SerializationError(e.to_string()))?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_extension(format!("json.{}.{nanos}.tmp", std::process::id()));
+        // A new file, never through a symlink planted at its name (root
+        // would truncate, chmod and chown the link's target)
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let written = options.open(&tmp).and_then(|mut file| {
+            #[cfg(unix)]
+            share_like_existing(&file, path)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        });
+        if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        // Make the rename itself durable (directories can't be opened for
+        // syncing on Windows; the rename is atomic there regardless). The
+        // list is already updated at this point, and some network
+        // filesystems reject directory fsync, so a failure is only logged.
+        #[cfg(unix)]
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+                tracing::warn!(
+                    "{} updated, but syncing its directory failed: {e}",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The list with one entry per name (the highest generation), as the
+    /// tools write it: a hand-edited or hand-merged file may repeat a name
+    fn collapsed(self) -> Self {
+        let mut list = Self::default();
+        list.merge(&self);
+        list
+    }
+
+    /// The generation a certificate issued to `name` now gets (above every
+    /// entry for the name)
+    pub fn current_generation(&self, name: &str) -> u64 {
+        self.revoked
+            .iter()
+            .filter(|r| r.name == name)
+            .map(|r| r.revoked_through_generation.saturating_add(1))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Revoke every certificate issued to `name` so far
+    pub fn revoke(&mut self, name: &str) {
+        let generation = self.current_generation(name);
+        match self.revoked.iter_mut().find(|r| r.name == name) {
+            Some(entry) => entry.revoked_through_generation = generation,
+            None => self.revoked.push(RevokedClient {
+                name: name.to_string(),
+                revoked_through_generation: generation,
+            }),
+        }
+    }
+
+    /// Add every revocation in `other`, keeping the later generation where
+    /// both revoke a name. Nothing is ever un-revoked: the tools only add
+    /// to the list, so a list lacking an entry (e.g. recreated after the
+    /// file was lost) must not lift that revocation.
+    pub fn merge(&mut self, other: &Self) {
+        // By name, so merging large lists stays linear
+        let mut positions: std::collections::HashMap<String, usize> = self
+            .revoked
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.name.clone(), i))
+            .collect();
+        for entry in &other.revoked {
+            match positions.get(&entry.name) {
+                Some(&i) => {
+                    let existing = &mut self.revoked[i];
+                    existing.revoked_through_generation = existing
+                        .revoked_through_generation
+                        .max(entry.revoked_through_generation);
+                }
+                None => {
+                    positions.insert(entry.name.clone(), self.revoked.len());
+                    self.revoked.push(entry.clone());
+                }
+            }
+        }
+    }
+
+    /// Whether a certificate for `name` issued in `generation` is revoked
+    pub fn is_revoked(&self, name: &str, generation: u64) -> bool {
+        self.revoked
+            .iter()
+            .any(|r| r.name == name && generation <= r.revoked_through_generation)
+    }
+}
+
+/// Give a new copy of the list the owner of the list it replaces (or of
+/// its directory, for a new list) and a mode every reader can use.
+///
+/// The list is managed by root (`corevpn-server revoke`) and the service
+/// user alike; without this, a file written by root under a restrictive
+/// umask (027, 077) would be unreadable by the service, which would then
+/// keep enforcing a stale list and fail to start.
+#[cfg(unix)]
+fn share_like_existing(file: &std::fs::File, path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let existing = std::fs::metadata(path).ok();
+    let mode = existing
+        .as_ref()
+        // Readable by all, writable by the owner only (an existing file's
+        // group/world write bits are not carried over)
+        .map_or(0o644, |m| (m.mode() & 0o755) | 0o444);
+    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+
+    let owner = existing.or_else(|| {
+        path.parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .and_then(|d| std::fs::metadata(d).ok())
+    });
+    if let Some(owner) = owner {
+        // Only root can give a file away; for anyone else this is a no-op
+        // (the file is already theirs) or not permitted, which is fine.
+        let _ = std::os::unix::fs::fchown(file, Some(owner.uid()), Some(owner.gid()));
+    }
+    Ok(())
+}
+
+/// Serializes list updates within this process. The file lock alone does
+/// not: on NFS, Linux emulates flock() with fcntl locks, which belong to the
+/// whole process, so two threads (e.g. two web UI requests) would both get
+/// it. One lock for every list is enough (updates are rare and short).
+fn in_process_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A panic while holding it leaves no state behind to protect
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repeated_name_counts_at_its_highest_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked.json");
+        std::fs::write(
+            &path,
+            r#"{"revoked":[{"name":"alice","revoked_through_generation":0},
+                {"name":"alice","revoked_through_generation":3}]}"#,
+        )
+        .unwrap();
+        let list = RevocationList::load(&path).unwrap();
+        assert_eq!(list.revoked.len(), 1);
+        assert_eq!(list.current_generation("alice"), 4);
+        let list = RevocationList::update(&path, |l| l.revoke("alice")).unwrap();
+        assert_eq!(list.revoked.len(), 1);
+        assert!(list.is_revoked("alice", 4));
+        assert!(!list.is_revoked("alice", 5));
+    }
+
+    #[test]
+    fn merge_never_unrevokes() {
+        let mut enforced = RevocationList::default();
+        enforced.revoke("alice");
+        enforced.revoke("alice");
+        // The file was lost and recreated with only bob in it
+        let mut file = RevocationList::default();
+        file.revoke("bob");
+        enforced.merge(&file);
+        assert!(enforced.is_revoked("alice", 1));
+        assert!(enforced.is_revoked("bob", 0));
+        // An older generation for alice does not lower hers
+        let mut older = RevocationList::default();
+        older.revoke("alice");
+        enforced.merge(&older);
+        assert!(enforced.is_revoked("alice", 1));
+    }
+
+    #[test]
+    fn empty_file_is_an_empty_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked.json");
+        std::fs::write(&path, " \n").unwrap();
+        assert_eq!(
+            RevocationList::load(&path).unwrap(),
+            RevocationList::default()
+        );
+        RevocationList::update(&path, |list| list.revoke("carol")).unwrap();
+        assert!(RevocationList::load(&path).unwrap().is_revoked("carol", 0));
+    }
+
+    #[test]
+    fn revocation_covers_issued_generations_only() {
+        let mut list = RevocationList::default();
+        assert_eq!(list.current_generation("alice"), 0);
+        assert!(!list.is_revoked("alice", 0));
+
+        list.revoke("alice");
+        assert!(list.is_revoked("alice", 0), "existing certs are revoked");
+        assert_eq!(list.current_generation("alice"), 1);
+        assert!(!list.is_revoked("alice", 1), "a reissue must be valid");
+        assert!(!list.is_revoked("bob", 0));
+
+        list.revoke("alice");
+        assert_eq!(list.revoked.len(), 1);
+        assert!(list.is_revoked("alice", 1));
+        assert!(!list.is_revoked("alice", 2));
+    }
+
+    #[test]
+    fn generation_does_not_overflow() {
+        let mut list = RevocationList {
+            revoked: vec![RevokedClient {
+                name: "alice".into(),
+                revoked_through_generation: u64::MAX,
+            }],
+        };
+        assert_eq!(list.current_generation("alice"), u64::MAX);
+        list.revoke("alice");
+        assert!(list.is_revoked("alice", u64::MAX));
+    }
+
+    #[test]
+    fn concurrent_updates_are_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        let threads: Vec<_> = (0..16)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    RevocationList::update(&path, |list| list.revoke(&format!("user{i}"))).unwrap();
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(RevocationList::load(&path).unwrap().revoked.len(), 16);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewritten_list_stays_readable_under_a_strict_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        RevocationList::default().save(&path).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o644);
+
+        // Even if the existing list was made private, rewrites are readable
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        RevocationList::update(&path, |list| list.revoke("alice")).unwrap();
+        assert_eq!(mode(&path), 0o644);
+    }
+
+    #[test]
+    fn lock_wait_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        let _held = RevocationList::lock(&path).unwrap();
+        let started = std::time::Instant::now();
+        let err =
+            RevocationList::lock_within(&path, std::time::Duration::from_millis(200)).unwrap_err();
+        assert!(
+            err.to_string().contains("locked by another process"),
+            "{err}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_lock_file_is_refused_without_hanging() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(path.with_extension("json.lock"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // Without O_NONBLOCK this open would block forever (no reader)
+        assert!(RevocationList::update(&path, |list| list.revoke("alice")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_lock_file_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "x").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        std::os::unix::fs::symlink(&victim, path.with_extension("json.lock")).unwrap();
+
+        assert!(RevocationList::update(&path, |list| list.revoke("alice")).is_err());
+        let mode = std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_file_is_group_shared_but_not_world_accessible() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        RevocationList::update(&path, |list| list.revoke("alice")).unwrap();
+        let lock = path.with_extension("json.lock");
+        let mode = || std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777;
+        // (the group, e.g. the VPN server's, may read the list, never lock it)
+        assert_eq!(mode(), 0o600);
+        // (a group-writable directory's group shares it)
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        RevocationList::update(&path, |list| list.revoke("carol")).unwrap();
+        assert_eq!(mode(), 0o660);
+
+        // A world-writable lock file from an earlier version is tightened
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o666)).unwrap();
+        RevocationList::update(&path, |list| list.revoke("bob")).unwrap();
+        assert_eq!(mode(), 0o660);
+        assert_eq!(RevocationList::load(&path).unwrap().revoked.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issuance_reads_a_read_only_list_without_the_lock() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        let mut list = RevocationList::default();
+        list.revoke("alice");
+        list.save(&path).unwrap();
+
+        // Directory not writable: the lock file cannot be created
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let generation =
+            RevocationList::with_lock(&path, |list| Ok(list.current_generation("alice")));
+        let update = RevocationList::update(&path, |list| list.revoke("bob"));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(generation.unwrap(), 1);
+        // root bypasses directory permissions, so only check as non-root
+        if !std::fs::metadata("/proc/self")
+            .map(|m| {
+                use std::os::unix::fs::MetadataExt as _;
+                m.uid() == 0
+            })
+            .unwrap_or(false)
+        {
+            assert!(update.is_err(), "writing still needs the lock");
+        }
+    }
+
+    #[test]
+    fn roundtrips_and_missing_file_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        assert_eq!(
+            RevocationList::load(&path).unwrap(),
+            RevocationList::default()
+        );
+
+        let mut list = RevocationList::default();
+        list.revoke("alice");
+        list.save(&path).unwrap();
+        assert_eq!(RevocationList::load(&path).unwrap(), list);
+    }
+}

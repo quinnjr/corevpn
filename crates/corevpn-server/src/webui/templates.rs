@@ -366,7 +366,7 @@ pub fn dashboard(
 }
 
 /// Clients list page
-pub fn clients_list(clients: &[ClientInfo], csrf_token: &str) -> String {
+pub fn clients_list(clients: &[ClientInfo], csrf_token: &str, notice: Option<&Notice>) -> String {
     let mut rows = String::new();
 
     if clients.is_empty() {
@@ -414,11 +414,14 @@ pub fn clients_list(clients: &[ClientInfo], csrf_token: &str) -> String {
                     <td class="px-6 py-4 text-void-400 text-sm">{last_seen}</td>
                     <td class="px-6 py-4">
                         <div class="flex items-center gap-2">
-                            <a href="/admin/clients/{id}/download" class="p-2 rounded-lg hover:bg-void-700/50 text-void-400 hover:text-neon-green transition-colors" title="Download Config">
-                                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/>
-                                </svg>
-                            </a>
+                            <form action="/admin/clients/{id}/download" method="POST" class="inline">
+                                <input type="hidden" name="csrf_token" value="{csrf_token}">
+                                <button type="submit" class="p-2 rounded-lg hover:bg-void-700/50 text-void-400 hover:text-neon-green transition-colors" title="Download Config">
+                                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/>
+                                    </svg>
+                                </button>
+                            </form>
                             <a href="/admin/clients/{id}/edit" class="p-2 rounded-lg hover:bg-void-700/50 text-void-400 hover:text-neon-blue transition-colors" title="Edit">
                                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/>
@@ -443,7 +446,9 @@ pub fn clients_list(clients: &[ClientInfo], csrf_token: &str) -> String {
                 status_text = status_text,
                 vpn_ip = html_escape(client.vpn_ip.as_deref().unwrap_or("-")),
                 last_seen = html_escape(client.last_seen.as_deref().unwrap_or("Never")),
-                id = html_escape(&client.id),
+                // (a path segment: client names may contain '/', '?', '#')
+                id = html_escape(&urlencoding::encode(&client.id)),
+                csrf_token = html_escape(csrf_token),
             ));
         }
     }
@@ -472,6 +477,16 @@ pub fn clients_list(clients: &[ClientInfo], csrf_token: &str) -> String {
                     </a>
                 </div>
             </header>
+            {notice}
+
+            <form action="/admin/clients/revoke" method="POST" class="glass rounded-xl p-6 mb-6 flex items-end gap-3" onsubmit="return confirm('Revoke every certificate issued to this client?')">
+                <input type="hidden" name="csrf_token" value="{csrf_token}">
+                <label class="flex-1">
+                    <span class="block text-sm font-medium text-void-300 mb-2">Revoke a client (exact certificate name)</span>
+                    <input type="text" name="name" required class="w-full px-4 py-2 rounded-lg bg-void-900/50 border border-void-700/50 text-void-100" placeholder="alice@example.com">
+                </label>
+                <button type="submit" class="px-4 py-2 rounded-lg bg-neon-pink/10 text-neon-pink font-medium hover:bg-neon-pink/20 transition-colors">Revoke</button>
+            </form>
 
             <div class="glass rounded-xl overflow-hidden">
                 <table class="w-full">
@@ -493,15 +508,38 @@ pub fn clients_list(clients: &[ClientInfo], csrf_token: &str) -> String {
     "##,
         nav = nav("clients"),
         rows = rows,
+        notice = notice.map(Notice::html).unwrap_or_default(),
+        csrf_token = html_escape(csrf_token),
     );
 
-    // Note: csrf_token available for future use in forms
-    let _ = csrf_token;
     base("Clients", &content)
+}
+
+/// The outcome of an action, shown as a banner on the page it redirects to
+pub enum Notice {
+    /// The action succeeded
+    Success(&'static str),
+    /// The action failed
+    Error(&'static str),
+}
+
+impl Notice {
+    fn html(&self) -> String {
+        let (class, text) = match self {
+            Notice::Success(text) => ("bg-neon-green/10 text-neon-green", text),
+            Notice::Error(text) => ("bg-neon-pink/10 text-neon-pink", text),
+        };
+        format!(
+            r#"<div role="status" class="mb-6 px-4 py-3 rounded-lg font-medium {class}">{}</div>"#,
+            html_escape(text)
+        )
+    }
 }
 
 /// New client form
 pub fn new_client(csrf_token: &str) -> String {
+    // Escaped once for every form below (format! captures it by name)
+    let csrf_token = &html_escape(csrf_token);
     let content = format!(
         r##"
         {nav}
@@ -567,6 +605,8 @@ pub fn new_client(csrf_token: &str) -> String {
 
 /// Sessions list page
 pub fn sessions_list(sessions: &[SessionInfo], csrf_token: &str) -> String {
+    // Escaped once for every form below (format! captures it by name)
+    let csrf_token = &html_escape(csrf_token);
     let mut rows = String::new();
 
     if sessions.is_empty() {
@@ -919,6 +959,8 @@ fn html_escape(s: &str) -> String {
 
 /// Quick generate page - simple form for fast config generation
 pub fn quick_generate(csrf_token: &str) -> String {
+    // Escaped once for every form below (format! captures it by name)
+    let csrf_token = &html_escape(csrf_token);
     let content = format!(
         r##"
         {nav}
@@ -1075,5 +1117,41 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.2} KB", bytes as f64 / KB as f64)
     } else {
         format!("{} B", bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csrf_tokens_are_escaped_in_every_form() {
+        let token = "a\"b<c";
+        let client = ClientInfo {
+            id: "alice".to_string(),
+            name: "alice".to_string(),
+            email: String::new(),
+            connected: false,
+            vpn_ip: None,
+            last_seen: None,
+        };
+        let session = SessionInfo {
+            id: "s1".to_string(),
+            client_name: "alice".to_string(),
+            vpn_ip: "10.8.0.2".to_string(),
+            real_ip: "192.0.2.1".to_string(),
+            connected_at: "now".to_string(),
+            data_usage: "0 B".to_string(),
+        };
+        let pages = [
+            clients_list(&[client], token, None),
+            new_client(token),
+            sessions_list(&[session], token),
+            quick_generate(token),
+        ];
+        for page in &pages {
+            assert!(!page.contains(token), "unescaped token in a form");
+            assert!(page.contains("csrf_token"));
+        }
     }
 }

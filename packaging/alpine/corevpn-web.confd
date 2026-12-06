@@ -3,8 +3,6 @@
 # Configuration file path
 #COREVPN_CONFIG="/etc/corevpn/config.toml"
 
-# User and group to run as
-#COREVPN_USER="corevpn"
 #COREVPN_GROUP="corevpn"
 
 # Web UI listen address
