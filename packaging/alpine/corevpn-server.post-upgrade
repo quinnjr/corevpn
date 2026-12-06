@@ -11,4 +11,8 @@ chmod 770 /var/lib/corevpn
 # key from an older install; idempotent)
 /usr/lib/corevpn/isolate-ca-key || true
 
+# A running web UI still runs as the old user, which can no longer read the
+# moved CA key: restart it as corevpn-web
+rc-service --ifstarted corevpn-web restart 2>/dev/null || true
+
 exit 0

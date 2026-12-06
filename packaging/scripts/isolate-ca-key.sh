@@ -119,7 +119,10 @@ isolate() {
         # relative to the data directory
         *) named="${data_dir}/${named}" ;;
     esac
-    if [ -n "${inherited}" ] && [ "${named}" = "${inherited}" ]; then
+    # (an instance sharing the main CA keeps it: only one with its own key
+    # in its own data directory is given its own place)
+    if [ -n "${inherited}" ] && [ "${named}" = "${inherited}" ] \
+        && { [ -e "${old_key}" ] || [ -L "${old_key}" ]; }; then
         named=""
     fi
     if [ -n "${named}" ] && [ "${named}" != "${new_key}" ]; then
@@ -170,9 +173,19 @@ chmod 0700 "${CA_ROOT}"
 
 status=0
 isolate /etc/corevpn/config.toml "${CA_ROOT}" || status=1
+main_data_dir=/var/lib/corevpn
+if [ -f /etc/corevpn/config.toml ]; then
+    main_data_dir="$(toml_value /etc/corevpn/config.toml server data_dir)"
+    main_data_dir="${main_data_dir:-/var/lib/corevpn}"
+fi
 for config in /etc/corevpn/*/config.toml; do
     if [ -f "${config}" ]; then
         name="$(basename "$(dirname "${config}")")"
+        data_dir="$(toml_value "${config}" server data_dir)"
+        if [ "${data_dir:-/var/lib/corevpn}" = "${main_data_dir}" ]; then
+            # The main data directory (handled above): nothing of its own
+            continue
+        fi
         isolate "${config}" "${CA_ROOT}/${name}" "${CA_ROOT}/ca.key" || status=1
     fi
 done

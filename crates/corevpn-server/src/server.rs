@@ -776,7 +776,11 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
         warn_if_ca_key_readable(&leftover);
     }
     if server.config.security.tls_auth {
-        share_ta_key(&server.config.ta_key_path());
+        let service_group = nix::unistd::Group::from_name("corevpn")
+            .ok()
+            .flatten()
+            .map(|g| g.gid.as_raw());
+        share_ta_key(&server.config.ta_key_path(), service_group);
     }
 
     info!("Server ready, waiting for connections...");
@@ -3274,8 +3278,17 @@ fn set_resource_limits() -> Result<()> {
 /// never needs it, and a server that can read it could issue client
 /// certificates if compromised. Returns whether it is readable.
 fn warn_if_ca_key_readable(ca_key: &Path) -> bool {
-    // (a regular file: on Linux a directory opens too)
-    let readable = std::fs::File::open(ca_key)
+    // (a regular file: on Linux a directory opens too; non-blocking, so a
+    // FIFO at the path cannot hang startup)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let readable = options
+        .open(ca_key)
         .and_then(|f| f.metadata())
         .is_ok_and(|m| m.is_file());
     if readable {
@@ -3290,14 +3303,15 @@ fn warn_if_ca_key_readable(ca_key: &Path) -> bool {
     readable
 }
 
-/// Make the tls-auth key readable by its group (the service group, which
-/// the web UI's user is in: it puts the key in client configs). Every
-/// client holds this key anyway. Only a regular file this process owns is
-/// changed, through its descriptor (no symlink is followed); others (e.g. a
-/// read-only Kubernetes Secret) are left alone. Returns whether the key is
-/// now group-readable.
+/// Make the tls-auth key readable by its group when that is the service
+/// group (`corevpn`, which the packaged web UI's own user is in: it puts the
+/// key in client configs); every client holds this key anyway. Any other
+/// group (e.g. `users` on a source install) is not given it. Only a regular
+/// file this process owns is changed, through its descriptor (no symlink is
+/// followed); others (e.g. a read-only Kubernetes Secret) are left alone.
+/// Returns whether the key is now group-readable.
 #[cfg(unix)]
-fn share_ta_key(ta_key: &Path) -> bool {
+fn share_ta_key(ta_key: &Path, service_group: Option<u32>) -> bool {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let file = match std::fs::OpenOptions::new()
         .read(true)
@@ -3321,6 +3335,10 @@ fn share_ta_key(ta_key: &Path) -> bool {
     if mode & 0o040 != 0 {
         return true;
     }
+    if Some(meta.gid()) != service_group {
+        debug!("Not sharing {}: its group is not corevpn", ta_key.display());
+        return false;
+    }
     if meta.uid() != nix::unistd::geteuid().as_raw() {
         debug!("Not sharing {}: not this process's file", ta_key.display());
         return false;
@@ -3340,7 +3358,7 @@ fn share_ta_key(ta_key: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn share_ta_key(_ta_key: &Path) -> bool {
+fn share_ta_key(_ta_key: &Path, _service_group: Option<u32>) -> bool {
     false
 }
 
@@ -5129,16 +5147,21 @@ mod revocation_tests {
     #[cfg(unix)]
     #[test]
     fn the_ta_key_is_shared_with_its_group_without_following_links() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let key = dir.path().join("ta.key");
-        assert!(!share_ta_key(&key), "absent");
+        assert!(!share_ta_key(&key, Some(0)), "absent");
         std::fs::write(&key, "key").unwrap();
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(share_ta_key(&key));
+        let group = std::fs::metadata(&key).unwrap().gid();
+        // Not the service group (or none): kept private
+        assert!(!share_ta_key(&key, None));
+        assert!(!share_ta_key(&key, Some(group.wrapping_add(1))));
+        assert_eq!(mode(&key), 0o600);
+        assert!(share_ta_key(&key, Some(group)));
         assert_eq!(mode(&key), 0o640);
-        assert!(share_ta_key(&key), "already shared");
+        assert!(share_ta_key(&key, Some(group)), "already shared");
         assert_eq!(mode(&key), 0o640);
 
         let victim = dir.path().join("victim");
@@ -5146,8 +5169,20 @@ mod revocation_tests {
         std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
         let link = dir.path().join("link.key");
         std::os::unix::fs::symlink(&victim, &link).unwrap();
-        assert!(!share_ta_key(&link));
+        assert!(!share_ta_key(&link, Some(group)));
         assert_eq!(mode(&victim), 0o600, "a symlink's target is untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_the_ca_key_path_does_not_hang_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("ca.key");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return; // no mkfifo here
+        }
+        assert!(!warn_if_ca_key_readable(&fifo));
     }
 
     #[test]

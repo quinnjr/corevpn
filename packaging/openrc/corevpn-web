@@ -58,6 +58,14 @@ reload() {
     eend $?
 }
 
+stop_pre() {
+    # A web UI started before the upgrade that moved the pidfile
+    if [ ! -f "${pidfile}" ] && [ -f /run/corevpn/corevpn-web.pid ]; then
+        pidfile=/run/corevpn/corevpn-web.pid
+    fi
+    return 0
+}
+
 stop_post() {
     rm -f "${pidfile}"
 }

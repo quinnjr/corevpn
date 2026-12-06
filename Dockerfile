@@ -68,7 +68,7 @@ RUN apt-get update \
         # Process tools for healthcheck
         procps \
     # Create directories
-    && mkdir -p /var/lib/corevpn /var/lib/corevpn-revocation /var/lib/corevpn-ca /var/log/corevpn /etc/corevpn /run/corevpn \
+    && mkdir -p /var/lib/corevpn /var/lib/corevpn-revocation /var/log/corevpn /etc/corevpn /run/corevpn \
     # Clean up
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
@@ -89,11 +89,11 @@ COPY packaging/config/config.toml.example /etc/corevpn/config.toml.example
 
 # Set ownership and permissions
 # (the revoked-clients list directory, for a volume shared between the web
-# UI, which writes the list, and servers, which re-read it; and the CA key's,
-# for a volume only the web UI mounts: COREVPN_CA_KEY=/var/lib/corevpn-ca/ca.key)
-RUN chown -R corevpn:corevpn /var/lib/corevpn /var/lib/corevpn-revocation /var/lib/corevpn-ca /var/log/corevpn /run/corevpn \
+# UI, which writes the list, and servers, which re-read it). No CA key
+# directory: only a volume mounted for the web UI provides one, so `setup` in
+# a server container refuses to put a key where it would be lost.
+RUN chown -R corevpn:corevpn /var/lib/corevpn /var/lib/corevpn-revocation /var/log/corevpn /run/corevpn \
     && chmod 750 /var/lib/corevpn /var/log/corevpn /run/corevpn \
-    && chmod 700 /var/lib/corevpn-ca \
     && chmod 755 /var/lib/corevpn-revocation \
     && chmod 755 /usr/bin/corevpn-server /usr/bin/corevpn-cli
 

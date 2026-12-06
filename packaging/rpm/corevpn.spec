@@ -148,6 +148,7 @@ echo ""
 %{_unitdir}/corevpn-server.service
 %{_unitdir}/corevpn-server@.service
 %{_unitdir}/corevpn-web.service
+%dir %{_prefix}/lib/corevpn
 %dir %attr(0750,root,corevpn) %{_sysconfdir}/corevpn
 %config(noreplace) %attr(0644,root,corevpn) %{_sysconfdir}/corevpn/config.toml.example
 %config(noreplace) %attr(0600,root,root) %{_sysconfdir}/corevpn/environment.example

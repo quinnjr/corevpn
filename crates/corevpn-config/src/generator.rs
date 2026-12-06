@@ -253,12 +253,6 @@ pub fn write_service_private_file(path: &Path, content: impl AsRef<[u8]>) -> std
     write_file_atomically(path, content.as_ref(), 0o600, Some(path), true)
 }
 
-/// Like [`write_service_private_file`], also readable by the directory's
-/// group (the service group: the VPN server and the web UI)
-pub fn write_service_shared_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o640, Some(path), true)
-}
-
 /// A world-readable service file (e.g. a certificate), owned like
 /// [`write_service_private_file`]'s.
 pub fn write_service_public_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
@@ -305,6 +299,16 @@ fn is_stream_path(path: &Path) -> bool {
         )
 }
 
+/// Whose ownership a service file written for `like` (in `dir`) takes: the
+/// file it replaces, if it is a regular file, else the directory's.
+#[cfg(unix)]
+fn owner_of(like: &Path, dir: &Path) -> Option<std::fs::Metadata> {
+    std::fs::symlink_metadata(like)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .or_else(|| std::fs::metadata(dir).ok())
+}
+
 /// Write `content` to `path` atomically with the given mode.
 ///
 /// The content goes to a new temporary file in the same directory, which is
@@ -321,16 +325,6 @@ fn is_stream_path(path: &Path) -> bool {
 /// Only a path that is itself a device, FIFO or socket (not a symlink to
 /// one), or names standard output/error or an inherited descriptor (e.g.
 /// `--output /dev/stdout`), is written through instead.
-/// Whose ownership a service file written for `like` (in `dir`) takes: the
-/// file it replaces, if it is a regular file, else the directory's.
-#[cfg(unix)]
-fn owner_of(like: &Path, dir: &Path) -> Option<std::fs::Metadata> {
-    std::fs::symlink_metadata(like)
-        .ok()
-        .filter(|m| m.file_type().is_file())
-        .or_else(|| std::fs::metadata(dir).ok())
-}
-
 fn write_file_atomically(
     path: &Path,
     content: &[u8],
@@ -529,9 +523,8 @@ pub fn initialize_pki_with_ca_key(
     // unwritable directory: both must take new files) leaves the old PKI
     // whole. Only the renames, which do not fail on a sound filesystem,
     // could still leave a mix. Each staged file takes the owner of the file
-    // it replaces (else its directory's). Private keys are readable by
-    // their owner only; the tls-auth key also by the service group (the web
-    // UI, running as its own user in that group, puts it in client configs).
+    // it replaces (else its directory's). Keys are readable by their owner
+    // only (the server shares ta.key with the corevpn group itself).
     let ca_key_pem = ca.private_key_pem();
     let files: [(std::path::PathBuf, &[u8], u32); 5] = [
         (ca_key.to_path_buf(), ca_key_pem.as_bytes(), 0o600),
@@ -550,7 +543,7 @@ pub fn initialize_pki_with_ca_key(
             server_cert.key_pem.as_bytes(),
             0o600,
         ),
-        (data_dir.join("ta.key"), ta_key.as_bytes(), 0o640),
+        (data_dir.join("ta.key"), ta_key.as_bytes(), 0o600),
     ];
     let staged = |path: &Path| {
         let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -563,8 +556,24 @@ pub fn initialize_pki_with_ca_key(
         }
     };
     for (i, (path, content, mode)) in files.iter().enumerate() {
-        if let Err(e) = write_file_atomically(&staged(path), content, *mode, Some(path), true) {
-            remove_staged(&files[..i]);
+        let stage = staged(path);
+        // A leftover at the staging name is removed first, and only a
+        // regular file is renamed into place (never a FIFO or device that
+        // was written through)
+        let _ = fs::remove_file(&stage);
+        let written =
+            write_file_atomically(&stage, content, *mode, Some(path), true).and_then(|()| {
+                if fs::symlink_metadata(&stage)?.file_type().is_file() {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other(format!(
+                        "{} is not a regular file",
+                        stage.display()
+                    )))
+                }
+            });
+        if let Err(e) = written {
+            remove_staged(&files[..=i]);
             return Err(e.into());
         }
     }
@@ -585,7 +594,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_ca_key_can_live_apart_and_ta_key_is_group_readable() {
+    fn the_ca_key_can_live_apart_from_the_data_directory() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         let data = dir.path().join("data");
@@ -603,7 +612,28 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&ca_key), 0o600);
         assert_eq!(mode(&data.join("server.key")), 0o600);
-        assert_eq!(mode(&data.join("ta.key")), 0o640);
+        assert_eq!(mode(&data.join("ta.key")), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_a_staging_name_is_never_written_through() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let fifo = data.join("ca.crt.new");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return; // no mkfifo here
+        }
+        // (writing through it would block: nothing reads it)
+        initialize_pki(&data, "vpn.example.com", "Org").unwrap();
+        assert!(
+            std::fs::symlink_metadata(data.join("ca.crt"))
+                .unwrap()
+                .is_file()
+        );
+        assert!(!fifo.exists());
     }
 
     #[test]
@@ -830,8 +860,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         initialize_pki(dir.path(), "vpn.example.com", "Test Org").unwrap();
-        // ta.key is the service group's too (the web UI's user is in it)
-        for (name, want) in [("ca.key", 0o600), ("server.key", 0o600), ("ta.key", 0o640)] {
+        for (name, want) in [("ca.key", 0o600), ("server.key", 0o600), ("ta.key", 0o600)] {
             let mode = std::fs::metadata(dir.path().join(name))
                 .unwrap()
                 .permissions()
