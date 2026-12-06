@@ -101,9 +101,10 @@ env_value() {
     fi
     awk -v var="$2" '
         { sub(/\r$/, "") }
-        $0 ~ ("^[[:space:]]*(export[[:space:]]+)?" var "=") {
+        $0 ~ ("^[[:space:]]*(export[[:space:]]+)?" var "[[:space:]]*=") {
             v = $0
-            sub(/^[^=]*=/, "", v)
+            # (blanks around `=` too, as systemd reads the file)
+            sub(/^[^=]*=[[:space:]]*/, "", v)
             # (trailing blanks go before quotes, as setup reads it)
             sub(/[[:space:]]+$/, "", v)
             if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) { v = substr(v, 2, length(v) - 2) }
@@ -143,8 +144,49 @@ env_overrides() {
                  "(until then the web UI cannot issue client configs or record" \
                  "revocations)"
             ;;
+        *)
+            case "$3" in
+                COREVPN_CA_KEY) web_can_use "${value}" key ;;
+                *) web_can_use "${value}" list ;;
+            esac
+            ;;
     esac
     return 0
+}
+
+# web_can_use PATH key|list: warns unless the web UI's user, which issues
+# and revokes (now its own user, not the server's), can read the CA key at
+# PATH, or write the revocation list's directory (an admin's own location,
+# left alone, may still be the server's user's only)
+web_can_use() {
+    if [ "$2" = key ]; then
+        if [ -e "$1" ] && ! as_user "${WEB_USER}" 'test -r "$0"' "$1"; then
+            warn "the web UI (${WEB_USER}) cannot read the CA key $1: give it" \
+                 "that user (e.g. chown ${WEB_USER}:${GROUP} $1, mode 0600, and" \
+                 "let it into the directory); until then it cannot issue client configs"
+        fi
+    elif ! as_user "${WEB_USER}" 'test -w "$0" && test -x "$0"' "$(dirname "$1")"; then
+        warn "the web UI (${WEB_USER}) cannot write $(dirname "$1"), where the" \
+             "revocation list $1 is: give it that user (or the ${GROUP} group," \
+             "writable); until then it cannot record revocations"
+    fi
+}
+
+# DIR/REL where REL has `..`, as the kernel opens it: from DIR's real
+# place (an admin's link may move it elsewhere), given back under DIR when
+# it is inside
+beside() {
+    real="$(readlink -f -- "$1" 2>/dev/null)" || real=""
+    if [ -z "${real}" ]; then
+        norm "$1/$2"
+        return
+    fi
+    p="$(norm "${real}/$2")"
+    case "${p}" in
+        "${real}") printf '%s\n' "$1" ;;
+        "${real}"/*) printf '%s\n' "$1/${p#"${real}"/}" ;;
+        *) printf '%s\n' "${p}" ;;
+    esac
 }
 
 # The path named by [security] KEY of CONFIG (relative to DATA_DIR), or
@@ -154,6 +196,7 @@ resolved() {
     case "${v}" in
         "") norm "$2/$4" ;;
         /*) norm "${v}" ;;
+        ../* | */../* | */.. | ..) beside "$2" "${v}" ;;
         *) norm "$2/${v}" ;;
     esac
 }
@@ -421,6 +464,7 @@ isolate_revocations() {
             ;;
         *)
             # The admin's own location
+            web_can_use "${named}" list
             return 0
             ;;
     esac
@@ -489,10 +533,19 @@ isolate() {
     # The web UI reads ta.key through the group (only the corevpn group, as
     # the server does). chmod runs as the server's user, who owns the file:
     # a link planted in its directory can only lead to that user's own files.
+    # (one with another group, e.g. root's, is given the corevpn group
+    # first: the server's user is in it, so may)
     if [ -f "${data_dir}/ta.key" ] && [ ! -L "${data_dir}/ta.key" ] \
-        && [ "$(stat -c %G "${data_dir}/ta.key")" = "${GROUP}" ]; then
-        as_user "${SERVER_USER}" 'chmod g+r "$0"' "${data_dir}/ta.key" \
+        && [ "$(stat -c %U "${data_dir}/ta.key")" = "${SERVER_USER}" ]; then
+        as_user "${SERVER_USER}" 'chgrp "$1" "$0" && chmod g+r "$0"' \
+            "${data_dir}/ta.key" "${GROUP}" \
             || warn "could not make ${data_dir}/ta.key readable by the ${GROUP} group"
+    fi
+    if [ -e "${data_dir}/ta.key" ] \
+        && ! as_user "${WEB_USER}" 'test -r "$0"' "${data_dir}/ta.key"; then
+        warn "the web UI (${WEB_USER}) cannot read ${data_dir}/ta.key: make it" \
+             "${SERVER_USER}'s, group ${GROUP}, mode 0640 (until then it cannot" \
+             "issue client configs)"
     fi
 
     isolate_revocations "${config}" "${data_dir}" "${rev_dir}" || status=1
@@ -560,6 +613,7 @@ isolate() {
     fi
     if [ -n "${named}" ] && [ "${named}" != "${new_key}" ]; then
         # The admin's own location: theirs to manage
+        web_can_use "${named}" key
         if [ "${named}" != "${old_key}" ] && { [ -e "${old_key}" ] || [ -L "${old_key}" ]; }; then
             warn "${config} names ${named}, but ${old_key} also exists, where the VPN" \
                  "server can read it: remove it"

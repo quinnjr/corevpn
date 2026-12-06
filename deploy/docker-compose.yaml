@@ -52,6 +52,10 @@ services:
       context: ..
       dockerfile: Dockerfile
     image: corevpn:latest
+    # (an old CA key is moved first: never a second one beside it)
+    depends_on:
+      corevpn-ca-init:
+        condition: service_completed_successfully
     profiles: ["setup"]
     restart: "no"
     environment:

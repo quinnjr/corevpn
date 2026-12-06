@@ -90,10 +90,14 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
             .strip_prefix("export")
             .filter(|rest| rest.starts_with(char::is_whitespace))
             .map_or(line, str::trim_start);
-        let Some(rest) = line.strip_prefix(var).and_then(|r| r.strip_prefix('=')) else {
+        // (blanks around `=` too, as systemd reads the file)
+        let Some(rest) = line
+            .strip_prefix(var)
+            .and_then(|r| r.trim_start().strip_prefix('='))
+        else {
             continue;
         };
-        let rest = rest.trim_end();
+        let rest = rest.trim();
         let unquoted = ['"', '\'']
             .iter()
             .find_map(|q| rest.strip_prefix(*q).and_then(|r| r.strip_suffix(*q)))
@@ -1438,6 +1442,13 @@ mod tests {
             env_file_value(&env, "COREVPN_REVOCATION_LIST").unwrap(),
             None
         );
+        // (blanks around `=`, as systemd reads it; a longer name is another)
+        std::fs::write(&env, "COREVPN_CA_KEY = /c \nCOREVPN_CA_KEYS=/d\n").unwrap();
+        assert_eq!(
+            env_file_value(&env, "COREVPN_CA_KEY").unwrap().as_deref(),
+            Some("/c")
+        );
+        std::fs::write(&env, "COREVPN_CA_KEY=/a\n").unwrap();
         assert_eq!(
             env_file_value(&dir.path().join("none"), "COREVPN_CA_KEY").unwrap(),
             None
