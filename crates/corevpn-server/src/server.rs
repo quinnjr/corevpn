@@ -3274,7 +3274,10 @@ fn set_resource_limits() -> Result<()> {
 /// never needs it, and a server that can read it could issue client
 /// certificates if compromised. Returns whether it is readable.
 fn warn_if_ca_key_readable(ca_key: &Path) -> bool {
-    let readable = std::fs::File::open(ca_key).is_ok();
+    // (a regular file: on Linux a directory opens too)
+    let readable = std::fs::File::open(ca_key)
+        .and_then(|f| f.metadata())
+        .is_ok_and(|m| m.is_file());
     if readable {
         warn!(
             "The VPN server can read the CA private key {}: only issuing (the web UI, \
@@ -5152,6 +5155,9 @@ mod revocation_tests {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("ca.key");
         assert!(!warn_if_ca_key_readable(&key), "absent");
+        std::fs::create_dir(&key).unwrap();
+        assert!(!warn_if_ca_key_readable(&key), "a directory");
+        std::fs::remove_dir(&key).unwrap();
         std::fs::write(&key, "key").unwrap();
         assert!(warn_if_ca_key_readable(&key));
     }

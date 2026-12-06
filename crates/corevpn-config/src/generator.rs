@@ -237,32 +237,32 @@ impl GeneratedConfig {
 /// client config; a new file stays the writer's. See
 /// `write_file_atomically`.
 pub fn write_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o600, false, true)
+    write_file_atomically(path, content.as_ref(), 0o600, None, true)
 }
 
 /// Like [`write_private_file`], but never replaces an existing file
 /// ([`std::io::ErrorKind::AlreadyExists`]), even one created meanwhile
 pub fn write_new_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o600, false, false)
+    write_file_atomically(path, content.as_ref(), 0o600, None, false)
 }
 
 /// Like [`write_private_file`], for the service's own files in its data
 /// directory: a new file is given the directory's owner (the service user,
 /// also when `setup` runs as root), so the service can read its keys.
 pub fn write_service_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o600, true, true)
+    write_file_atomically(path, content.as_ref(), 0o600, Some(path), true)
 }
 
 /// Like [`write_service_private_file`], also readable by the directory's
 /// group (the service group: the VPN server and the web UI)
 pub fn write_service_shared_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o640, true, true)
+    write_file_atomically(path, content.as_ref(), 0o640, Some(path), true)
 }
 
 /// A world-readable service file (e.g. a certificate), owned like
 /// [`write_service_private_file`]'s.
 pub fn write_service_public_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o644, true, true)
+    write_file_atomically(path, content.as_ref(), 0o644, Some(path), true)
 }
 
 /// Create `path` (never an existing file, nor through a symlink) with
@@ -309,9 +309,10 @@ fn is_stream_path(path: &Path) -> bool {
 ///
 /// The content goes to a new temporary file in the same directory, which is
 /// fsynced and renamed over `path`: a symlink planted at `path` is replaced,
-/// never followed. With `dir_owner` (the service's own files), the new file
-/// takes the owner of the regular file it replaces, or else the directory's;
-/// otherwise it is the writer's. Only root can give a file away; for anyone
+/// never followed. With `owner_like` (the service's own files), the new file
+/// takes the owner of that regular file (the one it replaces, or the one a
+/// staged file will replace), or else the directory's; otherwise it is the
+/// writer's. Only root can give a file away; for anyone
 /// else it simply stays theirs.
 ///
 /// Where the directory is not writable but an existing regular file at
@@ -320,11 +321,21 @@ fn is_stream_path(path: &Path) -> bool {
 /// Only a path that is itself a device, FIFO or socket (not a symlink to
 /// one), or names standard output/error or an inherited descriptor (e.g.
 /// `--output /dev/stdout`), is written through instead.
+/// Whose ownership a service file written for `like` (in `dir`) takes: the
+/// file it replaces, if it is a regular file, else the directory's.
+#[cfg(unix)]
+fn owner_of(like: &Path, dir: &Path) -> Option<std::fs::Metadata> {
+    std::fs::symlink_metadata(like)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .or_else(|| std::fs::metadata(dir).ok())
+}
+
 fn write_file_atomically(
     path: &Path,
     content: &[u8],
     mode: u32,
-    dir_owner: bool,
+    owner_like: Option<&Path>,
     replace: bool,
 ) -> std::io::Result<()> {
     use std::io::Write;
@@ -393,14 +404,7 @@ fn write_file_atomically(
             // replace, else the directory's); anything else stays the
             // writer's, so a file planted at the name (or the directory's
             // owner) never gets a client's key
-            let replaced = || {
-                std::fs::symlink_metadata(path)
-                    .ok()
-                    .filter(|m| m.file_type().is_file())
-            };
-            let owner = dir_owner
-                .then(|| replaced().or_else(|| std::fs::metadata(dir).ok()))
-                .flatten();
+            let owner = owner_like.and_then(|like| owner_of(like, dir));
             if let Some(owner) = owner {
                 // Not permitted (or a no-op) unless root, which is fine
                 let _ = std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()));
@@ -522,67 +526,51 @@ pub fn initialize_pki_with_ca_key(
     // Write every file under a staging name first (the CA key, which may
     // live elsewhere, first of all), and rename them into place only once
     // all are written: a failure while writing (e.g. a full disk or an
-    // unwritable key directory) leaves the old PKI whole. Only the renames,
-    // which do not fail on a sound filesystem, could still leave a mix.
-    // Where a directory cannot take new files (only its existing files are
-    // writable), they are rewritten in place instead, CA key first. Private
-    // keys are readable by their owner only; the tls-auth key also by the
-    // service group (the web UI, running as its own user in that group,
-    // puts it in client configs).
+    // unwritable directory: both must take new files) leaves the old PKI
+    // whole. Only the renames, which do not fail on a sound filesystem,
+    // could still leave a mix. Each staged file takes the owner of the file
+    // it replaces (else its directory's). Private keys are readable by
+    // their owner only; the tls-auth key also by the service group (the web
+    // UI, running as its own user in that group, puts it in client configs).
     let ca_key_pem = ca.private_key_pem();
-    type Writer = fn(&Path, &[u8]) -> std::io::Result<()>;
-    let files: [(std::path::PathBuf, &[u8], Writer); 5] = [
-        (ca_key.to_path_buf(), ca_key_pem.as_bytes(), |p, c| {
-            write_service_private_file(p, c)
-        }),
+    let files: [(std::path::PathBuf, &[u8], u32); 5] = [
+        (ca_key.to_path_buf(), ca_key_pem.as_bytes(), 0o600),
         (
             data_dir.join("ca.crt"),
             ca.certificate_pem().as_bytes(),
-            |p, c| write_service_public_file(p, c),
+            0o644,
         ),
         (
             data_dir.join("server.crt"),
             server_cert.cert_pem.as_bytes(),
-            |p, c| write_service_public_file(p, c),
+            0o644,
         ),
         (
             data_dir.join("server.key"),
             server_cert.key_pem.as_bytes(),
-            |p, c| write_service_private_file(p, c),
+            0o600,
         ),
-        (data_dir.join("ta.key"), ta_key.as_bytes(), |p, c| {
-            write_service_shared_file(p, c)
-        }),
+        (data_dir.join("ta.key"), ta_key.as_bytes(), 0o640),
     ];
     let staged = |path: &Path| {
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push(".new");
         path.with_file_name(name)
     };
-    let remove_staged = |paths: &[std::path::PathBuf]| {
-        for path in paths {
+    let remove_staged = |paths: &[(std::path::PathBuf, &[u8], u32)]| {
+        for (path, _, _) in paths {
             let _ = fs::remove_file(staged(path));
         }
     };
-    let mut written = Vec::new();
-    for (path, content, write) in &files {
-        if let Err(e) = write(&staged(path), content) {
-            remove_staged(&written);
-            let in_place = e.kind() == std::io::ErrorKind::PermissionDenied
-                && files.iter().all(|(path, _, _)| path.is_file());
-            if !in_place {
-                return Err(e.into());
-            }
-            for (path, content, write) in &files {
-                write(path, content)?;
-            }
-            return Ok((ca, ta_key));
+    for (i, (path, content, mode)) in files.iter().enumerate() {
+        if let Err(e) = write_file_atomically(&staged(path), content, *mode, Some(path), true) {
+            remove_staged(&files[..i]);
+            return Err(e.into());
         }
-        written.push(path.clone());
     }
     for (i, (path, _, _)) in files.iter().enumerate() {
         if let Err(e) = fs::rename(staged(path), path) {
-            remove_staged(&written[i..]);
+            remove_staged(&files[i..]);
             return Err(e.into());
         }
     }
@@ -643,36 +631,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_pki_whose_directories_take_no_new_files_is_rewritten_in_place() {
-        use std::os::unix::fs::PermissionsExt;
+    fn a_staged_file_takes_the_owner_of_the_file_it_replaces() {
+        use std::os::unix::fs::MetadataExt;
         let dir = tempdir().unwrap();
-        let data = dir.path().join("data");
-        let ca_dir = dir.path().join("ca");
-        std::fs::create_dir(&ca_dir).unwrap();
-        let ca_key = ca_dir.join("ca.key");
-        initialize_pki_with_ca_key(&data, &ca_key, "vpn.example.com", "Org").unwrap();
-        let old_key = std::fs::read(&ca_key).unwrap();
-        let lock = |mode| {
-            for d in [&data, &ca_dir] {
-                std::fs::set_permissions(d, std::fs::Permissions::from_mode(mode)).unwrap();
-            }
-        };
-        lock(0o500);
-        if std::fs::write(data.join("probe"), "").is_ok() {
-            lock(0o700);
-            return; // root writes anywhere
-        }
-        let result = initialize_pki_with_ca_key(&data, &ca_key, "vpn.example.com", "Org");
-        lock(0o700);
-        let (ca, _) = result.unwrap();
-        assert_ne!(std::fs::read(&ca_key).unwrap(), old_key);
+        let ino = |m: Option<std::fs::Metadata>| m.map(|m| m.ino());
+        let key = dir.path().join("ca.key");
+        // Nothing to replace: the directory's owner
         assert_eq!(
-            std::fs::read_to_string(&ca_key).unwrap(),
-            *ca.private_key_pem()
+            ino(owner_of(&key, dir.path())),
+            ino(std::fs::metadata(dir.path()).ok())
         );
+        std::fs::write(&key, "old").unwrap();
         assert_eq!(
-            std::fs::read_to_string(data.join("ca.crt")).unwrap(),
-            ca.certificate_pem()
+            ino(owner_of(&key, dir.path())),
+            ino(std::fs::metadata(&key).ok())
+        );
+        // Never a symlink's target
+        let link = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&key, &link).unwrap();
+        assert_eq!(
+            ino(owner_of(&link, dir.path())),
+            ino(std::fs::metadata(dir.path()).ok())
         );
     }
 

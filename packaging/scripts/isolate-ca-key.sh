@@ -16,7 +16,8 @@
 #                                           /etc/corevpn/NAME/config.toml
 #                                           (corevpn-server@NAME) into
 #                                           /var/lib/corevpn-ca/NAME
-#        isolate-ca-key CONFIG [CA_DIR]     one config
+#        isolate-ca-key CONFIG [CA_DIR [INHERITED_KEY]]
+#                                           one config
 
 set -u
 
@@ -87,10 +88,13 @@ set_ca_key() {
     rm -f "${tmp}"
 }
 
-# isolate CONFIG CA_DIR
+# isolate CONFIG CA_DIR [INHERITED_KEY]: INHERITED_KEY, the main config's
+# key, named by an instance config (e.g. one copied from the example) is
+# not that instance's own
 isolate() {
     config="$1"
     ca_dir="$2"
+    inherited="${3:-}"
     new_key="${ca_dir}/ca.key"
 
     if [ ! -f "${config}" ]; then
@@ -110,6 +114,14 @@ isolate() {
 
     old_key="${data_dir}/ca.key"
     named="$(toml_value "${config}" security ca_key)"
+    case "${named}" in
+        "" | /*) ;;
+        # relative to the data directory
+        *) named="${data_dir}/${named}" ;;
+    esac
+    if [ -n "${inherited}" ] && [ "${named}" = "${inherited}" ]; then
+        named=""
+    fi
     if [ -n "${named}" ] && [ "${named}" != "${new_key}" ]; then
         # The admin's own location: theirs to manage
         if [ "${named}" != "${old_key}" ] && { [ -e "${old_key}" ] || [ -L "${old_key}" ]; }; then
@@ -148,7 +160,7 @@ isolate() {
 }
 
 if [ "$#" -gt 0 ]; then
-    isolate "$1" "${2:-${CA_ROOT}}"
+    isolate "$1" "${2:-${CA_ROOT}}" "${3:-}"
     exit $?
 fi
 
@@ -161,7 +173,7 @@ isolate /etc/corevpn/config.toml "${CA_ROOT}" || status=1
 for config in /etc/corevpn/*/config.toml; do
     if [ -f "${config}" ]; then
         name="$(basename "$(dirname "${config}")")"
-        isolate "${config}" "${CA_ROOT}/${name}" || status=1
+        isolate "${config}" "${CA_ROOT}/${name}" "${CA_ROOT}/ca.key" || status=1
     fi
 done
 exit "${status}"
