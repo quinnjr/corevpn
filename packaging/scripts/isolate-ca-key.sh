@@ -342,13 +342,45 @@ set_env() {
         return 1
     done
     sync
+    # (each original kept beside it until all are renamed: one failed
+    # rename puts back those already done, so none names the new place)
     for w in ${written}; do
-        if ! mv -f "${w}.corevpn-tmp" "${w}"; then
+        if ! cp -p "${w}" "${w}.corevpn-orig"; then
+            for k in ${written}; do
+                unlink "${k}.corevpn-orig" 2>/dev/null
+                unlink "${k}.corevpn-tmp" 2>/dev/null
+            done
             IFS="${old_ifs}"
             set +f
-            warn "could not rename ${w}.corevpn-tmp over ${w}: move it yourself"
+            warn "could not keep a copy of ${w} (all left as they were)"
             return 1
         fi
+    done
+    done_renames=""
+    for w in ${written}; do
+        if ! mv -f "${w}.corevpn-tmp" "${w}"; then
+            unrestored=""
+            for d in ${done_renames}; do
+                mv -f "${d}.corevpn-orig" "${d}" || unrestored="${unrestored} ${d}"
+            done
+            for k in ${written}; do
+                unlink "${k}.corevpn-orig" 2>/dev/null
+                unlink "${k}.corevpn-tmp" 2>/dev/null
+            done
+            IFS="${old_ifs}"
+            set +f
+            if [ -n "${unrestored}" ]; then
+                warn "could not rename over ${w}, nor put back${unrestored}: they name" \
+                     "$2 for $1; set it back yourself"
+            else
+                warn "could not rename over ${w} (all left as they were)"
+            fi
+            return 1
+        fi
+        done_renames="${done_renames}${w}${nl}"
+    done
+    for w in ${written}; do
+        unlink "${w}.corevpn-orig"
     done
     IFS="${old_ifs}"
     set +f
@@ -491,6 +523,8 @@ tls_auth_off() {
     ' "$1"
 }
 
+# (read with a timeout: a FIFO the server's user swapped in for the file
+# must not hang a package upgrade)
 # ta_key_malformed CONFIG DATA_DIR: whether, with tls-auth on, ta.key is
 # UTF-8 text that is not blank and not a whole static key, which the
 # server refuses (as parse_static_key reads it: through a link, as the
@@ -500,8 +534,8 @@ tls_auth_off() {
 ta_key_malformed() {
     [ -f "$2/ta.key" ] && ! tls_auth_off "$1" \
         && [ "$(stat -L -c %s "$2/ta.key")" -le 65536 ] \
-        && as_user "$(server_user_of "$1")" 'cat -- "$0"' "$2/ta.key" 2>/dev/null \
-            | od -An -v -tu1 | awk '
+        && as_user "$(server_user_of "$1")" 'timeout 10 cat -- "$0" </dev/null' "$2/ta.key" \
+            2>/dev/null | od -An -v -tu1 | awk '
             # (UTF-8, as read_to_string takes it)
             { for (i = 1; i <= NF; i++) {
                 b = $i + 0
@@ -515,7 +549,8 @@ ta_key_malformed() {
             } }
             END { exit (bad || need) ? 1 : 0 }
         ' \
-        && ! as_user "$(server_user_of "$1")" 'cat -- "$0"' "$2/ta.key" 2>/dev/null | awk '
+        && ! as_user "$(server_user_of "$1")" 'timeout 10 cat -- "$0" </dev/null' "$2/ta.key" \
+            2>/dev/null | awk '
             BEGIN { state = 0; bytes = 0; blank = 1; bad = 0 }
             {
                 l = $0
@@ -677,7 +712,8 @@ main_list_held() {
             COREVPN_REVOCATION_LIST)"
         if { [ "${held_dir}" -ef "$1" ] || [ "${held_dir}" = "$1" ] \
             || [ "$(as_under "$1" "${held_list}")" = "$(as_under "$1" "$2")" ]; } \
-            && ta_key_unreadable "${held_config}" "${held_dir}"; then
+            && { ta_key_malformed "${held_config}" "${held_dir}" \
+                || ta_key_unreadable "${held_config}" "${held_dir}"; }; then
             unit_of "${held_config}"
             return 0
         fi
@@ -1204,9 +1240,10 @@ isolate() {
     # first: the server's user is in it, so may. One only root owns is
     # never chowned here: the server's user could have put a hard link to
     # any root file at that name)
+    # (compared by uid: COREVPN_USER may be a name or a number)
     run_as="$(server_user_of "${config}")"
     if [ -f "${data_dir}/ta.key" ] && [ ! -L "${data_dir}/ta.key" ] \
-        && [ "$(stat -c %U "${data_dir}/ta.key")" = "${run_as}" ]; then
+        && [ "$(stat -c %u "${data_dir}/ta.key")" = "$(id -u "${run_as}" 2>/dev/null)" ]; then
         as_user "${run_as}" 'chgrp "$1" "$0" && chmod g+r "$0"' \
             "${data_dir}/ta.key" "${GROUP}" \
             || warn "could not make ${data_dir}/ta.key readable by the ${GROUP} group"
@@ -1606,6 +1643,13 @@ for config in /etc/corevpn/*/config.toml; do
                              "server's data directory, which the web UI cannot write:" \
                              "move it (e.g. to ${REV_ROOT}/${name}/revoked-clients.json)" \
                              "and update the config"
+                    elif [ "${at}" != "${MAIN_NEW_LIST:-}" ] && [ ! -e "${at}" ] \
+                        && [ ! -L "${at}" ]; then
+                        # (the main list moved, in this run or an earlier one)
+                        warn "${config} reads the revocation list ${at}, which is no" \
+                             "longer there: the main one is ${MAIN_NEW_LIST:-}; name it" \
+                             "there (in its config or environment file), and restart" \
+                             "$(unit_of "${config}")"
                     fi
                     ;;
             esac

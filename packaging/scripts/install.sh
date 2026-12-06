@@ -106,17 +106,7 @@ if [[ ! -f "${CONFIG_DIR}/environment" ]]; then
         "${CONFIG_DIR}/environment"
 fi
 
-# Keep the CA private key where only the web UI's user can open it, out of
-# the VPN server's reach, for the main config and each instance (moves a
-# key from an older install; idempotent)
 install -D -m 0755 "${PROJECT_ROOT}/packaging/scripts/isolate-ca-key.sh" "${PREFIX}/lib/corevpn/isolate-ca-key"
-"${PREFIX}/lib/corevpn/isolate-ca-key" || true
-if [[ "${INSTALL_SYSTEMD}" != "true" && "${INSTALL_OPENRC}" != "true" ]]; then
-    # (no units installed here, which restart them below)
-    echo "If CoreVPN is running, restart its server(s) and web UI now: the CA key"
-    echo "and revocation list may have moved, and a running server would keep"
-    echo "watching the list's old place"
-fi
 
 # Install systemd units
 if [[ "${INSTALL_SYSTEMD}" == "true" ]]; then
@@ -135,12 +125,6 @@ if [[ "${INSTALL_SYSTEMD}" == "true" ]]; then
     fi
 
     systemctl daemon-reload
-    # Running services restart with the new units: the web UI as its own
-    # user (it alone reads the moved CA key), the servers to follow the
-    # revocation list's new place
-    # (not a server that cannot read its ta.key: it would not start again;
-    # isolate-ca-key said how to fix it)
-    "${PREFIX}/lib/corevpn/isolate-ca-key" --restart-running || true
     echo "  Installed: corevpn-server.service"
     echo "  Installed: corevpn-server@.service"
     echo "  Installed: corevpn-web.service"
@@ -168,12 +152,26 @@ if [[ "${INSTALL_OPENRC}" == "true" ]]; then
             /etc/init.d/corevpn-server /etc/init.d/corevpn-web
     fi
 
-    # Running services restart with the new scripts: the web UI as its own
-    # user (it alone reads the moved CA key), the server to follow the
-    # revocation list's new place
-    "${PREFIX}/lib/corevpn/isolate-ca-key" --restart-running || true
     echo "  Installed: /etc/init.d/corevpn-server"
     echo "  Installed: /etc/init.d/corevpn-web"
+fi
+
+# Keep the CA private key where only the web UI's user can open it, out of
+# the VPN server's reach, for the main config and each instance (moves a
+# key from an older install; idempotent). Run once the units and scripts
+# above are in place, so a web UI it pauses comes back with the new one.
+"${PREFIX}/lib/corevpn/isolate-ca-key" || true
+if [[ "${INSTALL_SYSTEMD}" == "true" || "${INSTALL_OPENRC}" == "true" ]]; then
+    # Running services restart with the new units or scripts: the web UI as
+    # its own user (it alone reads the moved CA key), the servers to follow
+    # the revocation list's new place
+    # (not a server that cannot read its ta.key: it would not start again;
+    # isolate-ca-key said how to fix it)
+    "${PREFIX}/lib/corevpn/isolate-ca-key" --restart-running || true
+else
+    echo "If CoreVPN is running, restart its server(s) and web UI now: the CA key"
+    echo "and revocation list may have moved, and a running server would keep"
+    echo "watching the list's old place"
 fi
 
 # Ensure TUN device
