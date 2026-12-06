@@ -1422,13 +1422,16 @@ mod tests {
         assert!(!data.exists(), "nothing made");
         // (also through `..`, or a linked directory)
         std::fs::create_dir_all(data.join("keys")).unwrap();
-        let up = data.join("keys/../ta.key");
-        assert!(initialize_pki_with_ca_key(&data, &up, "vpn.example.com", "Org").is_err());
+        let refused =
+            |key: &Path| match initialize_pki_with_ca_key(&data, key, "vpn.example.com", "Org") {
+                Err(e) => e.to_string().contains("another PKI file"),
+                Ok(_) => false,
+            };
+        assert!(refused(&data.join("keys/../ta.key")));
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&data, data.join("here")).unwrap();
-            let linked = data.join("here/ca.crt");
-            assert!(initialize_pki_with_ca_key(&data, &linked, "vpn.example.com", "Org").is_err());
+            assert!(refused(&data.join("here/ca.crt")));
         }
     }
 
