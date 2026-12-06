@@ -30,10 +30,9 @@ struct PkiLocations {
 
 /// Whether `key` is the revocation list `list` or its lock file
 fn key_is_list(key: &Path, list: &Path) -> bool {
-    let mut lock = list.as_os_str().to_owned();
-    lock.push(".lock");
-    corevpn_config::server::same_place(key, list)
-        || corevpn_config::server::same_place(key, Path::new(&lock))
+    // (named as RevocationList names it)
+    let lock = list.with_extension("json.lock");
+    corevpn_config::server::same_place(key, list) || corevpn_config::server::same_place(key, &lock)
 }
 
 /// Whether `key` is in `data_dir`, both resolved (a relative or linked
@@ -773,6 +772,11 @@ mod tests {
             list
         ));
         assert!(!key_is_list(Path::new("/var/lib/corevpn-ca/ca.key"), list));
+        // (a list without the .json extension gets one on its lock)
+        assert!(key_is_list(
+            Path::new("/var/lib/corevpn-revocation/revoked.json.lock"),
+            Path::new("/var/lib/corevpn-revocation/revoked")
+        ));
     }
 
     #[test]

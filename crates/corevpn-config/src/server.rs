@@ -122,6 +122,13 @@ fn exports(text: &str, var: &str) -> bool {
     })
 }
 
+/// Whether a config's text has nothing but blanks and comments
+fn is_blank_config(text: &str) -> bool {
+    text.lines()
+        .map(str::trim)
+        .all(|line| line.is_empty() || line.starts_with('#'))
+}
+
 /// Whether two paths name one place, each resolved as the kernel opens it
 /// (from the current directory if relative)
 pub fn same_place(a: &Path, b: &Path) -> bool {
@@ -1365,8 +1372,8 @@ impl ServerConfig {
         path: &Path,
         data_dir: &Path,
     ) -> std::result::Result<Option<PathBuf>, String> {
-        // (no config, or an invalid one, e.g. an example, counts as none;
-        // one that cannot be read may name a place: an error)
+        // (no config counts as none; one that cannot be read may name a
+        // place: an error)
         let content = match std::fs::read_to_string(path) {
             Ok(content) => content,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1378,8 +1385,18 @@ impl ServerConfig {
                 ) + &format!(" ({e})"));
             }
         };
-        let Ok(value) = toml::from_str::<toml::Value>(&content) else {
-            return Ok(None);
+        let value = match toml::from_str::<toml::Value>(&content) {
+            Ok(value) => value,
+            // (one with nothing but comments is no config; any other may
+            // name a place, which a typo elsewhere must not hide)
+            Err(_) if is_blank_config(&content) => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "{} is not valid TOML ({e}), and may say where the CA key or \
+                     revocation list goes: fix it, then run setup again",
+                    path.display()
+                ));
+            }
         };
         let Some(list) = value
             .get("security")
@@ -1432,14 +1449,14 @@ impl ServerConfig {
     /// apart for another data directory is an error: replacing it would lose
     /// that CA, and the default would put the new key in the server's reach,
     /// so the caller must say where it goes (`COREVPN_CA_KEY`). A missing or
-    /// invalid config (e.g. an example) counts as none; an unreadable one is
-    /// an error.
+    /// empty config counts as none; an unreadable or invalid one is an
+    /// error.
     pub fn ca_key_for_new_pki(
         path: &Path,
         data_dir: &Path,
     ) -> std::result::Result<Option<PathBuf>, String> {
-        // (no config, or an invalid one, e.g. an example, counts as none;
-        // one that cannot be read may name a place: an error)
+        // (no config counts as none; one that cannot be read may name a
+        // place: an error)
         let content = match std::fs::read_to_string(path) {
             Ok(content) => content,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1451,8 +1468,18 @@ impl ServerConfig {
                 ) + &format!(" ({e})"));
             }
         };
-        let Ok(value) = toml::from_str::<toml::Value>(&content) else {
-            return Ok(None);
+        let value = match toml::from_str::<toml::Value>(&content) {
+            Ok(value) => value,
+            // (one with nothing but comments is no config; any other may
+            // name a place, which a typo elsewhere must not hide)
+            Err(_) if is_blank_config(&content) => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "{} is not valid TOML ({e}), and may say where the CA key or \
+                     revocation list goes: fix it, then run setup again",
+                    path.display()
+                ));
+            }
         };
         let Some(key) = value
             .get("security")
@@ -1575,7 +1602,11 @@ mod tests {
             Ok(None),
             "absent"
         );
-        assert_eq!(read("not toml [", data), Ok(None), "invalid");
+        assert!(
+            read("not toml [", data).is_err(),
+            "invalid: may hide a setting"
+        );
+        assert_eq!(read("# nothing yet\n\n", data), Ok(None), "only comments");
         // (one that cannot be read may name a place: an error, for both)
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();

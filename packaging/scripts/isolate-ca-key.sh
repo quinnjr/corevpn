@@ -488,7 +488,7 @@ start_enabled() {
 # that list, which then stays where it is
 main_list_held() {
     for held_config in /etc/corevpn/*/config.toml; do
-        if [ ! -f "${held_config}" ]; then
+        if [ ! -f "${held_config}" ] || table_elsewhere "${held_config}" server; then
             continue
         fi
         held_dir="$(data_dir_of "${held_config}")"
@@ -701,12 +701,30 @@ toml_value() {
 # table (`security.x = ...` or `security = { ... }`), which this script
 # neither reads nor can add to without breaking the config
 security_elsewhere() {
-    awk '
+    table_elsewhere "$1" security
+}
+
+# table_elsewhere CONFIG TABLE: whether CONFIG writes TABLE other than as a
+# [TABLE] table (`TABLE.x = ...` or `TABLE = { ... }`)
+table_elsewhere() {
+    awk -v t="$2" '
         { sub(/\r$/, "") }
         /^[[:space:]]*\[/ { in_root = 0; next }
-        in_root && /^[[:space:]]*"?security"?[[:space:]]*[.=]/ { found = 1; exit }
+        in_root && $0 ~ ("^[[:space:]]*\"?" t "\"?[[:space:]]*[.=]") { found = 1; exit }
         END { exit !found }
     ' in_root=1 "$1"
+}
+
+# server_unclear CONFIG: whether CONFIG sets its server settings (its data
+# directory) in a form this script cannot read: then warned about
+server_unclear() {
+    if [ -f "$1" ] && table_elsewhere "$1" server; then
+        warn "skipping $1: it writes server settings as dotted keys or an inline" \
+             "table, so its data directory cannot be read here; use a [server]" \
+             "table, then run $0 again"
+        return 0
+    fi
+    return 1
 }
 
 # Set NAME in [security] of CONFIG to the path VALUE: replace an existing
@@ -996,9 +1014,10 @@ isolate() {
     # first: the server's user is in it, so may. One only root owns is
     # never chowned here: the server's user could have put a hard link to
     # any root file at that name)
+    run_as="$(server_user_of "${config}")"
     if [ -f "${data_dir}/ta.key" ] && [ ! -L "${data_dir}/ta.key" ] \
-        && [ "$(stat -c %U "${data_dir}/ta.key")" = "${SERVER_USER}" ]; then
-        as_user "${SERVER_USER}" 'chgrp "$1" "$0" && chmod g+r "$0"' \
+        && [ "$(stat -c %U "${data_dir}/ta.key")" = "${run_as}" ]; then
+        as_user "${run_as}" 'chgrp "$1" "$0" && chmod g+r "$0"' \
             "${data_dir}/ta.key" "${GROUP}" \
             || warn "could not make ${data_dir}/ta.key readable by the ${GROUP} group"
     fi
@@ -1225,6 +1244,9 @@ if [ "$#" -gt 0 ]; then
         warn "${config_arg}: no such config"
         exit 1
     fi
+    if server_unclear "${config_arg}"; then
+        exit 1
+    fi
     # (the main config by any name, e.g. through a linked /etc/corevpn)
     if [ "${config_arg}" -ef /etc/corevpn/config.toml ]; then
         config_arg=/etc/corevpn/config.toml
@@ -1271,6 +1293,11 @@ fi
 status=0
 # (a run over every config says afresh which servers are held)
 rm -f "${HOLD}"
+# (the main data directory, which every instance is compared with, must be
+# readable: else nothing is done)
+if server_unclear /etc/corevpn/config.toml; then
+    exit 1
+fi
 main_data_dir=/var/lib/corevpn
 if [ -f /etc/corevpn/config.toml ]; then
     main_data_dir="$(data_dir_of /etc/corevpn/config.toml)"
@@ -1301,6 +1328,10 @@ if [ -f /etc/corevpn/config.toml ]; then
     main_key="${MAIN_NEW_KEY}"
 fi
 for config in /etc/corevpn/*/config.toml; do
+    if [ -f "${config}" ] && server_unclear "${config}"; then
+        status=1
+        continue
+    fi
     if [ -f "${config}" ]; then
         name="$(basename "$(dirname "${config}")")"
         data_dir="$(data_dir_of "${config}")"
