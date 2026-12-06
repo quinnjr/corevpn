@@ -16,8 +16,13 @@
 #                                           /etc/corevpn/NAME/config.toml
 #                                           (corevpn-server@NAME) into
 #                                           /var/lib/corevpn-ca/NAME
-#        isolate-ca-key CONFIG [CA_DIR [INHERITED_KEY]]
+#        isolate-ca-key CONFIG [CA_DIR [REV_DIR [INHERITED_KEY [MAIN_CA_CERT]]]]
 #                                           one config
+#
+# A COREVPN_CA_KEY or COREVPN_REVOCATION_LIST in the config's environment
+# file (which the units load, and which wins over the config) is the
+# admin's: that item is left alone, with a warning if it is in the data
+# directory.
 
 set -u
 
@@ -29,6 +34,51 @@ GROUP=corevpn
 
 warn() {
     echo "corevpn: $*" >&2
+}
+
+# The value of VAR in environment file FILE (the last assignment, quotes
+# removed), or nothing
+env_value() {
+    if [ ! -f "$1" ]; then
+        return 0
+    fi
+    awk -v var="$2" '
+        { sub(/\r$/, "") }
+        $0 ~ ("^[[:space:]]*(export[[:space:]]+)?" var "=") {
+            v = $0
+            sub(/^[^=]*=/, "", v)
+            if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) { v = substr(v, 2, length(v) - 2) }
+            last = v
+        }
+        END { if (last != "") { print last } }
+    ' "$1"
+}
+
+# Whether the environment file ENV of a config with data directory DATA_DIR
+# sets VAR; warns if it names a path in DATA_DIR (which the move leaves)
+env_overrides() {
+    value="$(env_value "$1" "$3")"
+    if [ -z "${value}" ]; then
+        return 1
+    fi
+    case "${value}" in
+        "$2"/* | [!/]*)
+            warn "$1 sets $3=${value}, in the VPN server's data directory:" \
+                 "move it (e.g. under ${CA_ROOT} or ${REV_ROOT}) and update $1"
+            ;;
+    esac
+    return 0
+}
+
+# The path named by [security] KEY of CONFIG (relative to DATA_DIR), or
+# DATA_DIR/DEFAULT if unset
+resolved() {
+    v="$(toml_value "$1" security "$3")"
+    case "${v}" in
+        "") echo "$2/$4" ;;
+        /*) echo "${v}" ;;
+        *) echo "$2/${v}" ;;
+    esac
 }
 
 # The value of KEY in TOML table SECTION of file CONFIG (a basic or literal
@@ -105,16 +155,21 @@ set_security() {
 # where the server can no longer change it) and give it to the web UI's
 # user with MODE. Refuses (and keeps it as TO.rejected) anything else.
 take_file() {
-    # (checked before the move too: across filesystems mv copies, and the
-    # copy would hide another link to the original)
-    if [ ! -L "$1" ] && [ -f "$1" ] && [ "$(stat -c %h "$1")" != 1 ]; then
-        warn "$1 has other hard links, which would stay in reach: not moved"
+    # A link or other non-plain file (e.g. an admin's link to shared
+    # storage) is left where it is: moving it would leave the config naming
+    # nothing. Hard links are refused before the move too: across
+    # filesystems mv copies, and the copy would hide another link.
+    if [ -L "$1" ] || [ ! -f "$1" ] || [ "$(stat -c %h "$1")" != 1 ]; then
+        warn "$1 is not a plain file with one link: left in place, where the VPN" \
+             "server can reach it; move its contents to $2 yourself and run $0 again"
         return 1
     fi
     mv -f "$1" "$2" || return 1
+    # (checked again where the server can no longer change it: if it was
+    # swapped meanwhile, it goes back, and nothing names the new place)
     if [ -L "$2" ] || [ ! -f "$2" ] || [ "$(stat -c %h "$2")" != 1 ]; then
-        mv -f "$2" "$2.rejected"
-        warn "$1 was not a plain file; kept as $2.rejected"
+        mv -f "$2" "$1"
+        warn "$1 changed while being moved: left in place; run $0 again"
         return 1
     fi
     chown "${WEB_USER}:${GROUP}" "$2"
@@ -126,6 +181,15 @@ take_file() {
 # the server (group corevpn) reads, instead of the server's data directory
 # (which then need not be writable by the group)
 isolate_revocations() {
+    if env_overrides "$(dirname "$1")/environment" "$2" COREVPN_REVOCATION_LIST; then
+        return 0
+    fi
+    # The main config's list, moved already: followed
+    if [ -n "${MAIN_OLD_LIST:-}" ] && [ "${MAIN_OLD_LIST}" != "${MAIN_NEW_LIST}" ] \
+        && [ "$(resolved "$1" "$2" revocation_list revoked-clients.json)" = "${MAIN_OLD_LIST}" ]; then
+        set_security "$1" revocation_list "${MAIN_NEW_LIST}"
+        return
+    fi
     old_list="$2/revoked-clients.json"
     named="$(toml_value "$1" security revocation_list)"
     case "${named}" in
@@ -203,6 +267,16 @@ isolate() {
 
     isolate_revocations "${config}" "${data_dir}" "${rev_dir}" || status=1
 
+    if env_overrides "$(dirname "${config}")/environment" "${data_dir}" COREVPN_CA_KEY; then
+        return 0
+    fi
+    # The main config's key, moved already: followed
+    if [ -n "${MAIN_OLD_KEY:-}" ] && [ "${MAIN_OLD_KEY}" != "${MAIN_NEW_KEY}" ] \
+        && [ "$(resolved "${config}" "${data_dir}" ca_key ca.key)" = "${MAIN_OLD_KEY}" ]; then
+        set_security "${config}" ca_key "${MAIN_NEW_KEY}"
+        return
+    fi
+
     old_key="${data_dir}/ca.key"
     named="$(toml_value "${config}" security ca_key)"
     case "${named}" in
@@ -269,12 +343,22 @@ chown "${WEB_USER}:${GROUP}" "${REV_ROOT}"
 chmod 0750 "${REV_ROOT}"
 
 status=0
-isolate /etc/corevpn/config.toml "${CA_ROOT}" "${REV_ROOT}" || status=1
 main_data_dir=/var/lib/corevpn
-main_key="${CA_ROOT}/ca.key"
 if [ -f /etc/corevpn/config.toml ]; then
     main_data_dir="$(toml_value /etc/corevpn/config.toml server data_dir)"
     main_data_dir="${main_data_dir:-/var/lib/corevpn}"
+    # Where the main config's key and list were and are: an instance
+    # naming the old place (or sharing the data directory) follows them
+    old_main_key="$(resolved /etc/corevpn/config.toml "${main_data_dir}" ca_key ca.key)"
+    old_main_list="$(resolved /etc/corevpn/config.toml "${main_data_dir}" revocation_list revoked-clients.json)"
+fi
+isolate /etc/corevpn/config.toml "${CA_ROOT}" "${REV_ROOT}" || status=1
+main_key="${CA_ROOT}/ca.key"
+if [ -f /etc/corevpn/config.toml ]; then
+    MAIN_OLD_KEY="${old_main_key}"
+    MAIN_NEW_KEY="$(resolved /etc/corevpn/config.toml "${main_data_dir}" ca_key ca.key)"
+    MAIN_OLD_LIST="${old_main_list}"
+    MAIN_NEW_LIST="$(resolved /etc/corevpn/config.toml "${main_data_dir}" revocation_list revoked-clients.json)"
     # The main config's own key, which an instance config copied from it names
     main_key="$(toml_value /etc/corevpn/config.toml security ca_key)"
     case "${main_key}" in
@@ -289,6 +373,22 @@ for config in /etc/corevpn/*/config.toml; do
         data_dir="$(toml_value "${config}" server data_dir)"
         if [ "${data_dir:-/var/lib/corevpn}" = "${main_data_dir}" ]; then
             # The main data directory (handled above): nothing of its own
+            # to move, but it follows the main key and list, where it used
+            # them (an unset one is the moved default)
+            for item in "ca_key ca.key MAIN_OLD_KEY MAIN_NEW_KEY COREVPN_CA_KEY" \
+                "revocation_list revoked-clients.json MAIN_OLD_LIST MAIN_NEW_LIST COREVPN_REVOCATION_LIST"; do
+                set -- ${item}
+                eval "old=\${$3:-} new=\${$4:-}"
+                # (also the default place, emptied by an earlier run, for an
+                # instance added since)
+                at="$(resolved "${config}" "${main_data_dir}" "$1" "$2")"
+                if [ -n "${new}" ] && [ "${at}" != "${new}" ] \
+                    && { [ "${at}" = "${old}" ] || { [ "${at}" = "${main_data_dir}/$2" ] \
+                        && [ ! -e "${at}" ] && [ ! -L "${at}" ]; }; } \
+                    && ! env_overrides "$(dirname "${config}")/environment" "${main_data_dir}" "$5"; then
+                    set_security "${config}" "$1" "${new}" || status=1
+                fi
+            done
             continue
         fi
         isolate "${config}" "${CA_ROOT}/${name}" "${REV_ROOT}/${name}" "${main_key}" \

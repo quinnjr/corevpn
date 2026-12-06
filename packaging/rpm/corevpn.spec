@@ -118,6 +118,17 @@ fi
 # key from an older install; idempotent)
 /usr/lib/corevpn/isolate-ca-key || true
 
+# On upgrade, restart running services with the new units (the old
+# package's %postun, which runs instead of this one's, does not restart
+# the instances): the web UI still runs as the old user, which can no
+# longer read the moved CA key, and the servers still watch the revocation
+# list's old place
+if [ "$1" -ge 2 ] && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl try-restart corevpn-server.service 'corevpn-server@*.service' \
+        corevpn-web.service >/dev/null 2>&1 || true
+fi
+
 # Create environment file if missing
 if [ ! -f %{_sysconfdir}/corevpn/environment ]; then
     cp %{_sysconfdir}/corevpn/environment.example %{_sysconfdir}/corevpn/environment

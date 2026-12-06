@@ -54,13 +54,10 @@ post_upgrade() {
     systemd-tmpfiles --create
     isolate_ca_key
 
-    # Restart services if running
-    if systemctl is-active --quiet corevpn-server; then
-        systemctl restart corevpn-server
-    fi
-    if systemctl is-active --quiet corevpn-web; then
-        systemctl restart corevpn-web
-    fi
+    # Restart running services, the instances too: the servers follow the
+    # revocation list to its new place, the web UI runs as its own user
+    systemctl try-restart corevpn-server.service 'corevpn-server@*.service' \
+        corevpn-web.service 2>/dev/null || true
 
     echo "CoreVPN Server upgraded. Services restarted if they were running."
 }
