@@ -1,8 +1,8 @@
 #!/bin/sh
 
 # Set up directories with proper permissions
-# (not recursive: ca.key belongs to corevpn-web; the service puts it right)
-chown corevpn:corevpn /var/lib/corevpn /var/log/corevpn
+# (the CA key, once moved below, is corevpn-web's, under /var/lib/corevpn-ca)
+chown -R corevpn:corevpn /var/lib/corevpn /var/log/corevpn
 # The data directory group-writable: the web UI updates the revocation list
 chmod 770 /var/lib/corevpn
 chmod 750 /var/log/corevpn

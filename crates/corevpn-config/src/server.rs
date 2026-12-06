@@ -1097,15 +1097,46 @@ impl ServerConfig {
     /// A missing key is `None`; one that exists but cannot be read (e.g.
     /// not readable by the web UI's user) is an error, so no config is
     /// issued that its client could not connect with.
+    ///
+    /// The VPN server can write the data directory, and the web UI that
+    /// calls this can read the CA key, so the file is trusted for nothing
+    /// but a static key: it is opened without blocking (a FIFO cannot hang
+    /// it), must be a regular file (after links, as Kubernetes Secret files
+    /// are), must parse as an OpenVPN static key, and only that key,
+    /// re-formatted, is returned: a link to any other file (e.g. the CA key)
+    /// cannot carry its contents into a client config.
     pub fn client_ta_key(&self) -> std::io::Result<Option<String>> {
+        use std::io::Read;
         if !self.security.tls_auth {
             return Ok(None);
         }
-        match std::fs::read_to_string(self.ta_key_path()) {
-            Ok(key) => Ok(Some(key)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+        let path = self.ta_key_path();
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK);
         }
+        let file = match options.open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let invalid = |why: &str| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: {why}", path.display()),
+            )
+        };
+        if !file.metadata()?.is_file() {
+            return Err(invalid("not a regular file"));
+        }
+        let mut text = String::new();
+        file.take(64 * 1024).read_to_string(&mut text)?;
+        let key = corevpn_crypto::cert::parse_static_key(&text)
+            .map_err(|_| invalid("not an OpenVPN static key"))?;
+        Ok(Some(corevpn_crypto::cert::format_static_key(&key)))
     }
 
     /// Where `setup` should put the CA key of a new PKI in `data_dir`,

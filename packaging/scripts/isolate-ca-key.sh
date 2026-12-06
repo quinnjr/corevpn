@@ -58,8 +58,15 @@ toml_value() {
 # ca_key in [security], else add it after the [security] header, else add
 # the table.
 set_ca_key() {
+    case "$2" in
+        *\"* | *\\*)
+            warn "not naming $2 in $1: a quote or backslash in the path"
+            return 1
+            ;;
+    esac
     tmp="$1.corevpn-tmp"
-    awk -v line="ca_key = \"$2\"" '
+    # (through the environment: awk -v would interpret backslashes)
+    CA_KEY_LINE="ca_key = \"$2\"" awk '
         {
             raw[NR] = $0
             l = $0
@@ -75,6 +82,7 @@ set_ca_key() {
             }
         }
         END {
+            line = ENVIRON["CA_KEY_LINE"]
             for (i = 1; i <= NR; i++) {
                 if (i == keyline) { print line; continue }
                 print raw[i]
@@ -100,14 +108,21 @@ isolate() {
     if [ ! -f "${config}" ]; then
         return 0
     fi
+    case "${new_key}" in
+        *\"* | *\\*)
+            warn "skipping ${config}: a quote or backslash in ${new_key}"
+            return 1
+            ;;
+    esac
 
     data_dir="$(toml_value "${config}" server data_dir)"
     data_dir="${data_dir:-/var/lib/corevpn}"
 
-    # The web UI reads ta.key through the group. chmod runs as the server's
-    # user, who owns the file: a link planted in its directory can only
-    # lead to that user's own files.
-    if [ -f "${data_dir}/ta.key" ] && [ ! -L "${data_dir}/ta.key" ]; then
+    # The web UI reads ta.key through the group (only the corevpn group, as
+    # the server does). chmod runs as the server's user, who owns the file:
+    # a link planted in its directory can only lead to that user's own files.
+    if [ -f "${data_dir}/ta.key" ] && [ ! -L "${data_dir}/ta.key" ] \
+        && [ "$(stat -c %G "${data_dir}/ta.key")" = "${GROUP}" ]; then
         su -s /bin/sh -c 'chmod g+r "$0"' "${SERVER_USER}" "${data_dir}/ta.key" \
             || warn "could not make ${data_dir}/ta.key readable by the ${GROUP} group"
     fi
@@ -174,9 +189,17 @@ chmod 0700 "${CA_ROOT}"
 status=0
 isolate /etc/corevpn/config.toml "${CA_ROOT}" || status=1
 main_data_dir=/var/lib/corevpn
+main_key="${CA_ROOT}/ca.key"
 if [ -f /etc/corevpn/config.toml ]; then
     main_data_dir="$(toml_value /etc/corevpn/config.toml server data_dir)"
     main_data_dir="${main_data_dir:-/var/lib/corevpn}"
+    # The main config's own key, which an instance config copied from it names
+    main_key="$(toml_value /etc/corevpn/config.toml security ca_key)"
+    case "${main_key}" in
+        "") main_key="${CA_ROOT}/ca.key" ;;
+        /*) ;;
+        *) main_key="${main_data_dir}/${main_key}" ;;
+    esac
 fi
 for config in /etc/corevpn/*/config.toml; do
     if [ -f "${config}" ]; then
@@ -186,7 +209,7 @@ for config in /etc/corevpn/*/config.toml; do
             # The main data directory (handled above): nothing of its own
             continue
         fi
-        isolate "${config}" "${CA_ROOT}/${name}" "${CA_ROOT}/ca.key" || status=1
+        isolate "${config}" "${CA_ROOT}/${name}" "${main_key}" || status=1
     fi
 done
 exit "${status}"

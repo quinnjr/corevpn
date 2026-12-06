@@ -215,6 +215,9 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     let (_ca, _ta_key) =
         initialize_pki_with_ca_key(data_dir, &config.ca_key_path(), &public_host, "CoreVPN")
             .context("Failed to initialize PKI")?;
+    // Readable by the corevpn group at once (the packaged web UI's), not
+    // only once the server next starts
+    crate::server::share_ta_key(&data_dir.join("ta.key"), crate::server::service_group());
     println!("{}", CHECK);
 
     config.server.listen_addr =

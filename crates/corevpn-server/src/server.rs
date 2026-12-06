@@ -776,11 +776,7 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
         warn_if_ca_key_readable(&leftover);
     }
     if server.config.security.tls_auth {
-        let service_group = nix::unistd::Group::from_name("corevpn")
-            .ok()
-            .flatten()
-            .map(|g| g.gid.as_raw());
-        share_ta_key(&server.config.ta_key_path(), service_group);
+        share_ta_key(&server.config.ta_key_path(), service_group());
     }
 
     info!("Server ready, waiting for connections...");
@@ -3303,15 +3299,23 @@ fn warn_if_ca_key_readable(ca_key: &Path) -> bool {
     readable
 }
 
+/// The service group's id (`corevpn`), if the system has one
+pub(crate) fn service_group() -> Option<u32> {
+    nix::unistd::Group::from_name("corevpn")
+        .ok()
+        .flatten()
+        .map(|g| g.gid.as_raw())
+}
+
 /// Make the tls-auth key readable by its group when that is the service
 /// group (`corevpn`, which the packaged web UI's own user is in: it puts the
 /// key in client configs); every client holds this key anyway. Any other
 /// group (e.g. `users` on a source install) is not given it. Only a regular
-/// file this process owns is changed, through its descriptor (no symlink is
-/// followed); others (e.g. a read-only Kubernetes Secret) are left alone.
-/// Returns whether the key is now group-readable.
+/// file this process owns (or any, as root: `setup`) is changed, through its
+/// descriptor (no symlink is followed); others (e.g. a read-only Kubernetes
+/// Secret) are left alone. Returns whether the key is now group-readable.
 #[cfg(unix)]
-fn share_ta_key(ta_key: &Path, service_group: Option<u32>) -> bool {
+pub(crate) fn share_ta_key(ta_key: &Path, service_group: Option<u32>) -> bool {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let file = match std::fs::OpenOptions::new()
         .read(true)
@@ -3339,7 +3343,8 @@ fn share_ta_key(ta_key: &Path, service_group: Option<u32>) -> bool {
         debug!("Not sharing {}: its group is not corevpn", ta_key.display());
         return false;
     }
-    if meta.uid() != nix::unistd::geteuid().as_raw() {
+    let me = nix::unistd::geteuid();
+    if meta.uid() != me.as_raw() && !me.is_root() {
         debug!("Not sharing {}: not this process's file", ta_key.display());
         return false;
     }
@@ -3358,7 +3363,7 @@ fn share_ta_key(ta_key: &Path, service_group: Option<u32>) -> bool {
 }
 
 #[cfg(not(unix))]
-fn share_ta_key(_ta_key: &Path, _service_group: Option<u32>) -> bool {
+pub(crate) fn share_ta_key(_ta_key: &Path, _service_group: Option<u32>) -> bool {
     false
 }
 

@@ -50,12 +50,19 @@ Get password:
 {{- end }}
 
 === Generate Client Config ===
+{{- if .Values.web.enabled }}
 
 1. Access the web UI and use the "Generate Client" feature, or
 
 2. Run the CLI in the web pod (only it has the CA key):
    kubectl exec deploy/{{ include "corevpn.fullname" . }}-web -n {{ .Release.Namespace }} -- \
      corevpn-server client --user user@example.com --output /dev/stdout > user.ovpn
+{{- else }}
+
+The web UI is disabled, and the server pod has no CA key: issue client
+configs where the PKI was made, with the same config.toml:
+   corevpn-server client --config config.toml --user user@example.com
+{{- end }}
 
 === PKI Setup ===
 

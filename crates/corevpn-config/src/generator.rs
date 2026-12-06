@@ -237,26 +237,26 @@ impl GeneratedConfig {
 /// client config; a new file stays the writer's. See
 /// `write_file_atomically`.
 pub fn write_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o600, None, true)
+    write_file_atomically(path, content.as_ref(), 0o600, None, true, true)
 }
 
 /// Like [`write_private_file`], but never replaces an existing file
 /// ([`std::io::ErrorKind::AlreadyExists`]), even one created meanwhile
 pub fn write_new_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o600, None, false)
+    write_file_atomically(path, content.as_ref(), 0o600, None, false, true)
 }
 
 /// Like [`write_private_file`], for the service's own files in its data
 /// directory: a new file is given the directory's owner (the service user,
 /// also when `setup` runs as root), so the service can read its keys.
 pub fn write_service_private_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o600, Some(path), true)
+    write_file_atomically(path, content.as_ref(), 0o600, Some(path), true, true)
 }
 
 /// A world-readable service file (e.g. a certificate), owned like
 /// [`write_service_private_file`]'s.
 pub fn write_service_public_file(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-    write_file_atomically(path, content.as_ref(), 0o644, Some(path), true)
+    write_file_atomically(path, content.as_ref(), 0o644, Some(path), true, true)
 }
 
 /// Create `path` (never an existing file, nor through a symlink) with
@@ -324,13 +324,15 @@ fn owner_of(like: &Path, dir: &Path) -> Option<std::fs::Metadata> {
 ///
 /// Only a path that is itself a device, FIFO or socket (not a symlink to
 /// one), or names standard output/error or an inherited descriptor (e.g.
-/// `--output /dev/stdout`), is written through instead.
+/// `--output /dev/stdout`), is written through instead, unless
+/// `through_devices` is off (then it is replaced like any file).
 fn write_file_atomically(
     path: &Path,
     content: &[u8],
     mode: u32,
     owner_like: Option<&Path>,
     replace: bool,
+    through_devices: bool,
 ) -> std::io::Result<()> {
     use std::io::Write;
     #[cfg(unix)]
@@ -343,7 +345,7 @@ fn write_file_atomically(
     };
     #[cfg(not(unix))]
     let device = false;
-    if device || is_stream_path(path) {
+    if through_devices && (device || is_stream_path(path)) {
         // Appending: a reopened /dev/stdout has its own offset, so writing
         // from 0 would overwrite what the redirected file already holds
         // (`>>`); on a device or pipe it makes no difference
@@ -557,12 +559,12 @@ pub fn initialize_pki_with_ca_key(
     };
     for (i, (path, content, mode)) in files.iter().enumerate() {
         let stage = staged(path);
-        // A leftover at the staging name is removed first, and only a
-        // regular file is renamed into place (never a FIFO or device that
-        // was written through)
+        // Never written through a FIFO or device at the staging name (it is
+        // replaced like any file), a leftover is removed first, and only a
+        // regular file is renamed into place
         let _ = fs::remove_file(&stage);
-        let written =
-            write_file_atomically(&stage, content, *mode, Some(path), true).and_then(|()| {
+        let written = write_file_atomically(&stage, content, *mode, Some(path), true, false)
+            .and_then(|()| {
                 if fs::symlink_metadata(&stage)?.file_type().is_file() {
                     Ok(())
                 } else {
@@ -634,6 +636,21 @@ mod tests {
                 .is_file()
         );
         assert!(!fifo.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_replaced_not_written_through_when_devices_are_off() {
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("x.new");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return; // no mkfifo here
+        }
+        // (writing through it would block: nothing reads it)
+        write_file_atomically(&fifo, b"secret", 0o600, None, true, false).unwrap();
+        assert!(std::fs::symlink_metadata(&fifo).unwrap().is_file());
+        assert_eq!(std::fs::read(&fifo).unwrap(), b"secret");
     }
 
     #[test]
@@ -955,6 +972,18 @@ mod tests {
         // An unreadable key is an error, not a config without tls-auth
         std::fs::create_dir(config.ta_key_path()).unwrap();
         assert!(config.client_ta_key().is_err());
+        std::fs::remove_dir(config.ta_key_path()).unwrap();
+        // Only a static key comes out: never another file a link (or a
+        // replaced ta.key) points to, such as the CA's private key
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("ca.key"), config.ta_key_path()).unwrap();
+            assert!(config.client_ta_key().is_err());
+            std::fs::remove_file(config.ta_key_path()).unwrap();
+        }
+        let ta = corevpn_crypto::cert::format_static_key(&[7u8; 256]);
+        std::fs::write(config.ta_key_path(), format!("# comment\n{ta}")).unwrap();
+        assert_eq!(config.client_ta_key().unwrap(), Some(ta));
     }
 
     #[test]
