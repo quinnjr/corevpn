@@ -156,6 +156,7 @@ env_value() {
 # in the files (env_files) with set_env; 3: the services would get
 # different values (warned: nothing is moved, and the run fails).
 env_overrides() {
+    env_path=""
     file="$(dirname "$1")/environment"
     env_files="${file}"
     value="$(env_value "${file}" "$3")"
@@ -174,6 +175,15 @@ env_overrides() {
     if [ -z "${value}" ]; then
         return 1
     fi
+    # (shell syntax, e.g. `${DIR}/ca.key`, which the services' shell may
+    # expand: the admin's own setting, never read literally or rewritten)
+    case "${value}" in
+        *'$'* | *'`'* | *\\*)
+            warn "${file} sets $3 with shell syntax (${value}): left as it is;" \
+                 "make sure it names a place out of the VPN server's reach"
+            return 0
+            ;;
+    esac
     # (resolved as the services do: relative to the data directory)
     case "${value}" in
         /*) env_path="$(norm "${value}")" ;;
@@ -721,16 +731,9 @@ isolate() {
     # the server does). chmod runs as the server's user, who owns the file:
     # a link planted in its directory can only lead to that user's own files.
     # (one with another group, e.g. root's, is given the corevpn group
-    # first: the server's user is in it, so may; one only root owns, e.g.
-    # from an older root-run setup, in the server's own data directory, is
-    # first given to the server, which now refuses to start without it.
-    # chown -h from inside the real directory: never through a link)
-    if [ -f "${data_dir}/ta.key" ] && [ ! -L "${data_dir}/ta.key" ] \
-        && [ "$(stat -c %u "${data_dir}/ta.key")" = 0 ] \
-        && [ "$(stat -c %U "${data_dir}")" = "${SERVER_USER}" ]; then
-        in_dir "${data_dir}" chown -h "${SERVER_USER}:${GROUP}" ta.key \
-            || warn "could not give ${data_dir}/ta.key to ${SERVER_USER}"
-    fi
+    # first: the server's user is in it, so may. One only root owns is
+    # never chowned here: the server's user could have put a hard link to
+    # any root file at that name)
     if [ -f "${data_dir}/ta.key" ] && [ ! -L "${data_dir}/ta.key" ] \
         && [ "$(stat -c %U "${data_dir}/ta.key")" = "${SERVER_USER}" ]; then
         as_user "${SERVER_USER}" 'chgrp "$1" "$0" && chmod g+r "$0"' \
@@ -738,6 +741,11 @@ isolate() {
             || warn "could not make ${data_dir}/ta.key readable by the ${GROUP} group"
     fi
     if [ -e "${data_dir}/ta.key" ] \
+        && ! as_user "${SERVER_USER}" 'test -r "$0"' "${data_dir}/ta.key"; then
+        warn "the VPN server (${SERVER_USER}) cannot read ${data_dir}/ta.key, and" \
+             "now refuses to start without it: check it is the real key, then" \
+             "chown ${SERVER_USER}:${GROUP} ${data_dir}/ta.key; chmod 0640 ${data_dir}/ta.key"
+    elif [ -e "${data_dir}/ta.key" ] \
         && ! as_user "${WEB_USER}" 'test -r "$0"' "${data_dir}/ta.key"; then
         warn "the web UI (${WEB_USER}) cannot read ${data_dir}/ta.key: make it" \
              "${SERVER_USER}'s, group ${GROUP}, mode 0640 (until then it cannot" \
@@ -937,7 +945,28 @@ for config in /etc/corevpn/*/config.toml; do
     if [ -f "${config}" ]; then
         name="$(basename "$(dirname "${config}")")"
         data_dir="$(data_dir_of "${config}")"
-        if [ "${data_dir}" = "${main_data_dir}" ]; then
+        # An instance's environment file naming the main key's or list's
+        # old place follows them there (the environment wins over its
+        # config, so set_security alone would not do)
+        for item in "COREVPN_CA_KEY MAIN_OLD_KEY MAIN_NEW_KEY" \
+            "COREVPN_REVOCATION_LIST MAIN_OLD_LIST MAIN_NEW_LIST"; do
+            set -- ${item}
+            eval "old=\${$2:-} new=\${$3:-}"
+            env_files="$(dirname "${config}")/environment"
+            v="$(env_value "${env_files}" "$1")"
+            if [ -n "${v}" ] && [ -n "${new}" ] && [ "${old}" != "${new}" ]; then
+                case "${v}" in
+                    /*) v="$(norm "${v}")" ;;
+                    *) v="$(norm "${data_dir}/${v}")" ;;
+                esac
+                if [ "${v}" = "${old}" ]; then
+                    set_env "$1" "${new}" || status=1
+                fi
+            fi
+        done
+        # (only with a main config: without one, an instance using the
+        # default data directory is isolated like any other)
+        if [ -f /etc/corevpn/config.toml ] && [ "${data_dir}" = "${main_data_dir}" ]; then
             # The main data directory (handled above): nothing of its own
             # to move, but it follows the main key and list, where it used
             # them (an unset one is the moved default)
