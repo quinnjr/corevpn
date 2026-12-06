@@ -285,10 +285,41 @@ set_env() {
         fi
         tmp="${f}.corevpn-tmp"
         # (through the environment: awk -v would interpret backslashes)
-        if cp -p "${f}" "${tmp}" && VAR_NAME="$1" VAR_VALUE="$2" awk '
+        # (under OpenRC only the lines the shell takes as assignments, as
+        # env_value reads them: `VAR=x cmd` sets VAR for cmd alone, kept)
+        openrc=0
+        if [ -d /run/openrc ]; then
+            openrc=1
+        fi
+        if cp -p "${f}" "${tmp}" && VAR_NAME="$1" VAR_VALUE="$2" awk -v openrc="${openrc}" '
             {
                 l = $0
                 sub(/\r$/, "", l)
+            }
+            openrc == 1 && l ~ ("^[[:space:]]*(export[[:space:]]+)?" ENVIRON["VAR_NAME"] "[[:space:]]*=") {
+                keep = 0
+                if (l !~ ("^[[:space:]]*(export[[:space:]]+)?" ENVIRON["VAR_NAME"] "=")) { keep = 1 }
+                w = l
+                sub(/^[^=]*=/, "", w)
+                if (w ~ /^[[:space:]]/ && w !~ /^[[:space:]]*(#.*)?$/) { keep = 1 }
+                q = substr(w, 1, 1)
+                if (q == "\"" || q == "\047") {
+                    end = index(substr(w, 2), q)
+                    if (end > 0) {
+                        after = substr(w, end + 2)
+                        tail = after
+                        sub(/[[:space:]].*$/, "", tail)
+                        more = substr(after, length(tail) + 1)
+                        sub(/^[[:space:]]+/, "", more)
+                        if (more != "" && more !~ /^#/) { keep = 1 }
+                    }
+                } else if (w !~ /^[[:space:]]/) {
+                    v = w
+                    sub(/[[:space:]]+#.*$/, "", v)
+                    sub(/[[:space:]]+$/, "", v)
+                    if (v ~ /[[:space:]]/) { keep = 1 }
+                }
+                if (keep) { print; next }
             }
             l ~ ("^[[:space:]]*(export[[:space:]]+)?" ENVIRON["VAR_NAME"] "[[:space:]]*=") {
                 e = ""
@@ -839,8 +870,9 @@ set_security() {
 take_file() {
     # A link or other non-plain file (e.g. an admin's link to shared
     # storage) is left where it is: moving it would leave the config naming
-    # nothing. Hard links are refused before the move too: across
-    # filesystems mv copies, and the copy would hide another link.
+    # nothing. Hard links are refused before the move, and rechecked once
+    # staged, which a rename keeps (a copy would not: a file on another
+    # filesystem than the stage is refused below).
     if [ -L "$1" ] || [ ! -f "$1" ] || [ "$(stat -c %h "$1")" != 1 ]; then
         warn "$1 is not a plain file with one link: left in place, where the VPN" \
              "server can reach it; move its contents to $2 yourself and run $0 again"
@@ -853,6 +885,14 @@ take_file() {
     if ! in_dir "${from}" true; then
         warn "${from} is not a plain directory (a link?): $1 left in place;" \
              "move its contents to $2 yourself and run $0 again"
+        return 1
+    fi
+    # (across filesystems mv copies: the copy always has one link, so a
+    # file hard-linked in meanwhile would pass the recheck)
+    if [ "$(in_dir "${from}" stat -c %d -- "${name}")" != "$(stat -c %d "${STAGE_ROOT}")" ]; then
+        warn "$1 is on another filesystem than ${STAGE_ROOT}: left in place, where" \
+             "the VPN server can reach it; move its contents to $2 yourself and run" \
+             "$0 again"
         return 1
     fi
     stage="$(mktemp -d "${STAGE_ROOT}/.corevpn-isolate.XXXXXX")" || return 1
