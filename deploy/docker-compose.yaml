@@ -72,6 +72,9 @@ services:
       - RUST_LOG=info
       - COREVPN_ADMIN_PASSWORD=${COREVPN_ADMIN_PASSWORD:-changeme}
       - COREVPN_REVOCATION_LIST=/var/lib/corevpn-revocation/revoked-clients.json
+      # (not mounted here: `setup` in this container refuses rather than
+      # leave a new CA key in corevpn-data; run it in corevpn-web)
+      - COREVPN_CA_KEY=/var/lib/corevpn-ca/ca.key
 
     volumes:
       - ./config:/etc/corevpn:ro

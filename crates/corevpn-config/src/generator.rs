@@ -636,9 +636,10 @@ pub fn initialize_pki_with_ca_key(
     }
     // Every destination must take a rename (absent, or a regular file, not
     // e.g. a directory the server planted) before any is made
+    // (a link is replaced like a file: the rename takes the link's place)
     for (path, _, _) in &files {
         match fs::symlink_metadata(path) {
-            Ok(m) if !m.is_file() => {
+            Ok(m) if !m.is_file() && !m.file_type().is_symlink() => {
                 remove_staged(&files);
                 return Err(std::io::Error::other(format!(
                     "{} is not a regular file: nothing was replaced",
@@ -662,7 +663,7 @@ pub fn initialize_pki_with_ca_key(
     for (i, (path, _, _)) in files.iter().enumerate() {
         let _ = fs::remove_file(backup(path));
         existed[i] = fs::symlink_metadata(path).is_ok();
-        backed[i] = existed[i] && fs::hard_link(path, backup(path)).is_ok();
+        backed[i] = existed[i] && keep_copy(path, &backup(path)).is_ok();
         if existed[i] && !backed[i] {
             // (no way to put it back if a later rename failed)
             remove_staged(&files);
@@ -670,8 +671,8 @@ pub fn initialize_pki_with_ca_key(
                 let _ = fs::remove_file(backup(path));
             }
             return Err(std::io::Error::other(format!(
-                "could not keep a copy of {} while replacing it (no hard links \
-                 here, or {} is in the way): nothing was replaced",
+                "could not keep a copy of {} while replacing it ({} is in the \
+                 way?): nothing was replaced",
                 path.display(),
                 backup(path).display()
             ))
@@ -729,6 +730,57 @@ thread_local! {
     /// A file name whose rename into place fails, to test the rollback
     static FAIL_RENAME: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
+    /// Whether hard links fail, as on filesystems without them
+    static NO_HARD_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Keep a copy of `path` (a file or link) at `copy`, to put back: a hard
+/// link, else (no hard links here, e.g. vfat or some network mounts) a
+/// private copy with its mode and owner, or for a link the link itself
+fn keep_copy(path: &Path, copy: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    let linked = if NO_HARD_LINKS.get() {
+        Err(std::io::Error::other("no hard links"))
+    } else {
+        std::fs::hard_link(path, copy)
+    };
+    #[cfg(not(test))]
+    let linked = std::fs::hard_link(path, copy);
+    let Err(e) = linked else {
+        return Ok(());
+    };
+    if e.kind() == std::io::ErrorKind::AlreadyExists {
+        return Err(e);
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    if meta.file_type().is_symlink() {
+        return std::os::unix::fs::symlink(std::fs::read_link(path)?, copy);
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut out = options.open(copy)?;
+    let copied = (|| {
+        let mut from = std::fs::File::open(path)?;
+        std::io::copy(&mut from, &mut out)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // (not permitted unless root, which is when it matters)
+            let _ = std::os::unix::fs::fchown(&out, Some(meta.uid()), Some(meta.gid()));
+        }
+        out.set_permissions(meta.permissions())?;
+        out.sync_all()
+    })();
+    if copied.is_err() {
+        let _ = std::fs::remove_file(copy);
+    }
+    copied
 }
 
 fn rename_into_place(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -982,6 +1034,50 @@ mod tests {
             old_server
         );
         assert_eq!(std::fs::read_to_string(&key).unwrap(), old_key);
+    }
+
+    #[test]
+    fn without_hard_links_the_old_pki_is_kept_as_a_copy() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        initialize_pki(&data, "old.example.com", "Test Org").unwrap();
+        let old_crt = std::fs::read_to_string(data.join("ca.crt")).unwrap();
+        let old_key = std::fs::read_to_string(data.join("ca.key")).unwrap();
+        NO_HARD_LINKS.set(true);
+        FAIL_RENAME.set(Some("ca.key"));
+        let failed = initialize_pki(&data, "new.example.com", "Test Org");
+        FAIL_RENAME.set(None);
+        // The failed run put the old PKI back from its copies
+        let crt_after = std::fs::read_to_string(data.join("ca.crt")).unwrap();
+        let key_after = std::fs::read_to_string(data.join("ca.key")).unwrap();
+        let made = initialize_pki(&data, "new.example.com", "Test Org");
+        NO_HARD_LINKS.set(false);
+        assert!(failed.is_err());
+        assert_eq!(crt_after, old_crt);
+        assert_eq!(key_after, old_key);
+        made.unwrap();
+        assert_ne!(
+            std::fs::read_to_string(data.join("ca.crt")).unwrap(),
+            old_crt
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_a_pki_name_is_replaced() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        initialize_pki(&data, "old.example.com", "Test Org").unwrap();
+        std::fs::remove_file(data.join("ta.key")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent", data.join("ta.key")).unwrap();
+        initialize_pki(&data, "new.example.com", "Test Org").unwrap();
+        assert!(
+            std::fs::symlink_metadata(data.join("ta.key"))
+                .unwrap()
+                .is_file()
+        );
     }
 
     #[test]
@@ -1344,13 +1440,16 @@ mod tests {
         assert!(config.client_ta_key().is_err());
         std::fs::remove_dir(config.ta_key_path()).unwrap();
         // Only a static key comes out: never another file a link (or a
-        // replaced ta.key) points to, such as the CA's private key
+        // replaced ta.key) points to, such as the CA's private key; what is
+        // not a static key (e.g. empty) means no tls-auth, as for the server
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(dir.path().join("ca.key"), config.ta_key_path()).unwrap();
-            assert!(config.client_ta_key().is_err());
+            assert_eq!(config.client_ta_key().unwrap(), None);
             std::fs::remove_file(config.ta_key_path()).unwrap();
         }
+        std::fs::write(config.ta_key_path(), "").unwrap();
+        assert_eq!(config.client_ta_key().unwrap(), None, "empty");
         let ta = corevpn_crypto::cert::format_static_key(&[7u8; 256]);
         std::fs::write(config.ta_key_path(), format!("# comment\n{ta}")).unwrap();
         assert_eq!(config.client_ta_key().unwrap(), Some(ta));

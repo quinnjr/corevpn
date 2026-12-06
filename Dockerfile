@@ -91,7 +91,9 @@ COPY packaging/config/config.toml.example /etc/corevpn/config.toml.example
 # (the revoked-clients list directory, for a volume shared between the web
 # UI, which writes the list, and servers, which re-read it). No CA key
 # directory: only a volume mounted for the web UI provides one, so `setup` in
-# a server container refuses to put a key where it would be lost.
+# a server container whose COREVPN_CA_KEY names it (as the Compose file
+# sets) refuses to put a key where it would be lost or the server could
+# read it; run setup in the web UI's container instead.
 RUN chown -R corevpn:corevpn /var/lib/corevpn /var/lib/corevpn-revocation /var/log/corevpn /run/corevpn \
     && chmod 750 /var/lib/corevpn /var/log/corevpn /run/corevpn \
     && chmod 755 /var/lib/corevpn-revocation \

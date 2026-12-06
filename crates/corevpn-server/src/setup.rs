@@ -47,10 +47,22 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
         let own = std::env::var(var).ok().filter(|v| !v.is_empty());
         // (the first file that sets it, as `env_overrides` in the packages'
         // isolate-ca-key reads them)
-        let Some((file, theirs)) = env_files
-            .iter()
-            .find_map(|file| corevpn_config::server::env_file_value(file, var).map(|v| (file, v)))
-        else {
+        let mut found = None;
+        for file in &env_files {
+            // (one that cannot be read may set it: refused, not skipped)
+            let value = corevpn_config::server::env_file_value(file, var).with_context(|| {
+                format!(
+                    "Cannot read {}, which may set {var} for the services: run setup as \
+                     a user that can (e.g. root)",
+                    file.display()
+                )
+            })?;
+            if let Some(value) = value {
+                found = Some((file, value));
+                break;
+            }
+        }
+        let Some((file, theirs)) = found else {
             continue;
         };
         if let Some(own) = own {

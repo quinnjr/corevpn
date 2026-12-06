@@ -74,9 +74,14 @@ fn default_max_clients() -> u32 {
 }
 
 /// The value `file` (a systemd environment file or OpenRC conf.d file) gives
-/// `var` (its last assignment, quotes removed), if any
-pub fn env_file_value(file: &Path, var: &str) -> Option<String> {
-    let text = std::fs::read_to_string(file).ok()?;
+/// `var` (its last assignment, quotes removed), if any. A missing file sets
+/// nothing; one that cannot be read is an error (it may set `var`).
+pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let mut value = None;
     for line in text.lines() {
         let line = line.trim();
@@ -95,7 +100,7 @@ pub fn env_file_value(file: &Path, var: &str) -> Option<String> {
             .unwrap_or(rest);
         value = Some(unquoted.to_string());
     }
-    value.filter(|v| !v.is_empty())
+    Ok(value.filter(|v| !v.is_empty()))
 }
 
 /// `path` resolved where it can be: `./data` and `data`, or a link and its
@@ -1165,14 +1170,16 @@ impl ServerConfig {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let invalid = |why: &str| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("{}: {why}", path.display()),
-            )
+        // Not a static key (e.g. empty): the server, reading the same file,
+        // runs without tls-auth, so its clients must too
+        let Ok(key) = corevpn_crypto::cert::parse_static_key(&text) else {
+            tracing::warn!(
+                "{}: not an OpenVPN static key; issuing without tls-auth, as the \
+                 server runs",
+                path.display()
+            );
+            return Ok(None);
         };
-        let key = corevpn_crypto::cert::parse_static_key(&text)
-            .map_err(|_| invalid("not an OpenVPN static key"))?;
         Ok(Some(corevpn_crypto::cert::format_static_key(&key)))
     }
 
@@ -1384,14 +1391,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            env_file_value(&env, "COREVPN_CA_KEY").as_deref(),
+            env_file_value(&env, "COREVPN_CA_KEY").unwrap().as_deref(),
             Some("/b")
         );
-        assert_eq!(env_file_value(&env, "COREVPN_REVOCATION_LIST"), None);
         assert_eq!(
-            env_file_value(&dir.path().join("none"), "COREVPN_CA_KEY"),
+            env_file_value(&env, "COREVPN_REVOCATION_LIST").unwrap(),
             None
         );
+        assert_eq!(
+            env_file_value(&dir.path().join("none"), "COREVPN_CA_KEY").unwrap(),
+            None
+        );
+        // One that cannot be read may set it: an error, not "unset"
+        assert!(env_file_value(dir.path(), "COREVPN_CA_KEY").is_err());
 
         // The revocation list carries over only for the same directory
         let list = "[server]\ndata_dir = \"/var/lib/corevpn\"\n\
