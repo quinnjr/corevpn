@@ -56,10 +56,17 @@ post_upgrade() {
 
     # Restart running services, the instances too: the servers follow the
     # revocation list to its new place, the web UI runs as its own user
-    systemctl try-restart corevpn-server.service 'corevpn-server@*.service' \
-        corevpn-web.service 2>/dev/null || true
-
-    echo "CoreVPN Server upgraded. Services restarted if they were running."
+    # (not the servers if one cannot read its ta.key: it would not start
+    # again; isolate-ca-key said how to fix it)
+    if [ -e /run/corevpn-hold-servers ]; then
+        systemctl try-restart corevpn-web.service 2>/dev/null || true
+        echo "CoreVPN Server upgraded. The web UI restarted if it was running;"
+        echo "restart the VPN server(s) once their ta.key is fixed (see above)."
+    else
+        systemctl try-restart corevpn-server.service 'corevpn-server@*.service' \
+            corevpn-web.service 2>/dev/null || true
+        echo "CoreVPN Server upgraded. Services restarted if they were running."
+    fi
 }
 
 pre_remove() {

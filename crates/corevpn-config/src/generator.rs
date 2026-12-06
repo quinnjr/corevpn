@@ -572,6 +572,20 @@ pub fn clashes_with_pki_file(ca_key: &Path, data_dir: &Path) -> bool {
     };
     let dir = ca_key.parent().unwrap_or(Path::new(""));
     let in_data_dir = crate::server::same_place(dir, data_dir);
+    // (also the other files the services write or read there)
+    let written = [
+        "revoked-clients.json",
+        "revoked-clients.json.lock",
+        "oauth.crt",
+        "oauth.key",
+        "dh.pem",
+    ];
+    if written
+        .iter()
+        .any(|other| crate::server::same_place(ca_key, &data_dir.join(other)))
+    {
+        return true;
+    }
     ["ca.crt", "server.crt", "server.key", "ta.key"]
         .iter()
         .any(|other| {
@@ -1007,7 +1021,11 @@ fn rename_into_place(from: &Path, to: &Path) -> std::io::Result<()> {
 /// a directory directly in it (never through `..`, which could lead out of
 /// it). Any other must exist already.
 pub fn key_dir_made_with(dir: &Path, data_dir: &Path) -> bool {
-    dir == data_dir || dir.parent() == Some(data_dir) && dir.file_name().is_some_and(|n| n != "..")
+    // (compared resolved: e.g. an absolute spelling of a relative data_dir)
+    use crate::server::same_place;
+    same_place(dir, data_dir)
+        || dir.file_name().is_some_and(|n| n != "..")
+            && dir.parent().is_some_and(|p| same_place(p, data_dir))
 }
 
 /// Makes `dir`, directly in `data_dir`, private and `data_dir`'s owner's
@@ -1479,6 +1497,16 @@ mod tests {
         assert!(!key_dir_made_with(Path::new("/srv/vpn/.."), data));
         assert!(!key_dir_made_with(Path::new("/srv/vpn/a/b"), data));
         assert!(!key_dir_made_with(Path::new("/srv/other"), data));
+        // (an absolute spelling of a relative data directory too)
+        let cwd = std::env::current_dir().unwrap();
+        assert!(key_dir_made_with(
+            &cwd.join("rel-data/ca"),
+            Path::new("rel-data")
+        ));
+        assert!(key_dir_made_with(
+            &cwd.join("rel-data"),
+            Path::new("rel-data")
+        ));
         let dir = tempdir().unwrap();
         let data = dir.path().join("new");
         let key = data.join("..").join("ca").join("ca.key");
@@ -1517,6 +1545,9 @@ mod tests {
         assert!(refused(&data.join("ta.key.corevpn-old")));
         assert!(refused(&data.join(".server.key.new.1.a.tmp")));
         assert!(!clashes_with_pki_file(&data.join("ca.key"), &data));
+        // (nor another file the services keep there)
+        assert!(refused(&data.join("revoked-clients.json")));
+        assert!(refused(&data.join("oauth.key")));
         assert!(!clashes_with_pki_file(
             &dir.path().join("ca.crt.new"),
             &data

@@ -579,7 +579,6 @@ impl VpnServer {
         Ok(Some(tls_config))
     }
 
-    /// Load tls-auth key from ta.key file if tls_auth is enabled in config
     /// The tls-auth key, or `None` (with a warning) where the web UI also
     /// issues without one: no file, or one that is not a key. One that
     /// cannot be read is an error, as for the web UI: running without

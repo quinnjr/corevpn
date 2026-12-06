@@ -138,8 +138,14 @@ if [[ "${INSTALL_SYSTEMD}" == "true" ]]; then
     # Running services restart with the new units: the web UI as its own
     # user (it alone reads the moved CA key), the servers to follow the
     # revocation list's new place
-    systemctl try-restart corevpn-server.service 'corevpn-server@*.service' \
-        corevpn-web.service 2>/dev/null || true
+    # (not the servers if one cannot read its ta.key: it would not start
+    # again; isolate-ca-key said how to fix it)
+    if [[ -e /run/corevpn-hold-servers ]]; then
+        systemctl try-restart corevpn-web.service 2>/dev/null || true
+    else
+        systemctl try-restart corevpn-server.service 'corevpn-server@*.service' \
+            corevpn-web.service 2>/dev/null || true
+    fi
     echo "  Installed: corevpn-server.service"
     echo "  Installed: corevpn-server@.service"
     echo "  Installed: corevpn-web.service"
@@ -170,7 +176,9 @@ if [[ "${INSTALL_OPENRC}" == "true" ]]; then
     # Running services restart with the new scripts: the web UI as its own
     # user (it alone reads the moved CA key), the server to follow the
     # revocation list's new place
-    rc-service --ifstarted corevpn-server restart 2>/dev/null || true
+    if [[ ! -e /run/corevpn-hold-servers ]]; then
+        rc-service --ifstarted corevpn-server restart 2>/dev/null || true
+    fi
     rc-service --ifstarted corevpn-web restart 2>/dev/null || true
     echo "  Installed: /etc/init.d/corevpn-server"
     echo "  Installed: /etc/init.d/corevpn-web"

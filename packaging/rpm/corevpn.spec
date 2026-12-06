@@ -125,8 +125,14 @@ fi
 # list's old place
 if [ "$1" -ge 2 ] && [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl try-restart corevpn-server.service 'corevpn-server@*.service' \
-        corevpn-web.service >/dev/null 2>&1 || true
+    # (not the servers if one cannot read its ta.key: it would not start
+    # again; isolate-ca-key said how to fix it)
+    if [ -e /run/corevpn-hold-servers ]; then
+        systemctl try-restart corevpn-web.service >/dev/null 2>&1 || true
+    else
+        systemctl try-restart corevpn-server.service 'corevpn-server@*.service' \
+            corevpn-web.service >/dev/null 2>&1 || true
+    fi
 fi
 
 # Create environment file if missing

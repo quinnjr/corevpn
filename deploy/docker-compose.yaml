@@ -31,14 +31,16 @@ services:
             echo "$$old has other hard links: replace it with a copy" >&2
             exit 1
           fi
-          mv "$$old" "$$new" || exit 1
+          # (copied, and on disk, before the original goes: the volumes are
+          # different filesystems, and a crash must never leave neither)
+          cp -P -p "$$old" "$$new" || exit 1
           # (checked again where the server can no longer change it)
           if [ -L "$$new" ] || [ ! -f "$$new" ] || [ "$$(stat -c %h "$$new")" != 1 ]; then
-            mv -f "$$new" "$$old"
+            rm -f "$$new"
             echo "$$old changed while being moved: run again" >&2
             exit 1
           fi
-          chmod 0600 "$$new" || exit 1
+          chmod 0600 "$$new" && sync && rm -f "$$old" || exit 1
         fi
     volumes:
       - corevpn-data:/var/lib/corevpn

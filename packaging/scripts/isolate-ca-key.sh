@@ -30,6 +30,9 @@ CA_ROOT=/var/lib/corevpn-ca
 REV_ROOT=/var/lib/corevpn-revocation
 # (root's: where a moved file is checked before the web UI's user gets it)
 STAGE_ROOT=/var/lib
+# (made when a VPN server cannot read its ta.key: the package scripts then
+# leave running servers alone, which would not start again until it is fixed)
+HOLD=/run/corevpn-hold-servers
 SERVER_USER=corevpn
 WEB_USER=corevpn-web
 GROUP=corevpn
@@ -94,7 +97,7 @@ web_dir() {
 # TO, never writing through it)
 web_write() {
     as_user "${WEB_USER}" 'umask 077
-        cat > "$0.corevpn-tmp" && chmod "$1" "$0.corevpn-tmp" \
+        cat > "$0.corevpn-tmp" && chmod "$1" "$0.corevpn-tmp" && sync \
             && mv -fT "$0.corevpn-tmp" "$0"' "$1" "$2"
 }
 
@@ -278,6 +281,7 @@ set_env() {
         warn "could not rewrite ${f} (all left as they were)"
         return 1
     done
+    sync
     for w in ${written}; do
         if ! mv -f "${w}.corevpn-tmp" "${w}"; then
             IFS="${old_ifs}"
@@ -561,7 +565,7 @@ set_security() {
             }
             if (!keyline && !header) { print ""; print "[security]"; print line }
         }
-    ' "$1" > "${tmp}" && mv -f "${tmp}" "$1" && return 0
+    ' "$1" > "${tmp}" && sync && mv -f "${tmp}" "$1" && return 0
     unlink "${tmp}" 2>/dev/null
     warn "could not rewrite $1 (left as it was)"
     return 1
@@ -632,6 +636,8 @@ put_back() {
 
 # The config names the file take_file wrote: the staged original goes
 commit_take() {
+    # (the new copy on disk before the original goes)
+    sync
     unlink "${stage}/file"
     rmdir "${stage}"
 }
@@ -688,7 +694,7 @@ isolate_revocations() {
             # (one step, so a list that cannot be read never leaves an empty
             # copy: a pipe would report only the write)
             if ! as_user "${WEB_USER}" 'umask 077
-                cp "$0" "$1.corevpn-tmp" && chmod 0644 "$1.corevpn-tmp" \
+                cp "$0" "$1.corevpn-tmp" && chmod 0644 "$1.corevpn-tmp" && sync \
                     && mv -fT "$1.corevpn-tmp" "$1"' \
                 "${MAIN_NEW_LIST}" "$3/revoked-clients.json"; then
                 warn "could not copy ${MAIN_NEW_LIST} for $1: its list left as it was"
@@ -812,7 +818,10 @@ isolate() {
         && ! as_user "${SERVER_USER}" 'test -r "$0"' "${data_dir}/ta.key"; then
         warn "the VPN server (${SERVER_USER}) cannot read ${data_dir}/ta.key, and" \
              "now refuses to start without it: check it is the real key, then" \
-             "chown ${SERVER_USER}:${GROUP} ${data_dir}/ta.key; chmod 0640 ${data_dir}/ta.key"
+             "chown ${SERVER_USER}:${GROUP} ${data_dir}/ta.key; chmod 0640 ${data_dir}/ta.key;" \
+             "running servers are not restarted until then (they keep the" \
+             "revocation list's old place: restart them once it is fixed)"
+        : > "${HOLD}"
     elif [ -e "${data_dir}/ta.key" ] \
         && ! as_user "${WEB_USER}" 'test -r "$0"' "${data_dir}/ta.key"; then
         warn "the web UI (${WEB_USER}) cannot read ${data_dir}/ta.key: make it" \
@@ -940,7 +949,7 @@ isolate() {
             warn "nothing can issue until a CA key is in place"
             return 0
         fi
-        # (already named, e.g. by the shipped example config)
+        # (already named: the admin's own setting, or an earlier run's)
         if [ -z "${named}" ] && ! set_security "${config}" ca_key "${new_key}"; then
             undo_take "${new_key}" "${old_key}"
             return 1
@@ -949,7 +958,7 @@ isolate() {
         return 0
     fi
 
-    # (already named, e.g. by the shipped example config)
+    # (already named: the admin's own setting, or an earlier run's)
     if [ -z "${named}" ]; then
         set_security "${config}" ca_key "${new_key}"
     fi
@@ -967,6 +976,7 @@ install -d -m 0750 -o "${WEB_USER}" -g "${GROUP}" "${REV_ROOT}" || exit 1
 chown "${WEB_USER}:${GROUP}" "${REV_ROOT}"
 chmod 0750 "${REV_ROOT}"
 
+rm -f "${HOLD}"
 if [ "$#" -gt 0 ]; then
     # (resolved first: a relative path, e.g. `config.toml` run from an
     # instance's directory, would name no instance)
