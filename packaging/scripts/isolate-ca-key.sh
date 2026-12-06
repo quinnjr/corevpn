@@ -153,7 +153,8 @@ env_value() {
 # the caller leaves alone (with a warning if the services would get
 # different values, or the web UI cannot use it); 1: they do not; 2: they
 # do, and it is in DATA_DIR (env_path), which the caller moves, renaming it
-# in the files (env_files) with set_env.
+# in the files (env_files) with set_env; 3: the services would get
+# different values (warned: nothing is moved, and the run fails).
 env_overrides() {
     file="$(dirname "$1")/environment"
     env_files="${file}"
@@ -165,7 +166,7 @@ env_overrides() {
             warn "/etc/conf.d/corevpn-server and /etc/conf.d/corevpn-web give the" \
                  "server and the web UI different $3 values: make them the same (or" \
                  "set it in ${file}) and run $0 again"
-            return 0
+            return 3
         fi
         value="${server_value}" file=/etc/conf.d/corevpn-server
         env_files="/etc/conf.d/corevpn-server /etc/conf.d/corevpn-web"
@@ -585,6 +586,9 @@ isolate_revocations() {
     if [ "${rc}" = 0 ]; then
         return 0
     fi
+    if [ "${rc}" = 3 ]; then
+        return 1
+    fi
     if [ "${rc}" = 2 ]; then
         move_env_item COREVPN_REVOCATION_LIST "${env_path}" "$3/revoked-clients.json" \
             0644 "$3" 0750 "the web UI cannot record revocations"
@@ -717,7 +721,16 @@ isolate() {
     # the server does). chmod runs as the server's user, who owns the file:
     # a link planted in its directory can only lead to that user's own files.
     # (one with another group, e.g. root's, is given the corevpn group
-    # first: the server's user is in it, so may)
+    # first: the server's user is in it, so may; one only root owns, e.g.
+    # from an older root-run setup, in the server's own data directory, is
+    # first given to the server, which now refuses to start without it.
+    # chown -h from inside the real directory: never through a link)
+    if [ -f "${data_dir}/ta.key" ] && [ ! -L "${data_dir}/ta.key" ] \
+        && [ "$(stat -c %u "${data_dir}/ta.key")" = 0 ] \
+        && [ "$(stat -c %U "${data_dir}")" = "${SERVER_USER}" ]; then
+        in_dir "${data_dir}" chown -h "${SERVER_USER}:${GROUP}" ta.key \
+            || warn "could not give ${data_dir}/ta.key to ${SERVER_USER}"
+    fi
     if [ -f "${data_dir}/ta.key" ] && [ ! -L "${data_dir}/ta.key" ] \
         && [ "$(stat -c %U "${data_dir}/ta.key")" = "${SERVER_USER}" ]; then
         as_user "${SERVER_USER}" 'chgrp "$1" "$0" && chmod g+r "$0"' \
@@ -735,6 +748,9 @@ isolate() {
 
     rc=0
     env_overrides "${config}" "${data_dir}" COREVPN_CA_KEY || rc=$?
+    if [ "${rc}" = 3 ]; then
+        return 1
+    fi
     if [ "${rc}" = 2 ]; then
         # (named in the data directory: moved, as the config's would be)
         move_env_item COREVPN_CA_KEY "${env_path}" "${new_key}" 0600 "${ca_dir}" 0700 \

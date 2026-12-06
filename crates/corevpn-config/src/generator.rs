@@ -575,6 +575,17 @@ pub fn initialize_pki_with_ca_key(
 ) -> Result<(CertificateAuthority, String)> {
     use std::fs;
 
+    // (the CA key never shares a name with another PKI file: both would be
+    // staged at one name, and one lost)
+    for other in ["ca.crt", "server.crt", "server.key", "ta.key"] {
+        if ca_key == data_dir.join(other) {
+            return Err(ConfigError::ValidationError(format!(
+                "The CA key cannot be {}, another PKI file: name another place \
+                 (e.g. ca.key, or /var/lib/corevpn-ca/ca.key)",
+                ca_key.display()
+            )));
+        }
+    }
     // (checked before the data directory is made, so a refusal leaves
     // nothing; the data directory itself is made here, and a key directory
     // directly in it, below)
@@ -1396,6 +1407,17 @@ mod tests {
             std::os::unix::fs::symlink(&elsewhere, data.join("ca")).unwrap();
             assert!(make_key_dir(&data.join("ca"), &data).is_err());
         }
+    }
+
+    #[test]
+    fn the_ca_key_never_shares_a_name_with_another_pki_file() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        for other in ["ca.crt", "server.crt", "server.key", "ta.key"] {
+            let e = initialize_pki_with_ca_key(&data, &data.join(other), "vpn.example.com", "Org");
+            assert!(e.is_err(), "{other}");
+        }
+        assert!(!data.exists(), "nothing made");
     }
 
     #[test]

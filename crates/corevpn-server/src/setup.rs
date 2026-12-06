@@ -148,6 +148,17 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
     let key_path = ca_key
         .as_ref()
         .map_or_else(|| data_dir.join("ca.key"), |key| data_dir.join(key));
+    // (refused before anything is asked, as initialize_pki_with_ca_key
+    // refuses it)
+    for other in ["ca.crt", "server.crt", "server.key", "ta.key"] {
+        if key_path == data_dir.join(other) {
+            anyhow::bail!(
+                "The CA key cannot be {}, another PKI file: set COREVPN_CA_KEY (or \
+                 security.ca_key) to another place",
+                key_path.display()
+            );
+        }
+    }
     // (one under the data directory is made with it)
     if let Some(dir) = key_path.parent().filter(|d| !d.as_os_str().is_empty()) {
         if !corevpn_config::generator::key_dir_made_with(dir, data_dir) && !dir.is_dir() {
