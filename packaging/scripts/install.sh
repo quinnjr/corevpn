@@ -111,10 +111,6 @@ fi
 # key from an older install; idempotent)
 install -D -m 0755 "${PROJECT_ROOT}/packaging/scripts/isolate-ca-key.sh" "${PREFIX}/lib/corevpn/isolate-ca-key"
 "${PREFIX}/lib/corevpn/isolate-ca-key" || true
-# A running web UI (as an older version's user) cannot read the moved key
-if [[ -d /run/systemd/system ]]; then
-    systemctl try-restart corevpn-web.service 2>/dev/null || true
-fi
 
 # Install systemd units
 if [[ "${INSTALL_SYSTEMD}" == "true" ]]; then
@@ -133,6 +129,11 @@ if [[ "${INSTALL_SYSTEMD}" == "true" ]]; then
     fi
 
     systemctl daemon-reload
+    # Running services restart with the new units: the web UI as its own
+    # user (it alone reads the moved CA key), the servers to follow the
+    # revocation list's new place
+    systemctl try-restart corevpn-server.service 'corevpn-server@*.service' \
+        corevpn-web.service 2>/dev/null || true
     echo "  Installed: corevpn-server.service"
     echo "  Installed: corevpn-server@.service"
     echo "  Installed: corevpn-web.service"

@@ -816,7 +816,7 @@ impl ServerConfig {
     }
 
     /// Apply a `COREVPN_REVOCATION_LIST` value (ignored if unset or empty)
-    fn apply_revocation_list_override(&mut self, value: Option<std::ffi::OsString>) {
+    pub fn apply_revocation_list_override(&mut self, value: Option<std::ffi::OsString>) {
         if let Some(list) = value.filter(|v| !v.is_empty()) {
             self.security.revocation_list = Some(PathBuf::from(list));
         }
@@ -1138,25 +1138,57 @@ impl ServerConfig {
     }
 
     /// The replaced config's `security.revocation_list`, for a new PKI in
-    /// `data_dir`, if that config is for `data_dir` (see
-    /// [`Self::ca_key_for_new_pki`]): e.g. the packaged
-    /// /var/lib/corevpn-revocation, which the web UI's user can write.
-    pub fn revocation_list_for_new_pki(path: &Path, data_dir: &Path) -> Option<PathBuf> {
-        let value = std::fs::read_to_string(path)
+    /// `data_dir` (see [`Self::ca_key_for_new_pki`]): kept if it is relative
+    /// or that config is for `data_dir` (e.g. the packaged
+    /// /var/lib/corevpn-revocation, which the web UI's user can write);
+    /// `None` (the default, in `data_dir`) if it was in the old data
+    /// directory. A list kept apart for another data directory is an error:
+    /// the caller must say where the new one goes (`COREVPN_REVOCATION_LIST`),
+    /// so it neither silently shares that list nor lands where the web UI
+    /// cannot write.
+    pub fn revocation_list_for_new_pki(
+        path: &Path,
+        data_dir: &Path,
+    ) -> std::result::Result<Option<PathBuf>, String> {
+        let Some(value) = std::fs::read_to_string(path)
             .ok()
-            .and_then(|content| toml::from_str::<toml::Value>(&content).ok())?;
-        let list = value
+            .and_then(|content| toml::from_str::<toml::Value>(&content).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(list) = value
             .get("security")
             .and_then(|s| s.get("revocation_list"))
             .and_then(|k| k.as_str())
             .filter(|k| !k.is_empty())
-            .map(PathBuf::from)?;
+            .map(PathBuf::from)
+        else {
+            return Ok(None);
+        };
         let configured_dir = value
             .get("server")
             .and_then(|s| s.get("data_dir"))
             .and_then(|d| d.as_str())
             .map_or_else(default_data_dir, PathBuf::from);
-        (list.is_relative() || same_dir(&configured_dir, data_dir)).then_some(list)
+        if list.is_relative() || same_dir(&configured_dir, data_dir) {
+            return Ok(Some(list));
+        }
+        if list
+            .parent()
+            .is_some_and(|dir| same_dir(dir, &configured_dir))
+        {
+            return Ok(None);
+        }
+        Err(format!(
+            "{} keeps its revocation list apart, in {}, for the data directory {}. \
+             Set COREVPN_REVOCATION_LIST to where the list for {} goes (e.g. \
+             /var/lib/corevpn-revocation/<name>.json, which the web UI can write; \
+             or the same list, to share it)",
+            path.display(),
+            list.display(),
+            configured_dir.display(),
+            data_dir.display()
+        ))
     }
 
     /// Where `setup` should put the CA key of a new PKI in `data_dir`,
@@ -1285,11 +1317,17 @@ mod tests {
         std::fs::write(&path, list).unwrap();
         assert_eq!(
             ServerConfig::revocation_list_for_new_pki(&path, data),
-            Some(PathBuf::from("/var/lib/corevpn-revocation/r.json"))
+            Ok(Some(PathBuf::from("/var/lib/corevpn-revocation/r.json")))
         );
+        // Kept apart for another directory: the caller must choose
+        assert!(ServerConfig::revocation_list_for_new_pki(&path, Path::new("/srv/new")).is_err());
+        // In the old data directory: the new one's default
+        let inside = "[server]\ndata_dir = \"/var/lib/corevpn\"\n\
+                      [security]\nrevocation_list = \"/var/lib/corevpn/r.json\"\n";
+        std::fs::write(&path, inside).unwrap();
         assert_eq!(
             ServerConfig::revocation_list_for_new_pki(&path, Path::new("/srv/new")),
-            None
+            Ok(None)
         );
         // A relative key is under whichever data directory
         let relative = "[server]\ndata_dir = \"/srv/old\"\n[security]\nca_key = \"ca/ca.key\"\n";

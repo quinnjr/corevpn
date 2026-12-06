@@ -92,8 +92,12 @@ set_security() {
             if (!keyline && !header) { print ""; print "[security]"; print line }
         }
     ' "$1" > "${tmp}" || { rm -f "${tmp}"; return 1; }
-    # Rewrite in place, keeping the config's owner and mode
-    cat "${tmp}" > "$1"
+    # Rewrite in place, keeping the config's owner and mode (on failure,
+    # the full new config stays in the temporary file)
+    if ! cat "${tmp}" > "$1"; then
+        warn "could not rewrite $1: the intended config is in ${tmp}"
+        return 1
+    fi
     rm -f "${tmp}"
 }
 
@@ -101,6 +105,12 @@ set_security() {
 # where the server can no longer change it) and give it to the web UI's
 # user with MODE. Refuses (and keeps it as TO.rejected) anything else.
 take_file() {
+    # (checked before the move too: across filesystems mv copies, and the
+    # copy would hide another link to the original)
+    if [ ! -L "$1" ] && [ -f "$1" ] && [ "$(stat -c %h "$1")" != 1 ]; then
+        warn "$1 has other hard links, which would stay in reach: not moved"
+        return 1
+    fi
     mv -f "$1" "$2" || return 1
     if [ -L "$2" ] || [ ! -f "$2" ] || [ "$(stat -c %h "$2")" != 1 ]; then
         mv -f "$2" "$2.rejected"
@@ -116,9 +126,25 @@ take_file() {
 # the server (group corevpn) reads, instead of the server's data directory
 # (which then need not be writable by the group)
 isolate_revocations() {
-    if [ -n "$(toml_value "$1" security revocation_list)" ]; then
-        return 0
-    fi
+    old_list="$2/revoked-clients.json"
+    named="$(toml_value "$1" security revocation_list)"
+    case "${named}" in
+        "" | /*) ;;
+        # relative to the data directory
+        *) named="$2/${named}" ;;
+    esac
+    case "${named}" in
+        "") ;;
+        "$2"/*)
+            # In the server's data directory, which the web UI cannot
+            # write: moved like the default one
+            old_list="${named}"
+            ;;
+        *)
+            # The admin's own location
+            return 0
+            ;;
+    esac
     new_list="$3/revoked-clients.json"
     case "${new_list}" in
         *\"* | *\\*)
@@ -129,7 +155,6 @@ isolate_revocations() {
     install -d -m 0750 -o "${WEB_USER}" -g "${GROUP}" "$3" || return 1
     chown "${WEB_USER}:${GROUP}" "$3"
     chmod 0750 "$3"
-    old_list="$2/revoked-clients.json"
     if [ -e "${old_list}" ] || [ -L "${old_list}" ]; then
         if [ -e "${new_list}" ] || [ -L "${new_list}" ]; then
             warn "both ${old_list} and ${new_list} exist: merge them into" \

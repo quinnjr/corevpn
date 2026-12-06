@@ -47,10 +47,13 @@ case "$1" in
         # key from an older install; idempotent)
         /usr/lib/corevpn/isolate-ca-key || true
 
-        # On upgrade, a running web UI still runs as the old user, which can
-        # no longer read the moved CA key: restart it as corevpn-web
+        # On upgrade, restart running services with the new units: the web UI
+        # still runs as the old user, which can no longer read the moved CA
+        # key, and the servers still watch the revocation list's old place
         if [ -n "${2:-}" ] && [ -d /run/systemd/system ]; then
-            deb-systemd-invoke try-restart corevpn-web.service >/dev/null 2>&1 || true
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl try-restart corevpn-server.service 'corevpn-server@*.service' \
+                corevpn-web.service >/dev/null 2>&1 || true
         fi
 
         # Create environment file if it doesn't exist
