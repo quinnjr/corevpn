@@ -1566,6 +1566,63 @@ impl ServerConfig {
         ))
     }
 
+    /// Whether `key`, the CA key's place `COREVPN_CA_KEY` names for a new
+    /// PKI in `data_dir`, may take it, given the config file at `path` it
+    /// replaces: an existing key apart from `data_dir`, while that config is
+    /// for another data directory, is that one's CA key (others may share
+    /// it), which the new one would replace: an error. A missing or blank
+    /// config counts as none; an unreadable or invalid one is an error.
+    pub fn check_env_ca_key_for_new_pki(
+        path: &Path,
+        data_dir: &Path,
+        key: &Path,
+    ) -> std::result::Result<(), String> {
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(format!(
+                    "Cannot read {}, which says whose CA key {} is: run setup as a \
+                     user that can (e.g. root) ({e})",
+                    path.display(),
+                    key.display()
+                ));
+            }
+        };
+        let value = match toml::from_str::<toml::Value>(&content) {
+            Ok(value) => value,
+            Err(_) if is_blank_config(&content) => return Ok(()),
+            Err(e) => {
+                return Err(format!(
+                    "{} is not valid TOML ({e}), and says whose CA key {} is: fix it, \
+                     then run setup again",
+                    path.display(),
+                    key.display()
+                ));
+            }
+        };
+        let configured_dir = value
+            .get("server")
+            .and_then(|s| s.get("data_dir"))
+            .and_then(|d| d.as_str())
+            .map_or_else(default_data_dir, PathBuf::from);
+        let at = joined(key, data_dir);
+        if same_dir(&configured_dir, data_dir) || !at.exists() || within(&at, data_dir) {
+            return Ok(());
+        }
+        Err(format!(
+            "COREVPN_CA_KEY names {}, the CA key in use for the data directory {} \
+             ({}): a new PKI in {} would replace it. Name another place for the new \
+             CA's key (e.g. /var/lib/corevpn-ca/<name>.key) in COREVPN_CA_KEY, for \
+             setup and in the services' environment file, once the new PKI is to \
+             be used",
+            at.display(),
+            configured_dir.display(),
+            path.display(),
+            data_dir.display()
+        ))
+    }
+
     /// Get DH parameters path (for compatibility)
     pub fn dh_path(&self) -> PathBuf {
         self.server.data_dir.join("dh.pem")
@@ -1993,6 +2050,35 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn an_env_key_in_use_for_another_data_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let old = dir.path().join("old");
+        let new = dir.path().join("new");
+        let key = dir.path().join("ca").join("ca.key");
+        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config,
+            format!("[server]\ndata_dir = \"{}\"\n", old.display()),
+        )
+        .unwrap();
+        // (not there yet: nobody's)
+        assert!(ServerConfig::check_env_ca_key_for_new_pki(&config, &new, &key).is_ok());
+        std::fs::write(&key, "k").unwrap();
+        assert!(ServerConfig::check_env_ca_key_for_new_pki(&config, &new, &key).is_err());
+        // (the same data directory set up again: its own key)
+        assert!(ServerConfig::check_env_ca_key_for_new_pki(&config, &old, &key).is_ok());
+        // (one in the new data directory: nobody else's)
+        let inside = new.join("ca.key");
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(&inside, "k").unwrap();
+        assert!(ServerConfig::check_env_ca_key_for_new_pki(&config, &new, &inside).is_ok());
+        // (no config: none to keep)
+        let none = dir.path().join("none.toml");
+        assert!(ServerConfig::check_env_ca_key_for_new_pki(&none, &new, &key).is_ok());
+    }
 
     #[test]
     fn test_default_config() {

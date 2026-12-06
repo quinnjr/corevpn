@@ -168,7 +168,13 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
             .map_err(anyhow::Error::msg)?,
     };
     let ca_key = match from_env("COREVPN_CA_KEY") {
-        Some(key) => Some(key),
+        // (never another data directory's key in use: replaced, that CA
+        // would be lost for everything still sharing it)
+        Some(key) => {
+            ServerConfig::check_env_ca_key_for_new_pki(&config_path, data_dir, &key)
+                .map_err(anyhow::Error::msg)?;
+            Some(key)
+        }
         None => {
             ServerConfig::ca_key_for_new_pki(&config_path, data_dir).map_err(anyhow::Error::msg)?
         }

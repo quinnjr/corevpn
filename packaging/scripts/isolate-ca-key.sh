@@ -1120,7 +1120,7 @@ take_file() {
     # (moved from inside its real directory: a data directory the server's
     # user swapped for a link, e.g. to another instance's or the CA's,
     # cannot steer root to another file)
-    from="$(dirname "$1")" name="$(basename "$1")"
+    from="$(dirname "$1")" name="$(basename "$1")" take_from="$1"
     if ! in_dir "${from}" true; then
         warn "${from} is not a plain directory (a link?): $1 left in place;" \
              "move its contents to $2 yourself and run $0 again"
@@ -1131,6 +1131,7 @@ take_file() {
     # link fails across filesystems, and across mounts of one, e.g. a bind
     # mount, where mv would have copied)
     stage="$(mktemp -d "${STAGE_ROOT}/.corevpn-isolate.XXXXXX")" || return 1
+    take_copied=""
     if ! in_dir "${from}" sh -c 'ln -- "./$0" "$1" && unlink "./$0"' "${name}" "${stage}/file" \
         2>/dev/null; then
         # (linked, but not unlinked: the link goes, the original being
@@ -1139,13 +1140,34 @@ take_file() {
             && in_dir "${from}" sh -c '[ -e "$0" ] || [ -L "$0" ]' "${name}"; then
             unlink "${stage}/file"
         fi
-        if ! rmdir "${stage}"; then
-            warn "could not move $1; a link to it is in ${stage}: remove it"
+        # Another filesystem or mount (no link across it): copied instead,
+        # from the very file checked, through one descriptor (opened once,
+        # never through a link; one link, so no other file's name), and the
+        # original unlinked only once the config names the copy, and only
+        # if its name still leads to that file (see commit_take)
+        if [ ! -e "${stage}/file" ] \
+            && take_id="$(in_dir "${from}" sh -c '
+                [ -L "./$0" ] && exit 1
+                exec 3< "./$0" || exit 1
+                s="$(stat -L -c "%F:%h:%d:%i" /dev/fd/3)" || exit 1
+                case "${s}" in
+                    "regular file:1:"* | "regular empty file:1:"*) ;;
+                    *) exit 1 ;;
+                esac
+                (umask 077 && cat <&3 > "$1") || exit 1
+                printf "%s\n" "${s#*:*:}"
+            ' "${name}" "${stage}/file" 2>/dev/null </dev/null)"; then
+            take_copied=1
+        else
+            unlink "${stage}/file" 2>/dev/null
+            if ! rmdir "${stage}"; then
+                warn "could not move $1; a link to it is in ${stage}: remove it"
+            fi
+            warn "$1 could not be moved (not a plain file with one link?): left in" \
+                 "place, where the VPN server can reach it; move its contents to $2" \
+                 "yourself and run $0 again"
+            return 1
         fi
-        warn "$1 could not be moved (another filesystem or mount than" \
-             "${STAGE_ROOT}?): left in place, where the VPN server can reach it;" \
-             "move its contents to $2 yourself and run $0 again"
-        return 1
     fi
     # (checked again where the server can no longer change it: if it was
     # swapped meanwhile, or cannot be written, it goes back, and nothing
@@ -1166,6 +1188,13 @@ take_file() {
 # Put the file take_file staged back at ORIG, saying WHY; if that fails,
 # say where it really is
 put_back() {
+    # (a copy: the original never left)
+    if [ -n "${take_copied:-}" ]; then
+        unlink "${stage}/file"
+        rmdir "${stage}"
+        warn "$1: $2; left in place"
+        return 0
+    fi
     if in_dir "$(dirname "$1")" mv -fT -- "${stage}/file" "$(basename "$1")"; then
         rmdir "${stage}"
         warn "$1: $2; left in place"
@@ -1179,6 +1208,14 @@ put_back() {
 commit_take() {
     # (the new copy on disk before the original goes)
     sync
+    # (copied: the original goes now, by its name, only while that still
+    # leads to the file copied)
+    if [ -n "${take_copied:-}" ] && ! in_dir "$(dirname "${take_from}")" sh -c '
+            [ ! -L "./$0" ] && [ "$(stat -c %d:%i "./$0")" = "$1" ] && unlink "./$0"
+        ' "$(basename "${take_from}")" "${take_id}"; then
+        warn "${take_from} (copied to its new place) could not be removed, or changed" \
+             "meanwhile: the VPN server can still read it; remove it yourself"
+    fi
     unlink "${stage}/file"
     rmdir "${stage}"
 }
