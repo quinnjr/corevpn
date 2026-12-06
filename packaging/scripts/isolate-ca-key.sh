@@ -557,50 +557,105 @@ ta_key_malformed() {
     [ -f "$2/ta.key" ] && ! tls_auth_off "$1" \
         && [ "$(stat -L -c %s "$2/ta.key")" -le 65536 ] \
         && as_user "$(server_user_of "$1")" 'timeout 10 cat -- "$0" </dev/null' "$2/ta.key" \
-            2>/dev/null | od -An -v -tu1 | awk '
-            # (UTF-8, as read_to_string takes it)
-            { for (i = 1; i <= NF; i++) {
-                b = $i + 0
-                if (need > 0) {
-                    # (the second byte narrower after some leads: no
-                    # overlong forms, surrogates or code points past
-                    # U+10FFFF, as Rust takes UTF-8)
-                    lo = 128; hi = 191
-                    if (first) {
-                        if (lead == 224) { lo = 160 }
-                        else if (lead == 237) { hi = 159 }
-                        else if (lead == 240) { lo = 144 }
-                        else if (lead == 244) { hi = 143 }
-                    }
-                    if (b < lo || b > hi) { bad = 1; exit }
-                    first = 0
-                    need--
-                } else if (b >= 194 && b <= 223) { need = 1; lead = b; first = 1 }
-                else if (b >= 224 && b <= 239) { need = 2; lead = b; first = 1 }
-                else if (b >= 240 && b <= 244) { need = 3; lead = b; first = 1 }
-                else if (b >= 128) { bad = 1; exit }
-            } }
-            END { exit (bad || need) ? 1 : 0 }
-        ' \
-        && ! as_user "$(server_user_of "$1")" 'timeout 10 cat -- "$0" </dev/null' "$2/ta.key" \
-            2>/dev/null | awk '
-            BEGIN { state = 0; bytes = 0; blank = 1; bad = 0 }
-            {
-                l = $0
-                gsub(/^[[:space:]]+|[[:space:]]+$/, "", l)
-                if (l != "") { blank = 0 }
-                if (bad) { next }
-                if (state != 1) {
-                    if (l == "" || l ~ /^#/) { next }
-                    if (state == 0 && l == "-----BEGIN OpenVPN Static key V1-----") { state = 1; next }
-                    bad = 1; next
+            2>/dev/null | od -An -v -tx1 | awk '
+            # Every byte as two hex digits, so a NUL or any other byte is
+            # data, never the end of a record (as in some awks)
+            function val(h) { return index(HEX, substr(h, 1, 1)) * 16 + index(HEX, substr(h, 2, 1)) - 17 }
+            # (trimmed of what Rust takes for whitespace: ASCII, and
+            # U+0085, U+00A0, U+1680, U+2000-200A, U+2028/9, U+202F,
+            # U+205F, U+3000, in UTF-8)
+            function ws_at_start(l,   k, t) {
+                for (k = 1; k <= NWS; k++) {
+                    t = WS[k]
+                    if (substr(l, 1, length(t)) == t) { return length(t) }
                 }
-                if (l == "-----END OpenVPN Static key V1-----") { state = 2; next }
-                if (l !~ /^[0-9A-Fa-f]*$/ || length(l) % 2 != 0) { bad = 1; next }
-                bytes += length(l) / 2
+                return 0
+            }
+            function ws_at_end(l,   k, t) {
+                for (k = 1; k <= NWS; k++) {
+                    t = WS[k]
+                    if (length(l) >= length(t) && substr(l, length(l) - length(t) + 1) == t) {
+                        return length(t)
+                    }
+                }
+                return 0
+            }
+            function trim(l,   n) {
+                while ((n = ws_at_start(l)) > 0) { l = substr(l, n + 1) }
+                while ((n = ws_at_end(l)) > 0) { l = substr(l, 1, length(l) - n) }
+                return l
+            }
+            function to_hex(text,   k, out) {
+                out = ""
+                for (k = 1; k <= length(text); k++) {
+                    out = out sprintf("%02x", index(ASCII, substr(text, k, 1)) + 31)
+                }
+                return out
+            }
+            # (as parse_static_key: comments and blank lines around one
+            # BEGIN ... END block of whole hex bytes, 256 of them)
+            function line(l,   k, b) {
+                l = trim(l)
+                if (l != "") { blank = 0 }
+                if (bad) { return }
+                if (state != 1) {
+                    if (l == "" || substr(l, 1, 2) == "23") { return }
+                    if (state == 0 && l == BEGIN_HEX) { state = 1; return }
+                    bad = 1
+                    return
+                }
+                if (l == END_HEX) { state = 2; return }
+                if ((length(l) / 2) % 2 != 0) { bad = 1; return }
+                for (k = 1; k <= length(l); k += 2) {
+                    b = val(substr(l, k, 2))
+                    if (!((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102))) {
+                        bad = 1
+                        return
+                    }
+                }
+                bytes += length(l) / 4
                 if (bytes > 256) { bad = 1 }
             }
-            END { exit (blank || (!bad && state == 2 && bytes == 256)) ? 0 : 1 }
+            BEGIN {
+                HEX = "0123456789abcdef"
+                ASCII = " !\"#$%&\047()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+                NWS = split("09 0a 0b 0c 0d 20 c285 c2a0 e19a80 e28080 e28081 e28082 e28083 e28084 e28085 e28086 e28087 e28088 e28089 e2808a e280a8 e280a9 e280af e2819f e38080", WS, " ")
+                BEGIN_HEX = to_hex("-----BEGIN OpenVPN Static key V1-----")
+                END_HEX = to_hex("-----END OpenVPN Static key V1-----")
+                state = 0; bytes = 0; blank = 1; bad = 0; cur = ""
+            }
+            {
+                for (i = 1; i <= NF; i++) {
+                    h = $i
+                    b = val(h)
+                    # (UTF-8, as read_to_string takes it: the second byte
+                    # narrower after some leads, so no overlong forms,
+                    # surrogates or code points past U+10FFFF)
+                    if (need > 0) {
+                        lo = 128; hi = 191
+                        if (first) {
+                            if (lead == 224) { lo = 160 }
+                            else if (lead == 237) { hi = 159 }
+                            else if (lead == 240) { lo = 144 }
+                            else if (lead == 244) { hi = 143 }
+                        }
+                        if (b < lo || b > hi) { notutf8 = 1 }
+                        first = 0
+                        need--
+                    } else if (b >= 194 && b <= 223) { need = 1; lead = b; first = 1 }
+                    else if (b >= 224 && b <= 239) { need = 2; lead = b; first = 1 }
+                    else if (b >= 240 && b <= 244) { need = 3; lead = b; first = 1 }
+                    else if (b >= 128) { notutf8 = 1 }
+                    # (lines as Rust splits them: at LF)
+                    if (h == "0a") { line(cur); cur = "" } else { cur = cur h }
+                }
+            }
+            END {
+                if (cur != "") { line(cur) }
+                # (not UTF-8 text: the server starts without tls-auth)
+                if (notutf8 || need) { exit 1 }
+                exit (blank || (!bad && state == 2 && bytes == 256)) ? 1 : 0
+            }
         '
 }
 
@@ -617,6 +672,9 @@ server_user_of() {
     user=""
     if [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
         user="$(env_value /etc/conf.d/corevpn-server COREVPN_USER)"
+    elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        # (as its unit runs it, a drop-in's User= included)
+        user="$(systemctl show -p User --value "$(unit_of "$1")" 2>/dev/null)"
     fi
     printf '%s\n' "${user:-${SERVER_USER}}"
 }
@@ -1068,25 +1126,25 @@ take_file() {
              "move its contents to $2 yourself and run $0 again"
         return 1
     fi
-    # (across filesystems mv copies: the copy always has one link, so a
-    # file hard-linked in meanwhile would pass the recheck)
-    if [ "$(in_dir "${from}" stat -c %d -- "${name}")" != "$(stat -c %d "${STAGE_ROOT}")" ]; then
-        warn "$1 is on another filesystem than ${STAGE_ROOT}: left in place, where" \
-             "the VPN server can reach it; move its contents to $2 yourself and run" \
-             "$0 again"
-        return 1
-    fi
+    # (moved by a hard link, then unlinking the original: never a copy,
+    # whose single link would hide another link swapped in meanwhile. A
+    # link fails across filesystems, and across mounts of one, e.g. a bind
+    # mount, where mv would have copied)
     stage="$(mktemp -d "${STAGE_ROOT}/.corevpn-isolate.XXXXXX")" || return 1
-    if ! in_dir "${from}" mv -f -- "${name}" "${stage}/file"; then
-        # (across filesystems mv copies, then unlinks: a copy left after a
-        # failed unlink goes, the original being still in place)
+    if ! in_dir "${from}" sh -c 'ln -- "./$0" "$1" && unlink "./$0"' "${name}" "${stage}/file" \
+        2>/dev/null; then
+        # (linked, but not unlinked: the link goes, the original being
+        # still in place)
         if [ -e "${stage}/file" ] \
             && in_dir "${from}" sh -c '[ -e "$0" ] || [ -L "$0" ]' "${name}"; then
             unlink "${stage}/file"
         fi
         if ! rmdir "${stage}"; then
-            warn "could not move $1; a copy of it is in ${stage}: remove it"
+            warn "could not move $1; a link to it is in ${stage}: remove it"
         fi
+        warn "$1 could not be moved (another filesystem or mount than" \
+             "${STAGE_ROOT}?): left in place, where the VPN server can reach it;" \
+             "move its contents to $2 yourself and run $0 again"
         return 1
     fi
     # (checked again where the server can no longer change it: if it was
@@ -1490,6 +1548,15 @@ isolate() {
     web_can_use "${new_key}" key
 }
 
+# (the service controls need neither root below: one failing to be made
+# must not keep a held server masked, or the web UI on its old unit)
+case "${1:-}" in
+    --restart-running) restart_running; exit 0 ;;
+    --mask-held) mask_held; exit 0 ;;
+    --start-enabled) start_enabled; exit 0 ;;
+    --unmask-held) unmask_held; exit 0 ;;
+esac
+
 # The roots, in /var/lib (root's): created and owned by root's hand.
 # Everything inside them is done as the web UI's user.
 install -d -m 0700 -o "${WEB_USER}" -g "${GROUP}" "${CA_ROOT}" || exit 1
@@ -1499,12 +1566,6 @@ install -d -m 0750 -o "${WEB_USER}" -g "${GROUP}" "${REV_ROOT}" || exit 1
 chown "${WEB_USER}:${GROUP}" "${REV_ROOT}"
 chmod 0750 "${REV_ROOT}"
 
-case "${1:-}" in
-    --restart-running) restart_running; exit 0 ;;
-    --mask-held) mask_held; exit 0 ;;
-    --start-enabled) start_enabled; exit 0 ;;
-    --unmask-held) unmask_held; exit 0 ;;
-esac
 if [ "$#" -gt 0 ]; then
     # (resolved first: a relative path, e.g. `config.toml` run from an
     # instance's directory, would name no instance)

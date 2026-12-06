@@ -994,7 +994,20 @@ thread_local! {
 /// to put back (never through a link: `rewrite_in_place` refuses one too)
 fn read_old_file(path: &Path) -> std::io::Result<(zeroize::Zeroizing<Vec<u8>>, u32)> {
     use std::io::Read;
-    let mut file = open_regular_file(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: not a regular file", path.display()),
+        ));
+    }
     let mode = {
         #[cfg(unix)]
         {
@@ -1323,6 +1336,20 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_old_file_is_never_read_through_a_link() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("secret"), "s").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("secret"), dir.path().join("ca.key")).unwrap();
+        assert!(read_old_file(&dir.path().join("ca.key")).is_err());
+        std::fs::write(dir.path().join("ca.crt"), "c").unwrap();
+        assert_eq!(
+            &**read_old_file(&dir.path().join("ca.crt")).unwrap().0,
+            b"c"
+        );
     }
 
     #[cfg(unix)]
