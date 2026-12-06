@@ -629,9 +629,26 @@ pub fn initialize_pki_with_ca_key(
             return Err(e.into());
         }
     }
-    for (i, (path, _, _)) in files.iter().enumerate() {
+    // Every destination must take a rename (absent, or a regular file, not
+    // e.g. a directory the server planted) before any is made, and the CA
+    // key goes last: a rename that fails anyway leaves the old key with
+    // the old certificate, never a new key beside it
+    for (path, _, _) in &files {
+        match fs::symlink_metadata(path) {
+            Ok(m) if !m.is_file() => {
+                remove_staged(&files);
+                return Err(std::io::Error::other(format!(
+                    "{} is not a regular file: nothing was replaced",
+                    path.display()
+                ))
+                .into());
+            }
+            _ => {}
+        }
+    }
+    for (path, _, _) in files[1..].iter().chain(&files[..1]) {
         if let Err(e) = fs::rename(staged(path), path) {
-            remove_staged(&files[i..]);
+            remove_staged(&files);
             return Err(e.into());
         }
     }
@@ -791,6 +808,28 @@ mod tests {
         let crt = std::fs::read_to_string(data.join("ca.crt")).unwrap();
         let key = std::fs::read_to_string(&key).unwrap();
         corevpn_crypto::CertificateAuthority::from_pem(&crt, &key).unwrap();
+    }
+
+    #[test]
+    fn a_planted_directory_at_a_pki_name_replaces_nothing() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        let keys = dir.path().join("ca");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&keys).unwrap();
+        let key = keys.join("ca.key");
+        initialize_pki_with_ca_key(&data, &key, "old.example.com", "Test Org").unwrap();
+        let old_crt = std::fs::read_to_string(data.join("ca.crt")).unwrap();
+        let old_key = std::fs::read_to_string(&key).unwrap();
+        std::fs::remove_file(data.join("ta.key")).unwrap();
+        std::fs::create_dir(data.join("ta.key")).unwrap();
+        assert!(initialize_pki_with_ca_key(&data, &key, "new.example.com", "Test Org").is_err());
+        assert_eq!(
+            std::fs::read_to_string(data.join("ca.crt")).unwrap(),
+            old_crt
+        );
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), old_key);
+        assert!(!data.join("ca.crt.new").exists() && !keys.join("ca.key.new").exists());
     }
 
     #[test]

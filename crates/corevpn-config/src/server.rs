@@ -80,7 +80,11 @@ pub fn env_file_value(file: &Path, var: &str) -> Option<String> {
     let mut value = None;
     for line in text.lines() {
         let line = line.trim();
-        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+        // (`export` and any blank, as a shell reads it)
+        let line = line
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map_or(line, str::trim_start);
         let Some(rest) = line.strip_prefix(var).and_then(|r| r.strip_prefix('=')) else {
             continue;
         };
@@ -1356,7 +1360,7 @@ mod tests {
         let env = dir.path().join("environment");
         std::fs::write(
             &env,
-            "# x\nCOREVPN_CA_KEY=/a\nexport COREVPN_CA_KEY=\"/b\"\nOTHER=1\n",
+            "# x\nCOREVPN_CA_KEY=/a\nexport\tCOREVPN_CA_KEY=\"/b\"\nexportX=1\nOTHER=1\n",
         )
         .unwrap();
         assert_eq!(

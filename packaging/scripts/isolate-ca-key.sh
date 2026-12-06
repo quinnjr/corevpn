@@ -28,12 +28,44 @@ set -u
 
 CA_ROOT=/var/lib/corevpn-ca
 REV_ROOT=/var/lib/corevpn-revocation
+# (root's: where a moved file is checked before the web UI's user gets it)
+STAGE_ROOT=/var/lib
 SERVER_USER=corevpn
 WEB_USER=corevpn-web
 GROUP=corevpn
 
 warn() {
     echo "corevpn: $*" >&2
+}
+
+# Run sh SCRIPT (with ARGS as $0, $1, ...) as USER: everything done inside
+# the web UI's directories (which that user can change under us, e.g. by
+# planting a link) is done as that user, never as root
+as_user() {
+    u="$1" c="$2"
+    shift 2
+    su -s /bin/sh -c "${c}" "${u}" "$@"
+}
+
+# Whether DATA_DIR's CA certificate is the main config's (main_ca_cert):
+# only a regular file is compared, and not for long (the server could make
+# it a FIFO)
+same_ca_cert() {
+    [ -f "$1/ca.crt" ] && [ ! -L "$1/ca.crt" ] \
+        && timeout 10 cmp -s "$1/ca.crt" "${main_ca_cert}" </dev/null
+}
+
+# Make DIR (in a directory the web UI's user owns) that user's, with MODE
+web_dir() {
+    as_user "${WEB_USER}" 'mkdir -p -m "$1" "$0" && chmod "$1" "$0"' "$1" "$2"
+}
+
+# Write standard input to TO as the web UI's user, with MODE (replacing
+# TO, never writing through it)
+web_write() {
+    as_user "${WEB_USER}" 'umask 077
+        cat > "$0.corevpn-tmp" && chmod "$1" "$0.corevpn-tmp" \
+            && mv -fT "$0.corevpn-tmp" "$0"' "$1" "$2"
 }
 
 # The value of VAR in environment file FILE (the last assignment, quotes
@@ -193,9 +225,9 @@ set_security() {
     rm -f "${tmp}"
 }
 
-# Move plain file FROM to TO (renamed, never following a link, then checked
-# where the server can no longer change it) and give it to the web UI's
-# user with MODE. Refuses (and keeps it as TO.rejected) anything else.
+# Move plain file FROM to TO, the web UI's user's with MODE: renamed (never
+# following a link) into a directory only root can open, checked there,
+# then written to TO by that user. Anything else is left in place.
 take_file() {
     # A link or other non-plain file (e.g. an admin's link to shared
     # storage) is left where it is: moving it would leave the config naming
@@ -206,16 +238,26 @@ take_file() {
              "server can reach it; move its contents to $2 yourself and run $0 again"
         return 1
     fi
-    mv -f "$1" "$2" || return 1
+    stage="$(mktemp -d "${STAGE_ROOT}/.corevpn-isolate.XXXXXX")" || return 1
+    mv -f "$1" "${stage}/file" || { rmdir "${stage}"; return 1; }
     # (checked again where the server can no longer change it: if it was
-    # swapped meanwhile, it goes back, and nothing names the new place)
-    if [ -L "$2" ] || [ ! -f "$2" ] || [ "$(stat -c %h "$2")" != 1 ]; then
-        mv -f "$2" "$1"
+    # swapped meanwhile, or cannot be written, it goes back, and nothing
+    # names the new place)
+    if [ -L "${stage}/file" ] || [ ! -f "${stage}/file" ] \
+        || [ "$(stat -c %h "${stage}/file")" != 1 ]; then
+        mv -fT "${stage}/file" "$1"
+        rmdir "${stage}"
         warn "$1 changed while being moved: left in place; run $0 again"
         return 1
     fi
-    chown "${WEB_USER}:${GROUP}" "$2"
-    chmod "$3" "$2"
+    if ! web_write "$2" "$3" < "${stage}/file"; then
+        mv -fT "${stage}/file" "$1"
+        rmdir "${stage}"
+        warn "could not write $2: $1 left in place"
+        return 1
+    fi
+    unlink "${stage}/file"
+    rmdir "${stage}"
 }
 
 # isolate_revocations CONFIG DATA_DIR REV_DIR: unless CONFIG names its own
@@ -226,27 +268,28 @@ isolate_revocations() {
     if env_overrides "$1" "$2" COREVPN_REVOCATION_LIST; then
         return 0
     fi
-    # The main config's list, moved already: followed
+    # The main config's list (where it is, or was before this run moved
+    # it), named by an instance
     at="$(resolved "$1" "$2" revocation_list revoked-clients.json)"
-    if [ -n "${MAIN_OLD_LIST:-}" ] && [ "${MAIN_OLD_LIST}" != "${MAIN_NEW_LIST}" ] \
-        && [ "${at}" = "${MAIN_OLD_LIST}" ]; then
-        set_security "$1" revocation_list "${MAIN_NEW_LIST}"
-        return
-    fi
-    # The main list named by an instance with its own CA (e.g. a config
-    # copied from the example): its revocations are its own
-    if [ -n "${MAIN_NEW_LIST:-}" ] && [ "${at}" = "${MAIN_NEW_LIST}" ] \
-        && ! cmp -s "$2/ca.crt" "${main_ca_cert}"; then
-        install -d -m 0750 -o "${WEB_USER}" -g "${GROUP}" "$3" || return 1
-        chown "${WEB_USER}:${GROUP}" "$3"
-        chmod 0750 "$3"
-        # Its revocations so far are in the main list: kept (as are the main
-        # server's, which revoke the same names here, never fewer)
+    if [ -n "${MAIN_NEW_LIST:-}" ] && { [ "${at}" = "${MAIN_NEW_LIST}" ] \
+        || [ "${at}" = "${MAIN_OLD_LIST}" ]; }; then
+        if same_ca_cert "$2"; then
+            # Sharing the main CA: it shares the list too, where it now is
+            if [ "${at}" != "${MAIN_NEW_LIST}" ]; then
+                set_security "$1" revocation_list "${MAIN_NEW_LIST}"
+            fi
+            return
+        fi
+        # With its own CA (e.g. a config copied from the example), its
+        # revocations are its own: a list of its own, starting as a copy of
+        # the main one (its revocations so far are there; so are the main
+        # server's, which revoke the same names here, never fewer). Read
+        # and written as the web UI's user, who can change the main list.
+        web_dir "$3" 0750 || return 1
         if [ ! -e "$3/revoked-clients.json" ] && [ ! -L "$3/revoked-clients.json" ] \
-            && [ -f "${MAIN_NEW_LIST}" ]; then
-            cp "${MAIN_NEW_LIST}" "$3/revoked-clients.json" || return 1
-            chown "${WEB_USER}:${GROUP}" "$3/revoked-clients.json"
-            chmod 0644 "$3/revoked-clients.json"
+            && [ -e "${MAIN_NEW_LIST}" ]; then
+            as_user "${WEB_USER}" 'cat "$0"' "${MAIN_NEW_LIST}" \
+                | web_write "$3/revoked-clients.json" 0644 || return 1
             warn "$1 now has its own revocation list, $3/revoked-clients.json," \
                  "copied from the main one: unrevoke there any name revoked only" \
                  "on the main server"
@@ -283,9 +326,7 @@ isolate_revocations() {
             return 1
             ;;
     esac
-    install -d -m 0750 -o "${WEB_USER}" -g "${GROUP}" "$3" || return 1
-    chown "${WEB_USER}:${GROUP}" "$3"
-    chmod 0750 "$3"
+    web_dir "$3" 0750 || return 1
     if [ -e "${old_list}" ] || [ -L "${old_list}" ]; then
         if [ -e "${new_list}" ] || [ -L "${new_list}" ]; then
             warn "both ${old_list} and ${new_list} exist: merge them into" \
@@ -338,7 +379,7 @@ isolate() {
     # a link planted in its directory can only lead to that user's own files.
     if [ -f "${data_dir}/ta.key" ] && [ ! -L "${data_dir}/ta.key" ] \
         && [ "$(stat -c %G "${data_dir}/ta.key")" = "${GROUP}" ]; then
-        su -s /bin/sh -c 'chmod g+r "$0"' "${SERVER_USER}" "${data_dir}/ta.key" \
+        as_user "${SERVER_USER}" 'chmod g+r "$0"' "${data_dir}/ta.key" \
             || warn "could not make ${data_dir}/ta.key readable by the ${GROUP} group"
     fi
 
@@ -375,7 +416,7 @@ isolate() {
     # certificate, or none yet, is given its own place, so its `setup`
     # cannot replace the main CA's key)
     if [ -n "${inherited}" ] && [ "${named}" = "${inherited}" ] \
-        && ! cmp -s "${data_dir}/ca.crt" "${main_ca_cert}"; then
+        && ! same_ca_cert "${data_dir}"; then
         named=""
     fi
     if [ -n "${named}" ] && [ "${named}" != "${new_key}" ]; then
@@ -387,9 +428,7 @@ isolate() {
         return 0
     fi
 
-    install -d -m 0700 -o "${WEB_USER}" -g "${GROUP}" "${ca_dir}" || return 1
-    chown "${WEB_USER}:${GROUP}" "${ca_dir}"
-    chmod 0700 "${ca_dir}"
+    web_dir "${ca_dir}" 0700 || return 1
 
     if [ -e "${old_key}" ] || [ -L "${old_key}" ]; then
         if [ -e "${new_key}" ] || [ -L "${new_key}" ]; then
@@ -409,6 +448,15 @@ isolate() {
     fi
 }
 
+# The roots, in /var/lib (root's): created and owned by root's hand.
+# Everything inside them is done as the web UI's user.
+install -d -m 0700 -o "${WEB_USER}" -g "${GROUP}" "${CA_ROOT}" || exit 1
+chown "${WEB_USER}:${GROUP}" "${CA_ROOT}"
+chmod 0700 "${CA_ROOT}"
+install -d -m 0750 -o "${WEB_USER}" -g "${GROUP}" "${REV_ROOT}" || exit 1
+chown "${WEB_USER}:${GROUP}" "${REV_ROOT}"
+chmod 0750 "${REV_ROOT}"
+
 if [ "$#" -gt 0 ]; then
     # (an instance's config defaults to its own places, never the main
     # CA key's)
@@ -421,13 +469,6 @@ if [ "$#" -gt 0 ]; then
     isolate "$1" "${2:-${ca_dir}}" "${3:-${rev_dir}}" "${4:-}" "${5:-}" || status=1
     exit "${status}"
 fi
-
-install -d -m 0700 -o "${WEB_USER}" -g "${GROUP}" "${CA_ROOT}" || exit 1
-chown "${WEB_USER}:${GROUP}" "${CA_ROOT}"
-chmod 0700 "${CA_ROOT}"
-install -d -m 0750 -o "${WEB_USER}" -g "${GROUP}" "${REV_ROOT}" || exit 1
-chown "${WEB_USER}:${GROUP}" "${REV_ROOT}"
-chmod 0750 "${REV_ROOT}"
 
 status=0
 main_data_dir=/var/lib/corevpn

@@ -192,10 +192,8 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     println!("{}Setting up CoreVPN...", style("▶").cyan().bold());
     println!();
 
-    // Create directories
+    // (the directories are created below, once nothing refuses)
     let config_dir = PathBuf::from("/etc/corevpn");
-    std::fs::create_dir_all(&config_dir).context("Failed to create config directory")?;
-    std::fs::create_dir_all(data_dir).context("Failed to create data directory")?;
 
     // Build config. The CA key goes where COREVPN_CA_KEY says, else where
     // the config being replaced put it for this data directory (e.g. the
@@ -253,6 +251,9 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
             ServerConfig::ca_key_for_new_pki(&config_path, data_dir).map_err(anyhow::Error::msg)?;
     }
     config.apply_ca_key_override(ca_key_env);
+    // (only once nothing above refuses, so a refused setup leaves nothing)
+    std::fs::create_dir_all(&config_dir).context("Failed to create config directory")?;
+    std::fs::create_dir_all(data_dir).context("Failed to create data directory")?;
 
     print!("  Generating PKI (certificates)... ");
     io::stdout().flush()?;
