@@ -1344,17 +1344,23 @@ impl ServerConfig {
             }
             Err(e) => return Err(e),
         };
-        // Not a static key (e.g. empty): the server, reading the same file,
-        // runs without tls-auth, so its clients must too
-        let Ok(key) = corevpn_crypto::cert::parse_static_key(&text) else {
-            // (debug: the web UI warns once, at startup)
+        // Empty (e.g. an empty Secret value): the server, reading the same
+        // file, runs without tls-auth, so its clients must too
+        if text.trim().is_empty() {
             tracing::debug!(
-                "{}: not an OpenVPN static key; issuing without tls-auth, as the \
-                 server runs",
+                "{}: empty; issuing without tls-auth, as the server runs",
                 path.display()
             );
             return Ok(None);
-        };
+        }
+        // Anything else that is not a whole static key is an error, as the
+        // server refuses to start on it: never dropped silently
+        let key = corevpn_crypto::cert::parse_static_key(&text).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: {e}", path.display()),
+            )
+        })?;
         Ok(Some(corevpn_crypto::cert::format_static_key(&key)))
     }
 

@@ -246,7 +246,10 @@ impl FileRevocationCheck {
     /// web UI reads it (its directory is another user's): a regular file,
     /// without blocking, at most 64 MiB
     fn read(path: &Path) -> std::io::Result<Vec<u8>> {
-        match corevpn_config::generator::read_regular_file(path, 64 << 20) {
+        match corevpn_config::generator::read_regular_file(
+            path,
+            corevpn_config::REVOCATION_LIST_LIMIT,
+        ) {
             Ok(text) => Ok(text.into_bytes()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e),
@@ -580,9 +583,10 @@ impl VpnServer {
     }
 
     /// The tls-auth key, or `None` (with a warning) where the web UI also
-    /// issues without one: no file, or one that is not a key. One that
-    /// cannot be read is an error, as for the web UI: running without
-    /// tls-auth then would refuse every client it issues with it.
+    /// issues without one: no file, an empty one, or not a regular file. One
+    /// that cannot be read, or text that is not a whole static key, is an
+    /// error, as for the web UI: running without tls-auth then would refuse
+    /// every client it issues with it.
     ///
     /// Deliberate, also on upgrade: a root-only ta.key from an older install
     /// stops the server (isolate-ca-key warns with the commands to fix it)
@@ -600,15 +604,25 @@ impl VpnServer {
         // whether there is a key: a regular file, without blocking, at most
         // corevpn_config::TA_KEY_LIMIT bytes)
         match corevpn_config::generator::read_regular_file(&ta_path, corevpn_config::TA_KEY_LIMIT) {
+            // (empty, e.g. an empty Secret value: no tls-auth, as the web UI
+            // issues)
+            Ok(pem) if pem.trim().is_empty() => {
+                warn!("tls-auth enabled but {} is empty", ta_path.display());
+                Ok(None)
+            }
+            // (anything else that is not a whole static key: refused, as the
+            // web UI refuses to issue with it, rather than dropping the
+            // tls-auth its clients use)
             Ok(pem) => match parse_static_key(&pem) {
                 Ok(key) => {
                     info!("tls-auth key loaded from {:?}", ta_path);
                     Ok(Some(Arc::new(key)))
                 }
-                Err(e) => {
-                    warn!("Failed to parse tls-auth key: {}", e);
-                    Ok(None)
-                }
+                Err(e) => Err(anyhow::anyhow!(
+                    "{} is not a whole OpenVPN static key ({e}): fix it (e.g. regenerate \
+                     it with setup), or turn security.tls_auth off",
+                    ta_path.display()
+                )),
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 warn!("tls-auth enabled but ta.key not found at {:?}", ta_path);
@@ -4329,6 +4343,11 @@ mod revocation_tests {
         std::fs::create_dir(config.ta_key_path()).unwrap();
         assert!(VpnServer::load_tls_auth_key(&config).unwrap().is_none());
         std::fs::remove_dir(config.ta_key_path()).unwrap();
+        // (empty: none; other text that is not a whole static key: refused)
+        std::fs::write(config.ta_key_path(), "\n").unwrap();
+        assert!(VpnServer::load_tls_auth_key(&config).unwrap().is_none());
+        std::fs::write(config.ta_key_path(), "abcd\n").unwrap();
+        assert!(VpnServer::load_tls_auth_key(&config).is_err());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -382,8 +382,8 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
         match config.client_ta_key() {
             Ok(Some(_)) => {}
             Ok(None) => warn!(
-                "tls-auth is on, but {} is missing or not an OpenVPN static key: client \
-                 configs are issued without tls-auth, as the server runs",
+                "tls-auth is on, but {} is missing or empty: client configs are issued \
+                 without tls-auth, as the server runs",
                 config.ta_key_path().display()
             ),
             // (the server makes its own ta.key readable by the group as it

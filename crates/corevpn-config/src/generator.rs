@@ -238,7 +238,26 @@ impl GeneratedConfig {
 /// a regular file (after links, as Kubernetes Secret files are), and at most
 /// `limit` bytes (a larger file is an error).
 pub fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<String> {
-    read_secret_file(path, limit).map(|mut text| std::mem::take(&mut *text))
+    use std::io::Read;
+    // (not secret: read plainly, without wiping buffers)
+    let file = open_regular_file(path)?;
+    let mut text = String::new();
+    file.take(limit.saturating_add(1))
+        .read_to_string(&mut text)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                std::io::Error::new(e.kind(), format!("{}: not text", path.display()))
+            } else {
+                e
+            }
+        })?;
+    if text.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: larger than {limit} bytes", path.display()),
+        ));
+    }
+    Ok(text)
 }
 
 /// [`read_regular_file`] for a private key: the text is wiped when dropped,
@@ -1986,12 +2005,13 @@ mod tests {
             std::fs::remove_file(config.ta_key_path()).unwrap();
         }
         // Only a static key comes out: never another file a link (or a
-        // replaced ta.key) points to, such as the CA's private key; what is
-        // not a static key (e.g. empty) means no tls-auth, as for the server
+        // replaced ta.key) points to, such as the CA's private key, which is
+        // an error (the server refuses to start on it); an empty one means
+        // no tls-auth, as for the server
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(dir.path().join("ca.key"), config.ta_key_path()).unwrap();
-            assert_eq!(config.client_ta_key().unwrap(), None);
+            assert!(config.client_ta_key().is_err());
             std::fs::remove_file(config.ta_key_path()).unwrap();
         }
         std::fs::write(config.ta_key_path(), "").unwrap();

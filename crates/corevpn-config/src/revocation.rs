@@ -49,7 +49,7 @@ impl RevocationList {
     /// without blocking and only from a regular file (see
     /// [`crate::generator::read_regular_file`]).
     pub fn load(path: &Path) -> Result<Self> {
-        match crate::generator::read_regular_file(path, 64 * 1024 * 1024) {
+        match crate::generator::read_regular_file(path, crate::REVOCATION_LIST_LIMIT) {
             Ok(text) if text.trim().is_empty() => Ok(Self::default()),
             Ok(text) => serde_json::from_str::<Self>(&text)
                 .map(Self::collapsed)

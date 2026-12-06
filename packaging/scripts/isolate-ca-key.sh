@@ -1088,8 +1088,11 @@ isolate() {
             "nothing can issue client configs"
         return
     fi
+    # (only the key the config itself uses: one it names elsewhere makes
+    # the data directory's a leftover, never moved into use)
     if [ "${rc}" = 0 ] && [ -n "${env_path}" ] && [ ! -e "${env_path}" ] \
-        && [ ! -L "${env_path}" ] && [ -e "${data_dir}/ca.key" ]; then
+        && [ ! -L "${env_path}" ] && [ -e "${data_dir}/ca.key" ] \
+        && [ "$(resolved "${config}" "${data_dir}" ca_key ca.key)" = "${data_dir}/ca.key" ]; then
         # (the environment names a key not there yet: the data directory's
         # is moved there, never called a leftover to remove; its directory
         # made if it is one of the web UI's)
