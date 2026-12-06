@@ -128,6 +128,9 @@ if [ "$1" -ge 2 ] && [ -d /run/systemd/system ]; then
     # (not a server that cannot read its ta.key: it would not start again;
     # isolate-ca-key said how to fix it)
     %{_prefix}/lib/corevpn/isolate-ca-key --restart-running || true
+    # (the older package's %postun, which runs after this, restarts the
+    # servers: a held one is masked until %posttrans, so it keeps running)
+    %{_prefix}/lib/corevpn/isolate-ca-key --mask-held || true
 fi
 
 # Create environment file if missing
@@ -151,6 +154,9 @@ echo ""
 
 %preun server
 %systemd_preun corevpn-server.service corevpn-web.service
+
+%posttrans server
+%{_prefix}/lib/corevpn/isolate-ca-key --unmask-held || true
 
 %postun server
 # (no restart here: %post restarts running services, except a server that

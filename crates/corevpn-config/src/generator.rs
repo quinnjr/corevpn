@@ -245,17 +245,44 @@ pub fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<String> {
 /// and so is every buffer that held it on the way (also when reading fails)
 pub fn read_secret_file(path: &Path, limit: u64) -> std::io::Result<zeroize::Zeroizing<String>> {
     use std::io::Read;
-    let file = open_regular_file(path)?;
-    // (sized at once: growing it would leave partial copies in freed memory)
-    let size = file.metadata()?.len().min(limit).saturating_add(1);
-    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(usize::try_from(size).unwrap_or(0)));
-    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(std::io::Error::new(
+    let mut file = open_regular_file(path)?;
+    let too_large = || {
+        std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{}: larger than {limit} bytes", path.display()),
-        ));
+        )
+    };
+    // (sized from the file; grown only by hand, into a new buffer with the
+    // old one wiped, should the file grow while read: a Vec growing itself
+    // would leave partial copies in freed memory)
+    let size = file.metadata()?.len().min(limit).saturating_add(1);
+    let mut bytes = zeroize::Zeroizing::new(vec![0u8; usize::try_from(size).unwrap_or(1)]);
+    let mut filled = 0;
+    loop {
+        if filled == bytes.len() {
+            if filled as u64 > limit {
+                return Err(too_large());
+            }
+            let grown = (filled as u64)
+                .saturating_mul(2)
+                .clamp(1, limit.saturating_add(1));
+            let mut bigger =
+                zeroize::Zeroizing::new(vec![0u8; usize::try_from(grown).unwrap_or(usize::MAX)]);
+            bigger[..filled].copy_from_slice(&bytes[..filled]);
+            bytes = bigger;
+        }
+        match file.read(&mut bytes[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
+    if filled as u64 > limit {
+        return Err(too_large());
+    }
+    // (shortened in place: nothing freed)
+    bytes.truncate(filled);
     match String::from_utf8(std::mem::take(&mut *bytes)) {
         Ok(text) => Ok(zeroize::Zeroizing::new(text)),
         Err(e) => {
@@ -1521,6 +1548,15 @@ mod tests {
             std::os::unix::fs::symlink(&elsewhere, data.join("ca")).unwrap();
             assert!(make_key_dir(&data.join("ca"), &data).is_err());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_secret_file_larger_than_it_said_is_read_whole() {
+        // (a /proc file is regular, reports size 0, and has content)
+        let text = read_secret_file(Path::new("/proc/self/status"), 1 << 20).unwrap();
+        assert!(text.starts_with("Name:"));
+        assert!(read_secret_file(Path::new("/proc/self/status"), 10).is_err());
     }
 
     #[test]

@@ -390,6 +390,53 @@ unit_of() {
     fi
 }
 
+# mask_held: masks (until reboot or unmask_held) each held unit that is
+# running, so a later restart by an older package's scriptlet (an RPM's
+# %postun) is refused and it keeps running
+mask_held() {
+    if [ ! -f "${HOLD}" ] || [ ! -d /run/systemd/system ]; then
+        return 0
+    fi
+    while read -r unit; do
+        if systemctl is-active --quiet "${unit}" \
+            && systemctl mask --runtime "${unit}" >/dev/null 2>&1; then
+            printf '%s\n' "${unit}" >> "${HOLD}.masked"
+        fi
+    done < "${HOLD}"
+}
+
+# unmask_held: undoes mask_held
+unmask_held() {
+    if [ ! -f "${HOLD}.masked" ]; then
+        return 0
+    fi
+    while read -r unit; do
+        systemctl unmask --runtime "${unit}" >/dev/null 2>&1 || true
+    done < "${HOLD}.masked"
+    rm -f "${HOLD}.masked"
+}
+
+# start_enabled: starts the enabled VPN servers (except held ones) and web
+# UI, for an upgrade from a package that stopped them first
+start_enabled() {
+    if [ ! -d /run/systemd/system ]; then
+        return 0
+    fi
+    for unit in corevpn-server.service /etc/systemd/system/*.wants/corevpn-server@*.service \
+        corevpn-web.service; do
+        unit="$(basename "${unit}")"
+        case "${unit}" in
+            *'*'*) continue ;;
+        esac
+        if [ -f "${HOLD}" ] && grep -qxF "${unit}" "${HOLD}"; then
+            continue
+        fi
+        if systemctl is-enabled --quiet "${unit}" 2>/dev/null; then
+            systemctl start "${unit}" >/dev/null 2>&1 || true
+        fi
+    done
+}
+
 # restart_running: restarts the running VPN servers (except held ones) and
 # web UI, with the units or init scripts an upgrade just installed
 restart_running() {
@@ -725,6 +772,10 @@ isolate_revocations() {
     rc=0
     env_overrides "$1" "$2" COREVPN_REVOCATION_LIST || rc=$?
     if [ "${rc}" = 0 ]; then
+        # (for the root CLI, which reads the config, not the environment)
+        if [ -n "${env_path}" ]; then
+            config_follows COREVPN_REVOCATION_LIST "${env_path}"
+        fi
         return 0
     fi
     if [ "${rc}" = 3 ]; then
@@ -937,6 +988,10 @@ isolate() {
         fi
         return 0
     fi
+    if [ "${rc}" = 0 ] && [ -n "${env_path}" ]; then
+        # (for the root CLI, which reads the config, not the environment)
+        config_follows COREVPN_CA_KEY "${env_path}"
+    fi
     if [ "${rc}" = 0 ]; then
         # (the environment names the key, but one left in the data
         # directory is still within the server's reach)
@@ -1054,10 +1109,12 @@ install -d -m 0750 -o "${WEB_USER}" -g "${GROUP}" "${REV_ROOT}" || exit 1
 chown "${WEB_USER}:${GROUP}" "${REV_ROOT}"
 chmod 0750 "${REV_ROOT}"
 
-if [ "${1:-}" = --restart-running ]; then
-    restart_running
-    exit 0
-fi
+case "${1:-}" in
+    --restart-running) restart_running; exit 0 ;;
+    --start-enabled) start_enabled; exit 0 ;;
+    --mask-held) mask_held; exit 0 ;;
+    --unmask-held) unmask_held; exit 0 ;;
+esac
 if [ "$#" -gt 0 ]; then
     # (resolved first: a relative path, e.g. `config.toml` run from an
     # instance's directory, would name no instance)
