@@ -81,6 +81,8 @@ env_value() {
         $0 ~ ("^[[:space:]]*(export[[:space:]]+)?" var "=") {
             v = $0
             sub(/^[^=]*=/, "", v)
+            # (trailing blanks go before quotes, as setup reads it)
+            sub(/[[:space:]]+$/, "", v)
             if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) { v = substr(v, 2, length(v) - 2) }
             last = v
         }
@@ -251,7 +253,17 @@ take_file() {
         return 1
     fi
     stage="$(mktemp -d "${STAGE_ROOT}/.corevpn-isolate.XXXXXX")" || return 1
-    mv -f "$1" "${stage}/file" || { rmdir "${stage}"; return 1; }
+    if ! mv -f "$1" "${stage}/file"; then
+        # (across filesystems mv copies, then unlinks: a copy left after a
+        # failed unlink goes, the original being still in place)
+        if [ -e "${stage}/file" ] && { [ -e "$1" ] || [ -L "$1" ]; }; then
+            unlink "${stage}/file"
+        fi
+        if ! rmdir "${stage}"; then
+            warn "could not move $1; a copy of it is in ${stage}: remove it"
+        fi
+        return 1
+    fi
     # (checked again where the server can no longer change it: if it was
     # swapped meanwhile, or cannot be written, it goes back, and nothing
     # names the new place)
@@ -473,8 +485,9 @@ isolate() {
     # (an instance sharing the main CA keeps it: only one with its own CA
     # certificate, or none yet, is given its own place, so its `setup`
     # cannot replace the main CA's key)
-    if [ -n "${own_ca}" ] || { [ -n "${inherited}" ] && [ "${named}" = "${inherited}" ] \
-        && ! same_ca_cert "${data_dir}"; }; then
+    # (only with the main CA certificate to compare against)
+    if [ -n "${own_ca}" ] || { [ -n "${inherited}" ] && [ -n "${main_ca_cert}" ] \
+        && [ "${named}" = "${inherited}" ] && ! same_ca_cert "${data_dir}"; }; then
         named=""
     fi
     if [ -n "${named}" ] && [ "${named}" != "${new_key}" ]; then

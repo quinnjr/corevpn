@@ -661,7 +661,25 @@ pub fn initialize_pki_with_ca_key(
     let mut existed = [false; 5];
     let mut backed = [false; 5];
     for (i, (path, _, _)) in files.iter().enumerate() {
-        let _ = fs::remove_file(backup(path));
+        // A leftover backup is removed only if it is this very file (a hard
+        // link an interrupted setup left); anything else there may be the
+        // only copy of an old file, e.g. a replaced CA key: refused
+        if fs::symlink_metadata(backup(path)).is_ok() {
+            if same_file(path, &backup(path)) {
+                let _ = fs::remove_file(backup(path));
+            } else {
+                remove_staged(&files);
+                for (path, _, _) in &files[..i] {
+                    let _ = fs::remove_file(backup(path));
+                }
+                return Err(std::io::Error::other(format!(
+                    "{} exists (left by an interrupted setup?) and may be the only \
+                     copy of an old file: move it away, then run setup again",
+                    backup(path).display()
+                ))
+                .into());
+            }
+        }
         existed[i] = fs::symlink_metadata(path).is_ok();
         backed[i] = existed[i] && keep_copy(path, &backup(path)).is_ok();
         if existed[i] && !backed[i] {
@@ -691,24 +709,38 @@ pub fn initialize_pki_with_ca_key(
             for &j in ORDER[..n].iter().rev() {
                 let path = &files[j].0;
                 let restored = if backed[j] {
-                    fs::rename(backup(path), path)
+                    restore_backup(&backup(path), path)
                 } else if !existed[j] {
                     fs::remove_file(path)
                 } else {
                     Err(std::io::Error::other("no copy of the old file"))
                 };
                 if restored.is_err() {
-                    lost.push(path.display().to_string());
+                    lost.push(j);
                 }
             }
             remove_staged(&files);
-            remove_backups();
-            if lost.is_empty() {
+            // (the backups of files that could not be put back stay: they
+            // are the only copies of the old ones)
+            let mut kept = Vec::new();
+            for (j, (path, _, _)) in files.iter().enumerate() {
+                if lost.contains(&j) {
+                    kept.push(format!(
+                        "{} (in {})",
+                        path.display(),
+                        backup(path).display()
+                    ));
+                } else {
+                    let _ = fs::remove_file(backup(path));
+                }
+            }
+            if kept.is_empty() {
                 return Err(e.into());
             }
             return Err(std::io::Error::other(format!(
-                "{e}; could not put back the old {}: the PKI is mixed, run setup again",
-                lost.join(", ")
+                "{e}; could not put back the old {}: the PKI is mixed; put those \
+                 back by hand (or run setup again)",
+                kept.join(", ")
             ))
             .into());
         }
@@ -729,6 +761,9 @@ pub fn initialize_pki_with_ca_key(
 thread_local! {
     /// A file name whose rename into place fails, to test the rollback
     static FAIL_RENAME: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+    /// A file name whose old copy cannot be put back, to test what is kept
+    static FAIL_RESTORE: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
     /// Whether hard links fail, as on filesystems without them
     static NO_HARD_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -807,6 +842,17 @@ fn keep_copy(path: &Path, copy: &Path) -> std::io::Result<()> {
     copied
 }
 
+fn restore_backup(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_RESTORE
+        .get()
+        .is_some_and(|name| to.file_name() == Some(name.as_ref()))
+    {
+        return Err(std::io::Error::other("injected restore failure"));
+    }
+    std::fs::rename(from, to)
+}
+
 fn rename_into_place(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     if FAIL_RENAME
@@ -816,6 +862,23 @@ fn rename_into_place(from: &Path, to: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::other("injected rename failure"));
     }
     std::fs::rename(from, to)
+}
+
+/// Whether two paths name one file (the same device and inode)
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
 }
 
 /// Whether `path` is a regular file this user can open for writing (not
@@ -1118,6 +1181,55 @@ mod tests {
             std::fs::symlink_metadata(data.join("ta.key"))
                 .unwrap()
                 .is_file()
+        );
+    }
+
+    #[test]
+    fn an_old_file_that_cannot_be_put_back_keeps_its_copy() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        initialize_pki(&data, "old.example.com", "Test Org").unwrap();
+        let old_crt = std::fs::read_to_string(data.join("ca.crt")).unwrap();
+        FAIL_RENAME.set(Some("ca.key"));
+        FAIL_RESTORE.set(Some("ca.crt"));
+        let made = initialize_pki(&data, "new.example.com", "Test Org");
+        FAIL_RENAME.set(None);
+        FAIL_RESTORE.set(None);
+        let Err(e) = made else {
+            panic!("expected an error")
+        };
+        let e = e.to_string();
+        assert!(e.contains("ca.crt.corevpn-old"), "{e}");
+        assert_eq!(
+            std::fs::read_to_string(data.join("ca.crt.corevpn-old")).unwrap(),
+            old_crt
+        );
+        // (the rest were put back, and their copies removed)
+        assert!(!data.join("server.crt.corevpn-old").exists());
+    }
+
+    #[test]
+    fn a_leftover_backup_is_never_deleted_unless_it_is_the_file() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        initialize_pki(&data, "old.example.com", "Test Org").unwrap();
+        // (a hard link of the file itself: harmless, removed)
+        std::fs::hard_link(data.join("ca.crt"), data.join("ca.crt.corevpn-old")).unwrap();
+        initialize_pki(&data, "mid.example.com", "Test Org").unwrap();
+        assert!(!data.join("ca.crt.corevpn-old").exists());
+        // (another file: maybe an old CA key's only copy, kept)
+        std::fs::write(data.join("ca.key.corevpn-old"), "old ca key").unwrap();
+        let old_crt = std::fs::read_to_string(data.join("ca.crt")).unwrap();
+        assert!(initialize_pki(&data, "new.example.com", "Test Org").is_err());
+        assert_eq!(
+            std::fs::read_to_string(data.join("ca.key.corevpn-old")).unwrap(),
+            "old ca key"
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.join("ca.crt")).unwrap(),
+            old_crt
         );
     }
 

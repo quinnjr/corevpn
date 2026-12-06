@@ -10,6 +10,10 @@ pub mod generator;
 pub mod revocation;
 pub mod server;
 
+/// The most bytes of ta.key read, by the server and for client configs
+/// alike (so both agree on whether there is a usable key)
+pub const TA_KEY_LIMIT: u64 = 64 * 1024;
+
 pub use client::{ClientConfig, ClientConfigBuilder};
 pub use generator::ConfigGenerator;
 pub use revocation::RevocationList;

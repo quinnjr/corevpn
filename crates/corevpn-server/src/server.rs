@@ -588,7 +588,10 @@ impl VpnServer {
             return None;
         }
 
-        match std::fs::read_to_string(&ta_path) {
+        // (read as the web UI reads it for client configs, so both agree on
+        // whether there is a key: a regular file, without blocking, at most
+        // corevpn_config::TA_KEY_LIMIT bytes)
+        match corevpn_config::generator::read_regular_file(&ta_path, corevpn_config::TA_KEY_LIMIT) {
             Ok(pem) => match parse_static_key(&pem) {
                 Ok(key) => {
                     info!("tls-auth key loaded from {:?}", ta_path);

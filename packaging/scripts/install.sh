@@ -111,6 +111,12 @@ fi
 # key from an older install; idempotent)
 install -D -m 0755 "${PROJECT_ROOT}/packaging/scripts/isolate-ca-key.sh" "${PREFIX}/lib/corevpn/isolate-ca-key"
 "${PREFIX}/lib/corevpn/isolate-ca-key" || true
+if [[ "${INSTALL_SYSTEMD}" != "true" && "${INSTALL_OPENRC}" != "true" ]]; then
+    # (no units installed here, which restart them below)
+    echo "If CoreVPN is running, restart its server(s) and web UI now: the CA key"
+    echo "and revocation list may have moved, and a running server would keep"
+    echo "watching the list's old place"
+fi
 
 # Install systemd units
 if [[ "${INSTALL_SYSTEMD}" == "true" ]]; then

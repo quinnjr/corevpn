@@ -1165,7 +1165,7 @@ impl ServerConfig {
             return Ok(None);
         }
         let path = self.ta_key_path();
-        let text = match crate::generator::read_regular_file(&path, 64 * 1024) {
+        let text = match crate::generator::read_regular_file(&path, crate::TA_KEY_LIMIT) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             // Not a key the server could use either (not a regular file,
