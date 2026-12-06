@@ -416,8 +416,21 @@ same_path() {
     if [ "$1" = "$2" ] || [ "$1" -ef "$2" ]; then
         return 0
     fi
-    sp_a="$(readlink -m -- "$1" 2>/dev/null)" sp_b="$(readlink -m -- "$2" 2>/dev/null)"
+    sp_a="$(real_spelling "$1")" sp_b="$(real_spelling "$2")"
     [ -n "${sp_a}" ] && [ "${sp_a}" = "${sp_b}" ]
+}
+
+# real_spelling PATH: PATH with the links of its longest existing part
+# followed (readlink -m, which BusyBox lacks)
+real_spelling() {
+    rs_head="$1" rs_tail=""
+    while [ ! -e "${rs_head}" ] && [ ! -L "${rs_head}" ] && [ "${rs_head}" != / ] \
+        && [ "${rs_head}" != . ]; do
+        rs_tail="/$(basename -- "${rs_head}")${rs_tail}"
+        rs_head="$(dirname -- "${rs_head}")"
+    done
+    rs_head="$(readlink -f -- "${rs_head}" 2>/dev/null)" || return 0
+    printf '%s%s\n' "${rs_head%/}" "${rs_tail}"
 }
 
 config_follows() {
@@ -463,15 +476,46 @@ held() {
 
 # ta_key_unreadable CONFIG DATA_DIR: whether CONFIG's VPN server uses
 # tls-auth but cannot read DATA_DIR's ta.key
+# tls_auth_off CONFIG: whether CONFIG turns tls-auth off, in a [security]
+# table or as `security.tls_auth` / `security = { tls_auth = ... }`
+tls_auth_off() {
+    if [ "$(toml_value "$1" security tls_auth)" = false ]; then
+        return 0
+    fi
+    security_elsewhere "$1" && awk '
+        { sub(/\r$/, "") }
+        /^[[:space:]]*\[/ { exit }
+        /^[[:space:]]*"?security"?[[:space:]]*\.[[:space:]]*"?tls_auth"?[[:space:]]*=[[:space:]]*false([[:space:]]|#|$)/ { found = 1; exit }
+        /^[[:space:]]*"?security"?[[:space:]]*=[[:space:]]*\{/ && /[{,][[:space:]]*"?tls_auth"?[[:space:]]*=[[:space:]]*false([[:space:]]|,|\}|$)/ { found = 1; exit }
+        END { exit !found }
+    ' "$1"
+}
+
 # ta_key_malformed CONFIG DATA_DIR: whether, with tls-auth on, ta.key is
-# text that is not blank and not a whole static key, which the server
-# refuses (as parse_static_key reads it); one it cannot read, a link or
-# another non-file, or one over 64 KiB is for the server to judge
+# UTF-8 text that is not blank and not a whole static key, which the
+# server refuses (as parse_static_key reads it: through a link, as the
+# server opens it, and read as the server's user). One it cannot read is
+# ta_key_unreadable's; another non-file, one over 64 KiB, or one that is
+# not UTF-8 text it starts without tls-auth on.
 ta_key_malformed() {
-    [ -f "$2/ta.key" ] && [ ! -L "$2/ta.key" ] \
-        && [ "$(toml_value "$1" security tls_auth)" != false ] \
-        && [ "$(stat -c %s "$2/ta.key")" -le 65536 ] \
-        && ! awk '
+    [ -f "$2/ta.key" ] && ! tls_auth_off "$1" \
+        && [ "$(stat -L -c %s "$2/ta.key")" -le 65536 ] \
+        && as_user "$(server_user_of "$1")" 'cat -- "$0"' "$2/ta.key" 2>/dev/null \
+            | od -An -v -tu1 | awk '
+            # (UTF-8, as read_to_string takes it)
+            { for (i = 1; i <= NF; i++) {
+                b = $i + 0
+                if (need > 0) {
+                    if (b < 128 || b > 191) { bad = 1; exit }
+                    need--
+                } else if (b >= 194 && b <= 223) { need = 1 }
+                else if (b >= 224 && b <= 239) { need = 2 }
+                else if (b >= 240 && b <= 244) { need = 3 }
+                else if (b >= 128) { bad = 1; exit }
+            } }
+            END { exit (bad || need) ? 1 : 0 }
+        ' \
+        && ! as_user "$(server_user_of "$1")" 'cat -- "$0"' "$2/ta.key" 2>/dev/null | awk '
             BEGIN { state = 0; bytes = 0; blank = 1; bad = 0 }
             {
                 l = $0
@@ -489,11 +533,11 @@ ta_key_malformed() {
                 if (bytes > 256) { bad = 1 }
             }
             END { exit (blank || (!bad && state == 2 && bytes == 256)) ? 0 : 1 }
-        ' "$2/ta.key"
+        '
 }
 
 ta_key_unreadable() {
-    [ -e "$2/ta.key" ] && [ "$(toml_value "$1" security tls_auth)" != false ] \
+    [ -e "$2/ta.key" ] && ! tls_auth_off "$1" \
         && ! as_user "$(server_user_of "$1")" 'test -r "$0"' "$2/ta.key"
 }
 

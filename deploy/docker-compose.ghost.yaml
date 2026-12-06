@@ -34,15 +34,21 @@ services:
             echo "$$old is not a plain file: replace it with the CA key" >&2
             exit 1
           fi
-          if [ "$$(stat -c %h "$$old")" != 1 ]; then
-            echo "$$old has other hard links: replace it with a copy" >&2
-            exit 1
-          fi
+          was="$$(stat -c %d:%i:%h "$$old")" || exit 1
+          case "$$was" in
+            *:1) ;;
+            *)
+              echo "$$old has other hard links: replace it with a copy" >&2
+              exit 1
+              ;;
+          esac
           # (copied, and on disk, before the original goes: the volumes are
           # different filesystems, and a crash must never leave neither)
           cp -P -p "$$old" "$$new" || exit 1
-          # (checked again where the server can no longer change it)
-          if [ -L "$$new" ] || [ ! -f "$$new" ] || [ "$$(stat -c %h "$$new")" != 1 ]; then
+          # (a copy always has one link: the original is checked again
+          # instead, still the very file, with one link, that was checked)
+          if [ -L "$$old" ] || [ -L "$$new" ] || [ ! -f "$$new" ] \
+              || [ "$$(stat -c %d:%i:%h "$$old" 2>/dev/null)" != "$$was" ]; then
             rm -f "$$new"
             echo "$$old changed while being moved: run again" >&2
             exit 1
