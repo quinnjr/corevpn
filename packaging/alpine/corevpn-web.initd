@@ -27,11 +27,16 @@ depend() {
 start_pre() {
     # The CA key's and revocation list's places, as systemd's units take
     # them: from /etc/corevpn/environment, else this service's conf.d
+    # (an empty value there sets nothing, as the install tools read it)
     for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
-        value="$(if [ -f /etc/corevpn/environment ]; then
+        value="$(unset "${var}"
+        if [ -f /etc/corevpn/environment ]; then
             . /etc/corevpn/environment
         fi
         eval "printf '%s' \"\${${var}:-}\"")"
+        if [ -z "${value}" ]; then
+            eval "value=\"\${${var}:-}\""
+        fi
         if [ -n "${value}" ]; then
             export "${var}=${value}"
         fi

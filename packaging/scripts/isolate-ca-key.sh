@@ -182,6 +182,11 @@ security_elsewhere() {
 # (empty) NAME there, else add it after the [security] header, else add the
 # table.
 set_security() {
+    # (a linked config, e.g. from configuration management, is rewritten
+    # where it is, not replaced by a copy)
+    if [ -L "$1" ]; then
+        set -- "$(readlink -f "$1")" "$2" "$3"
+    fi
     if security_elsewhere "$1"; then
         warn "not setting $2 in $1, which writes security settings as dotted" \
              "keys or an inline table: set security.$2 = \"$3\" yourself"
@@ -318,8 +323,15 @@ isolate_revocations() {
         web_dir "$3" 0750 || return 1
         if [ ! -e "$3/revoked-clients.json" ] && [ ! -L "$3/revoked-clients.json" ] \
             && [ -e "${MAIN_NEW_LIST}" ]; then
-            as_user "${WEB_USER}" 'cat "$0"' "${MAIN_NEW_LIST}" \
-                | web_write "$3/revoked-clients.json" 0644 || return 1
+            # (one step, so a list that cannot be read never leaves an empty
+            # copy: a pipe would report only the write)
+            if ! as_user "${WEB_USER}" 'umask 077
+                cp "$0" "$1.corevpn-tmp" && chmod 0644 "$1.corevpn-tmp" \
+                    && mv -fT "$1.corevpn-tmp" "$1"' \
+                "${MAIN_NEW_LIST}" "$3/revoked-clients.json"; then
+                warn "could not copy ${MAIN_NEW_LIST} for $1: its list left as it was"
+                return 1
+            fi
             warn "$1 now has its own revocation list, $3/revoked-clients.json," \
                  "copied from the main one: unrevoke there any name revoked only" \
                  "on the main server"
@@ -425,15 +437,20 @@ isolate() {
     if env_overrides "${config}" "${data_dir}" COREVPN_CA_KEY; then
         return 0
     fi
-    # The main config's key, moved already: followed
-    # (also the main data directory's default key, emptied by an earlier
-    # run, for an instance added since)
+    # The main config's key, moved already: followed by an instance sharing
+    # the main CA (also the main data directory's default key, emptied by
+    # an earlier run, for an instance added since); one with its own CA gets
+    # its own place below, as one naming the main key does
     at="$(resolved "${config}" "${data_dir}" ca_key ca.key)"
+    own_ca=""
     if [ -n "${MAIN_NEW_KEY:-}" ] && [ "${at}" != "${MAIN_NEW_KEY}" ] \
         && { [ "${at}" = "${MAIN_OLD_KEY}" ] || { [ "${at}" = "${main_data_dir}/ca.key" ] \
             && [ ! -e "${at}" ] && [ ! -L "${at}" ]; }; }; then
-        set_security "${config}" ca_key "${MAIN_NEW_KEY}"
-        return
+        if same_ca_cert "${data_dir}"; then
+            set_security "${config}" ca_key "${MAIN_NEW_KEY}"
+            return
+        fi
+        own_ca=1
     fi
 
     old_key="${data_dir}/ca.key"
@@ -456,8 +473,8 @@ isolate() {
     # (an instance sharing the main CA keeps it: only one with its own CA
     # certificate, or none yet, is given its own place, so its `setup`
     # cannot replace the main CA's key)
-    if [ -n "${inherited}" ] && [ "${named}" = "${inherited}" ] \
-        && ! same_ca_cert "${data_dir}"; then
+    if [ -n "${own_ca}" ] || { [ -n "${inherited}" ] && [ "${named}" = "${inherited}" ] \
+        && ! same_ca_cert "${data_dir}"; }; then
         named=""
     fi
     if [ -n "${named}" ] && [ "${named}" != "${new_key}" ]; then

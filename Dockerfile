@@ -93,7 +93,8 @@ COPY packaging/config/config.toml.example /etc/corevpn/config.toml.example
 # directory: only a volume mounted for the web UI provides one, so `setup` in
 # a server container whose COREVPN_CA_KEY names it (as the Compose file
 # sets) refuses to put a key where it would be lost or the server could
-# read it; run setup in the web UI's container instead.
+# read it; run setup where that volume is mounted instead (Compose:
+# `docker compose run --rm corevpn-setup`).
 RUN chown -R corevpn:corevpn /var/lib/corevpn /var/lib/corevpn-revocation /var/log/corevpn /run/corevpn \
     && chmod 750 /var/lib/corevpn /var/log/corevpn /run/corevpn \
     && chmod 755 /var/lib/corevpn-revocation \

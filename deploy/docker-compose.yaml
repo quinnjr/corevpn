@@ -44,6 +44,26 @@ services:
       - corevpn-data:/var/lib/corevpn
       - corevpn-ca:/var/lib/corevpn-ca
 
+  # One-shot: creates the PKI and config, with the CA key in corevpn-ca
+  # (the only container that can write both volumes):
+  #   docker compose run --rm corevpn-setup
+  corevpn-setup:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: corevpn:latest
+    profiles: ["setup"]
+    restart: "no"
+    environment:
+      - COREVPN_REVOCATION_LIST=/var/lib/corevpn-revocation/revoked-clients.json
+      - COREVPN_CA_KEY=/var/lib/corevpn-ca/ca.key
+    volumes:
+      - ./config:/etc/corevpn
+      - corevpn-data:/var/lib/corevpn
+      - corevpn-revocation:/var/lib/corevpn-revocation
+      - corevpn-ca:/var/lib/corevpn-ca
+    command: ["setup", "--data-dir", "/var/lib/corevpn"]
+
   corevpn-server:
     build:
       context: ..
@@ -73,7 +93,7 @@ services:
       - COREVPN_ADMIN_PASSWORD=${COREVPN_ADMIN_PASSWORD:-changeme}
       - COREVPN_REVOCATION_LIST=/var/lib/corevpn-revocation/revoked-clients.json
       # (not mounted here: `setup` in this container refuses rather than
-      # leave a new CA key in corevpn-data; run it in corevpn-web)
+      # leave a new CA key in corevpn-data; run corevpn-setup)
       - COREVPN_CA_KEY=/var/lib/corevpn-ca/ca.key
 
     volumes:

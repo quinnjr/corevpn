@@ -172,8 +172,10 @@ sudo make install-openrc # OpenRC
 git clone https://github.com/quinnjr/corevpn.git
 cd corevpn/deploy
 
-# Standard deployment
-docker-compose up -d
+# Standard deployment: create the PKI once (the CA key goes in a volume
+# only the web UI mounts), then start
+docker compose run --rm corevpn-setup
+docker compose up -d
 
 # Ghost mode
 docker-compose -f docker-compose.ghost.yaml up -d

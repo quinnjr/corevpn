@@ -757,6 +757,31 @@ fn keep_copy(path: &Path, copy: &Path) -> std::io::Result<()> {
     if meta.file_type().is_symlink() {
         return std::os::unix::fs::symlink(std::fs::read_link(path)?, copy);
     }
+    // Read only the file looked at: never through a link or FIFO swapped in
+    // since (the directory's owner could, to have root copy another file)
+    let mut source = std::fs::OpenOptions::new();
+    source.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        source.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut from = source.open(path)?;
+    let opened = from.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !opened.is_file() || opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+            return Err(std::io::Error::other(format!(
+                "{} changed while being copied",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    if !opened.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -766,7 +791,6 @@ fn keep_copy(path: &Path, copy: &Path) -> std::io::Result<()> {
     }
     let mut out = options.open(copy)?;
     let copied = (|| {
-        let mut from = std::fs::File::open(path)?;
         std::io::copy(&mut from, &mut out)?;
         #[cfg(unix)]
         {
@@ -1061,6 +1085,23 @@ mod tests {
             std::fs::read_to_string(data.join("ca.crt")).unwrap(),
             old_crt
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_is_only_ever_of_a_regular_file() {
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("ca.crt");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return;
+        }
+        NO_HARD_LINKS.set(true);
+        // (never read: it would hang, or copy what a writer sends)
+        let copied = keep_copy(&fifo, &dir.path().join("copy"));
+        NO_HARD_LINKS.set(false);
+        assert!(copied.is_err());
+        assert!(!dir.path().join("copy").exists());
     }
 
     #[cfg(unix)]
@@ -1435,10 +1476,28 @@ mod tests {
         config.security.tls_auth = true;
         std::fs::remove_file(config.ta_key_path()).unwrap();
         assert!(config.client_ta_key().unwrap().is_none(), "absent");
-        // An unreadable key is an error, not a config without tls-auth
+        // What the server cannot use either (a directory, not text) means
+        // no tls-auth, as for the server
         std::fs::create_dir(config.ta_key_path()).unwrap();
-        assert!(config.client_ta_key().is_err());
+        assert_eq!(config.client_ta_key().unwrap(), None, "a directory");
         std::fs::remove_dir(config.ta_key_path()).unwrap();
+        std::fs::write(config.ta_key_path(), [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(config.client_ta_key().unwrap(), None, "not text");
+        std::fs::remove_file(config.ta_key_path()).unwrap();
+        // One this user cannot read (the server may) is an error, not a
+        // config without tls-auth
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(config.ta_key_path(), "x").unwrap();
+            std::fs::set_permissions(config.ta_key_path(), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            // (root reads anyway)
+            if std::fs::read(config.ta_key_path()).is_err() {
+                assert!(config.client_ta_key().is_err(), "unreadable");
+            }
+            std::fs::remove_file(config.ta_key_path()).unwrap();
+        }
         // Only a static key comes out: never another file a link (or a
         // replaced ta.key) points to, such as the CA's private key; what is
         // not a static key (e.g. empty) means no tls-auth, as for the server
