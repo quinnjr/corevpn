@@ -27,7 +27,9 @@
 set -u
 # (the run's own stderr, kept: a signal handled inside a command whose
 # stderr is silenced still reports what it did; see on_signal)
-exec 9>&2
+# (and /dev/null if it was closed; never kept open in a service started
+# here, see the `9>&-` there)
+command exec 9>&2 || exec 9>/dev/null
 
 CA_ROOT=/var/lib/corevpn-ca
 REV_ROOT=/var/lib/corevpn-revocation
@@ -79,7 +81,7 @@ in_dir() {
 as_user() {
     u="$(user_name "$1")" c="$2"
     shift 2
-    su -s /bin/sh -c "${c}" "${u}" "$@"
+    su -s /bin/sh -c "${c}" "${u}" "$@" 9>&-
 }
 
 # uid_of USER: USER's uid (USER itself if a number: BusyBox id takes only
@@ -859,11 +861,21 @@ interrupted() {
             # (the original still in place, e.g. interrupted between link
             # and unlink, or while copying: the staged file is a link to
             # it, or a copy, maybe partial, and simply goes)
-            if in_dir "$(dirname "${take_from}")" sh -c '[ -e "$0" ] || [ -L "$0" ]' \
-                "$(basename "${take_from}")"; then
+            if [ -n "${take_copied:-}" ] \
+                || in_dir "$(dirname "${take_from}")" sh -c '[ "$0" -ef "$1" ]' \
+                    "$(basename "${take_from}")" "${stage}/file"; then
                 unlink "${stage}/file"
                 rmdir "${stage}"
                 warn "${take_from}: interrupted while being moved; left in place"
+                stage="" take_from="" take_to="" take_named="" take_copied=""
+            elif in_dir "$(dirname "${take_from}")" sh -c '[ -e "$0" ] || [ -L "$0" ]' \
+                "$(basename "${take_from}")"; then
+                # (another file there since, e.g. a list a revocation just
+                # made: neither is lost)
+                warn "${take_from} was being moved when interrupted, and another" \
+                     "file is there now: the original is ${stage}/file; keep what" \
+                     "you need of both (for a revocation list, every entry), then" \
+                     "run $0 again"
                 stage="" take_from="" take_to="" take_named="" take_copied=""
             else
                 put_back "${take_from}" "interrupted while being moved"
@@ -884,7 +896,7 @@ resume_web() {
         # (OpenRC reads the init script as it starts it; on Alpine the
         # openrc subpackage, upgraded in the same transaction, restarts it
         # with its new one)
-        openrc) rc-service corevpn-web start >/dev/null 2>&1 || true ;;
+        openrc) rc-service corevpn-web start >/dev/null 2>&1 9>&- || true ;;
     esac
     web_paused=""
 }
@@ -933,9 +945,9 @@ restart_running() {
         systemctl try-restart corevpn-web.service >/dev/null 2>&1 || true
     elif command -v rc-service >/dev/null 2>&1; then
         if ! { [ -f "${HOLD}" ] && grep -qxF corevpn-server.service "${HOLD}"; }; then
-            rc-service --ifstarted corevpn-server restart >/dev/null 2>&1 || true
+            rc-service --ifstarted corevpn-server restart >/dev/null 2>&1 9>&- || true
         fi
-        rc-service --ifstarted corevpn-web restart >/dev/null 2>&1 || true
+        rc-service --ifstarted corevpn-web restart >/dev/null 2>&1 9>&- || true
     fi
 }
 

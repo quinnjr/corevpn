@@ -484,13 +484,33 @@ async fn run_doctor(
         }
 
         print!("Checking TLS auth key... ");
-        if config.ta_key_path().exists() {
-            println!("{} Found", CHECK);
-        } else if config.security.tls_auth {
-            println!("{} Not found (tls_auth enabled)", WARN);
-            issues.push("TLS auth key missing but tls_auth is enabled".to_string());
-        } else {
+        // (read as the server and web UI read it: one they refuse is an
+        // issue, not "found")
+        if !config.security.tls_auth {
             println!("{} Not required", CHECK);
+        } else {
+            match config.client_ta_key() {
+                Ok(Some(_)) => println!("{} Found", CHECK),
+                Ok(None) if config.ta_key_path().exists() => {
+                    println!("{} Empty or not a text file (tls_auth enabled)", WARN);
+                    issues.push(
+                        "TLS auth key is empty or not a text file: the server runs, and \
+                         clients are issued, without tls-auth"
+                            .to_string(),
+                    );
+                }
+                Ok(None) => {
+                    println!("{} Not found (tls_auth enabled)", WARN);
+                    issues.push("TLS auth key missing but tls_auth is enabled".to_string());
+                }
+                Err(e) => {
+                    println!("{} {e}", CROSS);
+                    issues.push(format!(
+                        "TLS auth key unusable ({e}): the server refuses to start on it; \
+                         regenerate it with setup, or fix its permissions"
+                    ));
+                }
+            }
         }
 
         // Check network
