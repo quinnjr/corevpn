@@ -361,7 +361,13 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
     // memory)
     let ca_key = config.ca_key_path();
     if let Err(e) = corevpn_config::generator::open_regular_file(&ca_key) {
-        if e.kind() != std::io::ErrorKind::NotFound {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            warn!(
+                "No CA key at {}: client configs cannot be issued until there is one \
+                 (run setup, or check security.ca_key / COREVPN_CA_KEY)",
+                ca_key.display()
+            );
+        } else {
             error!(
                 "Cannot read the CA key {}: {e}. Client configs cannot be issued until this \
                  user can (packages: see the warnings of isolate-ca-key, in /usr/lib/corevpn \

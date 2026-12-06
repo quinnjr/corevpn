@@ -263,6 +263,22 @@ set_env() {
     done
 }
 
+# clear_old_backup FILE: a backup an interrupted `setup` left (a hard link
+# to FILE) would make it look hard-linked elsewhere and keep it from
+# moving: removed (by the server's user, who owns the data directory: not
+# root, whom a swapped directory could steer elsewhere); another file there
+# is warned about
+clear_old_backup() {
+    if [ -f "$1.corevpn-old" ] && [ "$1" -ef "$1.corevpn-old" ]; then
+        as_user "${SERVER_USER}" 'unlink "$0"' "$1.corevpn-old"
+    fi
+    if [ -e "$1.corevpn-old" ] || [ -L "$1.corevpn-old" ]; then
+        warn "$1.corevpn-old, a replaced file an interrupted setup left (maybe" \
+             "a CA key), is readable by the VPN server: remove it (or keep it" \
+             "elsewhere if you still need it)"
+    fi
+}
+
 # move_env_item VAR OLD NEW MODE DIR DIR_MODE CONSEQUENCE: moves OLD (in a
 # data directory, named by VAR in env_files) to NEW in DIR, the web UI's
 # user's, and names NEW there instead; CONSEQUENCE says what fails until
@@ -281,6 +297,7 @@ move_env_item() {
                  "right one in $3, remove the other and run $0 again (until then $7)"
             return 0
         fi
+        clear_old_backup "$2"
         if ! take_file "$2" "$3" "$4"; then
             warn "until $2 is moved, $7"
             return 0
@@ -798,6 +815,13 @@ isolate() {
             if [ -n "${value}" ] && [ "${leftover}" -ef "${env_path}" ]; then
                 continue
             fi
+            # (shell syntax: it may be the very key the variable names)
+            if [ -z "${env_path}" ] && { [ -e "${leftover}" ] || [ -L "${leftover}" ]; }; then
+                warn "${leftover} is a CA key the VPN server can read; if it is not" \
+                     "the one ${value} names, remove it (else move the key out of the" \
+                     "data directory and update the environment file)"
+                continue
+            fi
             if [ -e "${leftover}" ] || [ -L "${leftover}" ]; then
                 warn "${leftover} is a CA key the VPN server can read, besides the" \
                      "one the environment names: remove it (or keep it elsewhere if" \
@@ -867,18 +891,7 @@ isolate() {
                  "(until then the web UI cannot issue client configs)"
             return 0
         fi
-        # A backup an interrupted `setup` left (a hard link to the key) would
-        # make the key look hard-linked elsewhere and keep it from moving
-        # (unlinked by the server's user, who owns the data directory: not
-        # root, whom a swapped directory could steer elsewhere)
-        if [ -f "${old_key}.corevpn-old" ] && [ "${old_key}" -ef "${old_key}.corevpn-old" ]; then
-            as_user "${SERVER_USER}" 'unlink "$0"' "${old_key}.corevpn-old"
-        fi
-        if [ -e "${old_key}.corevpn-old" ] || [ -L "${old_key}.corevpn-old" ]; then
-            warn "${old_key}.corevpn-old, a replaced CA key an interrupted setup" \
-                 "left, is readable by the VPN server: remove it (or keep it" \
-                 "elsewhere if you still need that CA)"
-        fi
+        clear_old_backup "${old_key}"
         if ! take_file "${old_key}" "${new_key}" 0600; then
             warn "nothing can issue until a CA key is in place"
             return 0
@@ -1013,6 +1026,32 @@ for config in /etc/corevpn/*/config.toml; do
                     set_security "${config}" "$1" "${new}" || status=1
                 fi
             done
+            # (a key or list of its own in the main data directory, which
+            # nothing here moves, is still in the server's reach)
+            at="$(effective "${config}" "${main_data_dir}" ca_key ca.key COREVPN_CA_KEY)"
+            case "${at}" in
+                "${main_data_dir}"/*)
+                    if [ "${at}" != "${MAIN_NEW_KEY:-}" ] && [ "${at}" != "${main_data_dir}/ca.key" ] \
+                        && { [ -e "${at}" ] || [ -L "${at}" ]; }; then
+                        warn "${config} names the CA key ${at}, in the VPN server's data" \
+                             "directory, where the server can read it: move it (e.g. to" \
+                             "${CA_ROOT}/${name}/ca.key) and update the config"
+                    fi
+                    ;;
+            esac
+            at="$(effective "${config}" "${main_data_dir}" revocation_list \
+                revoked-clients.json COREVPN_REVOCATION_LIST)"
+            case "${at}" in
+                "${main_data_dir}"/*)
+                    if [ "${at}" != "${MAIN_NEW_LIST:-}" ] \
+                        && [ "${at}" != "${main_data_dir}/revoked-clients.json" ]; then
+                        warn "${config} names the revocation list ${at}, in the VPN" \
+                             "server's data directory, which the web UI cannot write:" \
+                             "move it (e.g. to ${REV_ROOT}/${name}/revoked-clients.json)" \
+                             "and update the config"
+                    fi
+                    ;;
+            esac
             continue
         fi
         isolate "${config}" "${CA_ROOT}/${name}" "${REV_ROOT}/${name}" "${main_key}" \

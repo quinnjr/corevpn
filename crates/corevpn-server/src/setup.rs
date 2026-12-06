@@ -28,6 +28,22 @@ struct PkiLocations {
     revocation_list: Option<PathBuf>,
 }
 
+/// Refuses a revocation list whose directory (other than the data
+/// directory, which setup makes) does not exist
+fn check_list_dir(list: &Path, data_dir: &Path) -> Result<()> {
+    let list = data_dir.join(list);
+    if let Some(dir) = list.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if dir != data_dir && !dir.is_dir() {
+            anyhow::bail!(
+                "The revocation list's directory {} does not exist: create it, owned by \
+                 the user that revokes (e.g. the web UI's) and mode 0750",
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The value a service reading `files` in order gets for `var` (the first
 /// that sets it), with that file. One that cannot be read may set it: an
 /// error, not "unset".
@@ -143,6 +159,11 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
             ServerConfig::ca_key_for_new_pki(&config_path, data_dir).map_err(anyhow::Error::msg)?
         }
     };
+    // (so must the revocation list's, which nothing makes: the web UI could
+    // not record revocations there)
+    if let Some(list) = &revocation_list {
+        check_list_dir(list, data_dir)?;
+    }
     // The CA key's directory must exist (setup does not make it root's):
     // refused here, before anything is asked or made
     let key_path = ca_key
@@ -706,6 +727,15 @@ fn setup_okta_oauth(theme: &ColorfulTheme) -> Result<corevpn_config::server::OAu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_revocation_list_needs_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        assert!(check_list_dir(Path::new("revoked-clients.json"), &data).is_ok());
+        assert!(check_list_dir(&dir.path().join("list.json"), &data).is_ok());
+        assert!(check_list_dir(&dir.path().join("none/list.json"), &data).is_err());
+    }
 
     #[test]
     fn a_service_gets_the_first_value_its_files_set() {
