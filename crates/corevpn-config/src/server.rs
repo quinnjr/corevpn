@@ -138,13 +138,14 @@ pub fn same_place(a: &Path, b: &Path) -> bool {
 /// The value environment file `text` gives `var`, as `env_file_value`;
 /// with `openrc`, as the OpenRC services' shell reads it (an unquoted value
 /// ends at a blank before `#`)
+#[cfg(test)]
 fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
     env_text_value_as_written(text, var, openrc).0
 }
 
-/// [`env_text_value`], and whether that value was kept as written (outside
-/// OpenRC, a quoted value followed by other text, which systemd reads
-/// otherwise)
+/// The value environment file `text` gives `var` (as `env_text_value`
+/// reads it), and whether it was kept as written (outside OpenRC, a quoted
+/// value followed by other text, which systemd reads otherwise)
 fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<String>, bool) {
     let mut value = None;
     let mut as_written = false;
