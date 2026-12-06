@@ -472,7 +472,7 @@ impl VpnServer {
         let tls_config = Self::load_tls_config(&config, revocation.clone())?;
 
         // Load tls-auth key if enabled
-        let tls_auth_key = Self::load_tls_auth_key(&config);
+        let tls_auth_key = Self::load_tls_auth_key(&config)?;
 
         // Initialize connection logger
         let connection_logger = create_logger(&config.logging).await?;
@@ -577,16 +577,16 @@ impl VpnServer {
     }
 
     /// Load tls-auth key from ta.key file if tls_auth is enabled in config
-    fn load_tls_auth_key(config: &ServerConfig) -> Option<Arc<[u8; 256]>> {
+    /// The tls-auth key, or `None` (with a warning) where the web UI also
+    /// issues without one: no file, or one that is not a key. One that
+    /// cannot be read is an error, as for the web UI: running without
+    /// tls-auth then would refuse every client it issues with it.
+    fn load_tls_auth_key(config: &ServerConfig) -> Result<Option<Arc<[u8; 256]>>> {
         if !config.security.tls_auth {
-            return None;
+            return Ok(None);
         }
 
         let ta_path = config.ta_key_path();
-        if !ta_path.exists() {
-            warn!("tls-auth enabled but ta.key not found at {:?}", ta_path);
-            return None;
-        }
 
         // (read as the web UI reads it for client configs, so both agree on
         // whether there is a key: a regular file, without blocking, at most
@@ -595,17 +595,26 @@ impl VpnServer {
             Ok(pem) => match parse_static_key(&pem) {
                 Ok(key) => {
                     info!("tls-auth key loaded from {:?}", ta_path);
-                    Some(Arc::new(key))
+                    Ok(Some(Arc::new(key)))
                 }
                 Err(e) => {
                     warn!("Failed to parse tls-auth key: {}", e);
-                    None
+                    Ok(None)
                 }
             },
-            Err(e) => {
-                warn!("Failed to read tls-auth key file: {}", e);
-                None
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                warn!("tls-auth enabled but ta.key not found at {:?}", ta_path);
+                Ok(None)
             }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                warn!("Failed to read tls-auth key file: {}", e);
+                Ok(None)
+            }
+            Err(e) => Err(anyhow::anyhow!(
+                "Cannot read the tls-auth key {}: {e} (the web UI issues client \
+                 configs with it, so the server must use it too)",
+                ta_path.display()
+            )),
         }
     }
 
@@ -4207,6 +4216,30 @@ mod revocation_tests {
         config.server.data_dir = dir.to_path_buf();
         config.logging.connection_mode = ConnectionLogMode::None;
         VpnServer::new(config).await.unwrap()
+    }
+
+    #[test]
+    fn a_ta_key_the_server_cannot_read_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.path().to_path_buf();
+        config.security.tls_auth = true;
+        // (none, or not a key: without tls-auth, as the web UI issues)
+        assert!(VpnServer::load_tls_auth_key(&config).unwrap().is_none());
+        std::fs::create_dir(config.ta_key_path()).unwrap();
+        assert!(VpnServer::load_tls_auth_key(&config).unwrap().is_none());
+        std::fs::remove_dir(config.ta_key_path()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(config.ta_key_path(), "x").unwrap();
+            std::fs::set_permissions(config.ta_key_path(), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            // (root reads anyway)
+            if std::fs::read(config.ta_key_path()).is_err() {
+                assert!(VpnServer::load_tls_auth_key(&config).is_err());
+            }
+        }
     }
 
     #[test]

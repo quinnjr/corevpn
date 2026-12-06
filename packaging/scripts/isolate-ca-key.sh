@@ -116,11 +116,14 @@ env_value() {
 
 # Whether the services of CONFIG (with data directory DATA_DIR) get VAR
 # from their environment: its environment file, else (the main config,
-# under OpenRC) each service's own conf.d file. Warns if it names a path in
-# DATA_DIR (which the move leaves), or if the services would get different
-# values (then nothing is moved for VAR either).
+# under OpenRC) each service's own conf.d file. 0: they do, from a place
+# the caller leaves alone (with a warning if the services would get
+# different values, or the web UI cannot use it); 1: they do not; 2: they
+# do, and it is in DATA_DIR (env_path), which the caller moves, renaming it
+# in the files (env_files) with set_env.
 env_overrides() {
     file="$(dirname "$1")/environment"
+    env_files="${file}"
     value="$(env_value "${file}" "$3")"
     if [ -z "${value}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
         server_value="$(env_value /etc/conf.d/corevpn-server "$3")"
@@ -132,26 +135,95 @@ env_overrides() {
             return 0
         fi
         value="${server_value}" file=/etc/conf.d/corevpn-server
+        env_files="/etc/conf.d/corevpn-server /etc/conf.d/corevpn-web"
     fi
     if [ -z "${value}" ]; then
         return 1
     fi
+    # (resolved as the services do: relative to the data directory)
     case "${value}" in
-        "$2"/* | [!/]*)
-            warn "${file} sets $3=${value}, in the VPN server's data directory," \
-                 "which the web UI (${WEB_USER}) cannot write and the server can" \
-                 "read: move it (e.g. under ${CA_ROOT} or ${REV_ROOT}) and update ${file}" \
-                 "(until then the web UI cannot issue client configs or record" \
-                 "revocations)"
-            ;;
-        *)
-            case "$3" in
-                COREVPN_CA_KEY) web_can_use "${value}" key ;;
-                *) web_can_use "${value}" list ;;
-            esac
+        /*) env_path="$(norm "${value}")" ;;
+        ../* | */../* | */.. | ..) env_path="$(beside "$2" "${value}")" ;;
+        *) env_path="$(norm "$2/${value}")" ;;
+    esac
+    case "${env_path}" in
+        "$2"/*)
+            return 2
             ;;
     esac
+    case "$3" in
+        COREVPN_CA_KEY) web_can_use "${env_path}" key ;;
+        *) web_can_use "${env_path}" list ;;
+    esac
     return 0
+}
+
+# set_env VAR VALUE: sets VAR to VALUE wherever env_files (from
+# env_overrides) set it, keeping each file's owner and mode
+set_env() {
+    for f in ${env_files}; do
+        if [ ! -f "${f}" ]; then
+            continue
+        fi
+        if [ -L "${f}" ]; then
+            f="$(readlink -f "${f}")"
+        fi
+        tmp="${f}.corevpn-tmp"
+        if ! cp -p "${f}" "${tmp}"; then
+            unlink "${tmp}" 2>/dev/null
+            warn "could not rewrite ${f}"
+            return 1
+        fi
+        # (through the environment: awk -v would interpret backslashes)
+        VAR_NAME="$1" VAR_VALUE="$2" awk '
+            {
+                l = $0
+                sub(/\r$/, "", l)
+            }
+            l ~ ("^[[:space:]]*(export[[:space:]]+)?" ENVIRON["VAR_NAME"] "[[:space:]]*=") {
+                e = ""
+                if (l ~ /^[[:space:]]*export[[:space:]]/) { e = "export " }
+                print e ENVIRON["VAR_NAME"] "=" ENVIRON["VAR_VALUE"]
+                next
+            }
+            { print }
+        ' "${f}" > "${tmp}" && mv -f "${tmp}" "${f}" && continue
+        unlink "${tmp}" 2>/dev/null
+        warn "could not rewrite ${f} (left as it was)"
+        return 1
+    done
+}
+
+# move_env_item VAR OLD NEW MODE DIR DIR_MODE CONSEQUENCE: moves OLD (in a
+# data directory, named by VAR in env_files) to NEW in DIR, the web UI's
+# user's, and names NEW there instead; CONSEQUENCE says what fails until
+# OLD is moved
+move_env_item() {
+    case "$3" in
+        *\"* | *\\* | *[[:space:]]*)
+            warn "not naming $3 in ${env_files}: a quote, backslash or blank in the path"
+            return 1
+            ;;
+    esac
+    web_dir "$5" "$6" || return 1
+    if [ -e "$2" ] || [ -L "$2" ]; then
+        if [ -e "$3" ] || [ -L "$3" ]; then
+            warn "both $2 (named by $1 in ${env_files}) and $3 exist: keep the" \
+                 "right one in $3, remove the other and run $0 again (until then $7)"
+            return 0
+        fi
+        if ! take_file "$2" "$3" "$4"; then
+            warn "until $2 is moved, $7"
+            return 0
+        fi
+        if ! set_env "$1" "$3"; then
+            undo_take "$3" "$2"
+            return 1
+        fi
+        commit_take
+        return 0
+    fi
+    set_env "$1" "$3"
 }
 
 # web_can_use PATH key|list: warns unless the web UI's user, which issues
@@ -169,6 +241,17 @@ web_can_use() {
         warn "the web UI (${WEB_USER}) cannot write $(dirname "$1"), where the" \
              "revocation list $1 is: give it that user (or the ${GROUP} group," \
              "writable); until then it cannot record revocations"
+    elif [ -d /run/systemd/system ]; then
+        # (its unit lets it write only there)
+        case "$(dirname "$1")" in
+            "${REV_ROOT}" | "${REV_ROOT}"/*) ;;
+            *)
+                warn "the web UI's systemd unit lets it write only under ${REV_ROOT}," \
+                     "not $(dirname "$1"), where the revocation list $1 is: add" \
+                     "ReadWritePaths=$(dirname "$1") (systemctl edit corevpn-web);" \
+                     "until then it cannot record revocations"
+                ;;
+        esac
     fi
 }
 
@@ -405,8 +488,15 @@ undo_take() {
 # the server (group corevpn) reads, instead of the server's data directory
 # (which then need not be writable by the group)
 isolate_revocations() {
-    if env_overrides "$1" "$2" COREVPN_REVOCATION_LIST; then
+    rc=0
+    env_overrides "$1" "$2" COREVPN_REVOCATION_LIST || rc=$?
+    if [ "${rc}" = 0 ]; then
         return 0
+    fi
+    if [ "${rc}" = 2 ]; then
+        move_env_item COREVPN_REVOCATION_LIST "${env_path}" "$3/revoked-clients.json" \
+            0644 "$3" 0750 "the web UI cannot record revocations"
+        return
     fi
     # The main config's list (where it is, or was before this run moved
     # it), named by an instance
@@ -495,6 +585,7 @@ isolate_revocations() {
         return 0
     fi
     set_security "$1" revocation_list "${new_list}"
+    web_can_use "${new_list}" list
 }
 
 # isolate CONFIG CA_DIR REV_DIR [INHERITED_KEY [MAIN_CA_CERT]]: the CA key
@@ -550,16 +641,19 @@ isolate() {
 
     isolate_revocations "${config}" "${data_dir}" "${rev_dir}" || status=1
 
-    if env_overrides "${config}" "${data_dir}" COREVPN_CA_KEY; then
+    rc=0
+    env_overrides "${config}" "${data_dir}" COREVPN_CA_KEY || rc=$?
+    if [ "${rc}" = 2 ]; then
+        # (named in the data directory: moved, as the config's would be)
+        move_env_item COREVPN_CA_KEY "${env_path}" "${new_key}" 0600 "${ca_dir}" 0700 \
+            "nothing can issue client configs"
+        return
+    fi
+    if [ "${rc}" = 0 ]; then
         # (the environment names the key, but one left in the data
         # directory is still within the server's reach)
-        # (not the one it names, of which env_overrides warned already)
-        case "${value}" in
-            /*) named_key="${value}" ;;
-            *) named_key="${data_dir}/${value}" ;;
-        esac
         for leftover in "${data_dir}/ca.key" "${data_dir}/ca.key.corevpn-old"; do
-            if [ -n "${value}" ] && [ "${leftover}" -ef "${named_key}" ]; then
+            if [ -n "${value}" ] && [ "${leftover}" -ef "${env_path}" ]; then
                 continue
             fi
             if [ -e "${leftover}" ] || [ -L "${leftover}" ]; then
@@ -659,6 +753,9 @@ isolate() {
     if [ -z "${named}" ]; then
         set_security "${config}" ca_key "${new_key}"
     fi
+    # (one in place already may be another user's, e.g. a recreated
+    # corevpn-web's old uid)
+    web_can_use "${new_key}" key
 }
 
 # The roots, in /var/lib (root's): created and owned by root's hand.
@@ -699,14 +796,9 @@ if [ -f /etc/corevpn/config.toml ]; then
     MAIN_NEW_KEY="$(resolved /etc/corevpn/config.toml "${main_data_dir}" ca_key ca.key)"
     MAIN_OLD_LIST="${old_main_list}"
     MAIN_NEW_LIST="$(resolved /etc/corevpn/config.toml "${main_data_dir}" revocation_list revoked-clients.json)"
-    # The main config's own key, which an instance config copied from it names
-    main_key="$(toml_value /etc/corevpn/config.toml security ca_key)"
-    case "${main_key}" in
-        "") main_key="${CA_ROOT}/ca.key" ;;
-        /*) ;;
-        *) main_key="${main_data_dir}/${main_key}" ;;
-    esac
-    main_key="$(norm "${main_key}")"
+    # The main config's own key, which an instance config copied from it
+    # names (where it is: in the data directory still, if it could not move)
+    main_key="${MAIN_NEW_KEY}"
 fi
 for config in /etc/corevpn/*/config.toml; do
     if [ -f "${config}" ]; then
@@ -726,7 +818,7 @@ for config in /etc/corevpn/*/config.toml; do
                 if [ -n "${new}" ] && [ "${at}" != "${new}" ] \
                     && { [ "${at}" = "${old}" ] || { [ "${at}" = "${main_data_dir}/$2" ] \
                         && [ ! -e "${at}" ] && [ ! -L "${at}" ]; }; } \
-                    && ! env_overrides "${config}" "${main_data_dir}" "$5"; then
+                    && { env_overrides "${config}" "${main_data_dir}" "$5"; [ $? = 1 ]; }; then
                     set_security "${config}" "$1" "${new}" || status=1
                 fi
             done
