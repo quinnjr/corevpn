@@ -236,7 +236,7 @@ impl GeneratedConfig {
 /// Read a text file the VPN server may have planted something at (its data
 /// directory): opened without blocking (a FIFO cannot hang the reader), only
 /// a regular file (after links, as Kubernetes Secret files are), and at most
-/// `limit` bytes.
+/// `limit` bytes (a larger file is an error).
 pub fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<String> {
     use std::io::Read;
     let mut options = std::fs::OpenOptions::new();
@@ -254,7 +254,14 @@ pub fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<String> {
         ));
     }
     let mut text = String::new();
-    file.take(limit).read_to_string(&mut text)?;
+    file.take(limit.saturating_add(1))
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: larger than {limit} bytes", path.display()),
+        ));
+    }
     Ok(text)
 }
 
@@ -601,6 +608,18 @@ pub fn initialize_pki_with_ca_key(
             });
         if let Err(e) = written {
             remove_staged(&files[..=i]);
+            // A directory this user cannot write, holding files it can (as
+            // `setup` could rewrite before staging): rewritten in place, one
+            // by one, never through a link (not all-or-nothing, as staging is)
+            let rewritable = files
+                .iter()
+                .all(|(path, _, _)| fs::symlink_metadata(path).is_ok_and(|m| m.is_file()));
+            if e.kind() == std::io::ErrorKind::PermissionDenied && rewritable {
+                for (path, content, mode) in &files {
+                    rewrite_in_place(path, content, *mode)?;
+                }
+                return Ok((ca, ta_key));
+            }
             return Err(e.into());
         }
     }
@@ -683,7 +702,12 @@ mod tests {
         let dir = tempdir().unwrap();
         let file = dir.path().join("ca.crt");
         std::fs::write(&file, "0123456789").unwrap();
-        assert_eq!(read_regular_file(&file, 4).unwrap(), "0123");
+        assert_eq!(read_regular_file(&file, 10).unwrap(), "0123456789");
+        let too_large = read_regular_file(&file, 9).unwrap_err();
+        assert!(
+            too_large.to_string().contains("larger than 9"),
+            "{too_large}"
+        );
         assert!(read_regular_file(dir.path(), 4).is_err(), "a directory");
         #[cfg(unix)]
         {
@@ -694,6 +718,38 @@ mod tests {
                 assert!(read_regular_file(&fifo, 4).is_err());
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pki_in_a_read_only_directory_is_rewritten_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        initialize_pki(&data, "old.example.com", "Test Org").unwrap();
+        let old_crt = std::fs::read_to_string(data.join("ca.crt")).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // (root writes anyway: nothing to test)
+        let probe = data.join("probe");
+        if std::fs::write(&probe, "").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let made = initialize_pki(&data, "new.example.com", "Test Org");
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        made.unwrap();
+        assert_ne!(
+            std::fs::read_to_string(data.join("ca.crt")).unwrap(),
+            old_crt
+        );
+        let mode = std::fs::metadata(data.join("ca.key"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]
@@ -920,13 +976,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         initialize_pki(dir.path(), "vpn.example.com", "Test Org").unwrap();
-        for (name, want) in [("ca.key", 0o600), ("server.key", 0o600), ("ta.key", 0o600)] {
+        for name in ["ca.key", "server.key", "ta.key"] {
             let mode = std::fs::metadata(dir.path().join(name))
                 .unwrap()
                 .permissions()
                 .mode()
                 & 0o777;
-            assert_eq!(mode, want, "{name}");
+            assert_eq!(mode, 0o600, "{name}");
         }
     }
 

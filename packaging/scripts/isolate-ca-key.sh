@@ -54,17 +54,30 @@ env_value() {
     ' "$1"
 }
 
-# Whether the environment file ENV of a config with data directory DATA_DIR
-# sets VAR; warns if it names a path in DATA_DIR (which the move leaves)
+# Whether the services of CONFIG (with data directory DATA_DIR) get VAR
+# from their environment: its environment file, and for the main config
+# the OpenRC conf.d files. Warns if it names a path in DATA_DIR (which the
+# move leaves).
 env_overrides() {
-    value="$(env_value "$1" "$3")"
+    files="$(dirname "$1")/environment"
+    if [ "$1" = /etc/corevpn/config.toml ]; then
+        files="${files} /etc/conf.d/corevpn-server /etc/conf.d/corevpn-web"
+    fi
+    value=""
+    for file in ${files}; do
+        value="$(env_value "${file}" "$3")"
+        if [ -n "${value}" ]; then
+            break
+        fi
+    done
     if [ -z "${value}" ]; then
         return 1
     fi
     case "${value}" in
         "$2"/* | [!/]*)
-            warn "$1 sets $3=${value}, in the VPN server's data directory:" \
-                 "move it (e.g. under ${CA_ROOT} or ${REV_ROOT}) and update $1"
+            warn "${file} sets $3=${value}, in the VPN server's data directory," \
+                 "which the web UI (${WEB_USER}) cannot write and the server can" \
+                 "read: move it (e.g. under ${CA_ROOT} or ${REV_ROOT}) and update ${file}"
             ;;
     esac
     return 0
@@ -105,10 +118,27 @@ toml_value() {
     ' "$1"
 }
 
+# Whether CONFIG writes its security settings other than as a [security]
+# table (`security.x = ...` or `security = { ... }`), which this script
+# neither reads nor can add to without breaking the config
+security_elsewhere() {
+    awk '
+        { sub(/\r$/, "") }
+        /^[[:space:]]*\[/ { in_root = 0; next }
+        in_root && /^[[:space:]]*"?security"?[[:space:]]*[.=]/ { found = 1; exit }
+        END { exit !found }
+    ' in_root=1 "$1"
+}
+
 # Set NAME in [security] of CONFIG to the path VALUE: replace an existing
 # (empty) NAME there, else add it after the [security] header, else add the
 # table.
 set_security() {
+    if security_elsewhere "$1"; then
+        warn "not setting $2 in $1, which writes security settings as dotted" \
+             "keys or an inline table: set security.$2 = \"$3\" yourself"
+        return 1
+    fi
     case "$3" in
         *\"* | *\\*)
             warn "not naming $3 in $1: a quote or backslash in the path"
@@ -181,13 +211,24 @@ take_file() {
 # the server (group corevpn) reads, instead of the server's data directory
 # (which then need not be writable by the group)
 isolate_revocations() {
-    if env_overrides "$(dirname "$1")/environment" "$2" COREVPN_REVOCATION_LIST; then
+    if env_overrides "$1" "$2" COREVPN_REVOCATION_LIST; then
         return 0
     fi
     # The main config's list, moved already: followed
+    at="$(resolved "$1" "$2" revocation_list revoked-clients.json)"
     if [ -n "${MAIN_OLD_LIST:-}" ] && [ "${MAIN_OLD_LIST}" != "${MAIN_NEW_LIST}" ] \
-        && [ "$(resolved "$1" "$2" revocation_list revoked-clients.json)" = "${MAIN_OLD_LIST}" ]; then
+        && [ "${at}" = "${MAIN_OLD_LIST}" ]; then
         set_security "$1" revocation_list "${MAIN_NEW_LIST}"
+        return
+    fi
+    # The main list named by an instance with its own CA (e.g. a config
+    # copied from the example): its revocations are its own
+    if [ -n "${MAIN_NEW_LIST:-}" ] && [ "${at}" = "${MAIN_NEW_LIST}" ] \
+        && ! cmp -s "$2/ca.crt" "${main_ca_cert}"; then
+        install -d -m 0750 -o "${WEB_USER}" -g "${GROUP}" "$3" || return 1
+        chown "${WEB_USER}:${GROUP}" "$3"
+        chmod 0750 "$3"
+        set_security "$1" revocation_list "$3/revoked-clients.json"
         return
     fi
     old_list="$2/revoked-clients.json"
@@ -222,10 +263,14 @@ isolate_revocations() {
     if [ -e "${old_list}" ] || [ -L "${old_list}" ]; then
         if [ -e "${new_list}" ] || [ -L "${new_list}" ]; then
             warn "both ${old_list} and ${new_list} exist: merge them into" \
-                 "${new_list}, remove the other and run $0 again"
+                 "${new_list}, remove the other and run $0 again (until then" \
+                 "the web UI cannot record revocations)"
             return 0
         fi
-        take_file "${old_list}" "${new_list}" 0644 || return 0
+        if ! take_file "${old_list}" "${new_list}" 0644; then
+            warn "until ${old_list} is moved, the web UI cannot record revocations"
+            return 0
+        fi
     fi
     set_security "$1" revocation_list "${new_list}"
 }
@@ -253,6 +298,13 @@ isolate() {
             ;;
     esac
 
+    if security_elsewhere "${config}"; then
+        warn "skipping ${config}: it writes security settings as dotted keys or" \
+             "an inline table, which this script cannot read; move its CA key" \
+             "and revocation list out of the data directory yourself"
+        return 1
+    fi
+
     data_dir="$(toml_value "${config}" server data_dir)"
     data_dir="${data_dir:-/var/lib/corevpn}"
 
@@ -267,7 +319,7 @@ isolate() {
 
     isolate_revocations "${config}" "${data_dir}" "${rev_dir}" || status=1
 
-    if env_overrides "$(dirname "${config}")/environment" "${data_dir}" COREVPN_CA_KEY; then
+    if env_overrides "${config}" "${data_dir}" COREVPN_CA_KEY; then
         return 0
     fi
     # The main config's key, moved already: followed
@@ -292,9 +344,9 @@ isolate() {
             ;;
     esac
     # (an instance sharing the main CA keeps it: only one with its own CA
-    # certificate and key in its own data directory is given its own place)
+    # certificate, or none yet, is given its own place, so its `setup`
+    # cannot replace the main CA's key)
     if [ -n "${inherited}" ] && [ "${named}" = "${inherited}" ] \
-        && { [ -e "${old_key}" ] || [ -L "${old_key}" ]; } \
         && ! cmp -s "${data_dir}/ca.crt" "${main_ca_cert}"; then
         named=""
     fi
@@ -385,7 +437,7 @@ for config in /etc/corevpn/*/config.toml; do
                 if [ -n "${new}" ] && [ "${at}" != "${new}" ] \
                     && { [ "${at}" = "${old}" ] || { [ "${at}" = "${main_data_dir}/$2" ] \
                         && [ ! -e "${at}" ] && [ ! -L "${at}" ]; }; } \
-                    && ! env_overrides "$(dirname "${config}")/environment" "${main_data_dir}" "$5"; then
+                    && ! env_overrides "${config}" "${main_data_dir}" "$5"; then
                     set_security "${config}" "$1" "${new}" || status=1
                 fi
             done

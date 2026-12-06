@@ -203,6 +203,30 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     let config_path = config_dir.join("config.toml");
     let mut config = ServerConfig::default_config(&public_host);
     config.server.data_dir = data_dir.to_path_buf();
+    // The services take these from their environment files over the
+    // config: a new PKI placed by the config alone would land where they do
+    // not look (and the key perhaps in the server's reach)
+    let mut env_files = vec![config_dir.join("environment")];
+    if config_dir == Path::new("/etc/corevpn") {
+        env_files.push(PathBuf::from("/etc/conf.d/corevpn-server"));
+        env_files.push(PathBuf::from("/etc/conf.d/corevpn-web"));
+    }
+    for var in ["COREVPN_CA_KEY", "COREVPN_REVOCATION_LIST"] {
+        if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
+            continue;
+        }
+        if let Some(file) = env_files
+            .iter()
+            .find(|file| corevpn_config::server::env_file_value(file, var).is_some())
+        {
+            anyhow::bail!(
+                "{} sets {var} for the services: set it for setup too (e.g. \
+                 `set -a; . {}; set +a` first), so the new PKI goes where they look",
+                file.display(),
+                file.display()
+            );
+        }
+    }
     // (and the revocation list where the replaced config kept it, e.g. the
     // packaged /var/lib/corevpn-revocation, which the web UI's user writes)
     let list_env = std::env::var_os("COREVPN_REVOCATION_LIST").filter(|v| !v.is_empty());

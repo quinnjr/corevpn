@@ -73,6 +73,27 @@ fn default_max_clients() -> u32 {
     1000
 }
 
+/// The value `file` (a systemd environment file or OpenRC conf.d file) gives
+/// `var` (its last assignment, quotes removed), if any
+pub fn env_file_value(file: &Path, var: &str) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let mut value = None;
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+        let Some(rest) = line.strip_prefix(var).and_then(|r| r.strip_prefix('=')) else {
+            continue;
+        };
+        let rest = rest.trim_end();
+        let unquoted = ['"', '\'']
+            .iter()
+            .find_map(|q| rest.strip_prefix(*q).and_then(|r| r.strip_suffix(*q)))
+            .unwrap_or(rest);
+        value = Some(unquoted.to_string());
+    }
+    value.filter(|v| !v.is_empty())
+}
+
 /// Whether two directory paths name one directory, compared resolved:
 /// `./data` and `data`, or a link and its target, are one directory
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -1105,9 +1126,11 @@ impl ServerConfig {
     /// The tls-auth key to put in client configs: only while the server
     /// uses tls-auth (`security.tls_auth`). A client wrapping its packets
     /// in tls-auth cannot talk to a server that does not.
-    /// A missing key is `None`; one that exists but cannot be read (e.g.
-    /// not readable by the web UI's user) is an error, so no config is
-    /// issued that its client could not connect with.
+    /// A missing key is `None`, as for the server, which then runs without
+    /// tls-auth (both read the same file: one data directory, or in
+    /// Kubernetes one Secret); one that exists but cannot be read (e.g. not
+    /// readable by the web UI's user) is an error, so no config is issued
+    /// that its client could not connect with.
     ///
     /// The VPN server can write the data directory, and the web UI that
     /// calls this can read the CA key, so the file is trusted for nothing
@@ -1311,6 +1334,23 @@ mod tests {
             read(dotted, &here.join("y")),
             Ok(Some(PathBuf::from("/k/ca.key")))
         );
+        // The services' environment file
+        let env = dir.path().join("environment");
+        std::fs::write(
+            &env,
+            "# x\nCOREVPN_CA_KEY=/a\nexport COREVPN_CA_KEY=\"/b\"\nOTHER=1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            env_file_value(&env, "COREVPN_CA_KEY").as_deref(),
+            Some("/b")
+        );
+        assert_eq!(env_file_value(&env, "COREVPN_REVOCATION_LIST"), None);
+        assert_eq!(
+            env_file_value(&dir.path().join("none"), "COREVPN_CA_KEY"),
+            None
+        );
+
         // The revocation list carries over only for the same directory
         let list = "[server]\ndata_dir = \"/var/lib/corevpn\"\n\
                     [security]\nrevocation_list = \"/var/lib/corevpn-revocation/r.json\"\n";

@@ -575,6 +575,10 @@ pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
         if line.starts_with('#') || line.starts_with('-') || line.is_empty() {
             continue;
         }
+        // (sliced by byte below: a multi-byte character would split)
+        if !line.is_ascii() {
+            return Err(CryptoError::InvalidPem("Invalid hex in static key".into()));
+        }
 
         // Parse hex line
         for i in (0..line.len()).step_by(2) {
@@ -870,6 +874,14 @@ mod tests {
             .unwrap();
         cert.ca_pem = ca.certificate_pem().to_string();
         assert!(cert.validate_chain().is_err());
+    }
+
+    #[test]
+    fn a_static_key_with_non_ascii_text_is_an_error_not_a_panic() {
+        let mut text = format_static_key(&generate_static_key());
+        text = text.replacen("\n", "\naé", 2);
+        assert!(parse_static_key(&text).is_err());
+        assert!(parse_static_key("aé").is_err());
     }
 
     #[test]
