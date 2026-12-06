@@ -5,7 +5,8 @@
 # The VPN server never mounts the CA private key: it lives in corevpn-ca,
 # which only corevpn-admin mounts. Create the PKI, then issue clients, with:
 #   docker compose -f docker-compose.ghost.yaml run --rm corevpn-admin
-#   docker compose -f docker-compose.ghost.yaml run --rm corevpn-admin \
+# (-T: no terminal, so the file gets only the config, with LF line ends)
+#   docker compose -f docker-compose.ghost.yaml run --rm -T corevpn-admin \
 #       client --user <name> --output /dev/stdout > <name>.ovpn
 
 services:

@@ -38,21 +38,32 @@ warn() {
     echo "corevpn: $*" >&2
 }
 
-# Run sh SCRIPT (with ARGS as $0, $1, ...) as USER: everything done inside
-# the web UI's directories (which that user can change under us, e.g. by
-# planting a link) is done as that user, never as root
 # in_dir DIR CMD...: runs CMD in DIR, entered without following a link
-# swapped in for it or a directory above (the server's user owns instance
-# data directories' parent); refused unless the directory entered really is
-# DIR. A name swapped after that no longer matters: CMD acts relative to it.
+# another user could have swapped in for it: refused unless the directory
+# entered is the one expected. Links above DIR, and DIR itself in a
+# directory only root can change (e.g. an admin's /var/lib/corevpn on
+# another disk), are followed; DIR in a directory another user can change
+# (the server's user owns instance data directories' parent) must be a
+# real directory. A name swapped after that no longer matters: CMD acts
+# relative to the directory entered.
 in_dir() {
     (
         dir="$1"
         shift
-        cd -P -- "${dir}" 2>/dev/null && [ "$(pwd -P)" = "${dir}" ] && "$@"
+        parent="$(readlink -f -- "$(dirname -- "${dir}")")" || exit 1
+        if [ "$(stat -L -c %u -- "${parent}")" = 0 ] \
+            && [ $((0$(stat -L -c %a -- "${parent}") & 022)) = 0 ]; then
+            real="$(readlink -f -- "${dir}")" || exit 1
+        else
+            real="$(norm "${parent}/$(basename -- "${dir}")")"
+        fi
+        cd -P -- "${dir}" 2>/dev/null && [ "$(pwd -P)" = "${real}" ] && "$@"
     )
 }
 
+# Run sh SCRIPT (with ARGS as $0, $1, ...) as USER: everything done inside
+# the web UI's directories (which that user can change under us, e.g. by
+# planting a link) is done as that user, never as root
 as_user() {
     u="$1" c="$2"
     shift 2
@@ -150,7 +161,21 @@ resolved() {
 # PATH with repeated and trailing slashes removed, so paths compare as
 # strings (`/var/lib/corevpn/` is `/var/lib/corevpn`)
 norm() {
-    printf '%s\n' "$1" | sed -e 's|//*|/|g' -e 's|\(.\)/$|\1|'
+    # (without following links, as the server joins paths: `.` and `..`
+    # resolved by name, so a key named `../corevpn-ca/ca.key` is outside)
+    printf '%s\n' "$1" | awk '{
+        n = split($0, part, "/")
+        k = 0
+        for (i = 1; i <= n; i++) {
+            if (part[i] == "" || part[i] == ".") { continue }
+            if (part[i] == "..") { if (k > 0) { k-- } else if (substr($0, 1, 1) != "/") { out[++k] = ".." } ; continue }
+            out[++k] = part[i]
+        }
+        p = ""
+        for (i = 1; i <= k; i++) { p = p (i > 1 ? "/" : "") out[i] }
+        if (substr($0, 1, 1) == "/") { p = "/" p } else if (p == "") { p = "." }
+        print p
+    }'
 }
 
 # The data directory CONFIG names (normalized), or the default
@@ -160,18 +185,19 @@ data_dir_of() {
 }
 
 # The value of KEY in TOML table SECTION of file CONFIG (a basic or literal
-# string), or nothing. Tolerates spacing, comments and CRLF line ends.
+# string), or nothing. Tolerates spacing, comments, CRLF line ends and
+# quoted keys and table names (set_security reads them alike).
 toml_value() {
     awk -v sec="$2" -v key="$3" '
         { sub(/\r$/, "") }
         /^[[:space:]]*\[/ {
             h = $0
             sub(/#.*$/, "", h)
-            gsub(/[[:space:]]/, "", h)
+            gsub(/[[:space:]"\047]/, "", h)
             in_sec = (h == "[" sec "]")
             next
         }
-        in_sec && $0 ~ ("^[[:space:]]*" key "[[:space:]]*=") {
+        in_sec && $0 ~ ("^[[:space:]]*[\"\047]?" key "[\"\047]?[[:space:]]*=") {
             v = $0
             sub(/^[^=]*=[[:space:]]*/, "", v)
             if (v ~ /^"/) { sub(/^"/, "", v); sub(/".*$/, "", v) }
@@ -232,10 +258,10 @@ set_security() {
             if (l ~ /^[[:space:]]*\[/) {
                 h = l
                 sub(/#.*$/, "", h)
-                gsub(/[[:space:]]/, "", h)
+                gsub(/[[:space:]"\047]/, "", h)
                 in_sec = (h == "[security]")
                 if (in_sec && !header) { header = NR }
-            } else if (in_sec && !keyline && l ~ ("^[[:space:]]*" ENVIRON["KEY_NAME"] "[[:space:]]*=")) {
+            } else if (in_sec && !keyline && l ~ ("^[[:space:]]*[\"\047]?" ENVIRON["KEY_NAME"] "[\"\047]?[[:space:]]*=")) {
                 keyline = NR
             }
         }
