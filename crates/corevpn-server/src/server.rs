@@ -3395,12 +3395,13 @@ pub(crate) fn share_ta_key(ta_key: &Path, service_group: Option<u32>) -> bool {
     if !meta.file_type().is_file() {
         return false;
     }
-    if mode & 0o040 != 0 {
-        return true;
-    }
+    // (group-readable counts only for the service group)
     if Some(meta.gid()) != service_group {
         debug!("Not sharing {}: its group is not corevpn", ta_key.display());
         return false;
+    }
+    if mode & 0o040 != 0 {
+        return true;
     }
     let me = nix::unistd::geteuid();
     // (root changes only the data directory owner's own file, with one
@@ -5295,6 +5296,8 @@ mod revocation_tests {
         assert_eq!(mode(&key), 0o640);
         assert!(share_ta_key(&key, Some(group)), "already shared");
         assert_eq!(mode(&key), 0o640);
+        // (group-readable by another group is not shared with this one)
+        assert!(!share_ta_key(&key, Some(group.wrapping_add(1))));
 
         let victim = dir.path().join("victim");
         std::fs::write(&victim, "x").unwrap();

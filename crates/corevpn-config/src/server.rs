@@ -1387,8 +1387,10 @@ impl ServerConfig {
         if same_dir(&configured_dir, data_dir) || list.is_relative() && !escapes(&list, data_dir) {
             return Ok(Some(list));
         }
+        // (where the old config's servers read it: a relative one from
+        // their own data directory)
         let list = if list.is_relative() {
-            joined(&list, data_dir)
+            joined(&list, &configured_dir)
         } else {
             list
         };
@@ -1459,19 +1461,22 @@ impl ServerConfig {
         if same_dir(&configured_dir, data_dir) || key.is_relative() && !escapes(&key, data_dir) {
             return Ok(Some(key));
         }
-        let key = if key.is_relative() {
-            joined(&key, data_dir)
+        // (where the old config's services read it: a relative one from
+        // their own data directory; and where the same name puts it now)
+        let (key, new_key) = if key.is_relative() {
+            (joined(&key, &configured_dir), joined(&key, data_dir))
         } else {
-            key
+            (key.clone(), key)
         };
         // In the old data directory, not kept apart: the new one's default
         if within(&key, &configured_dir) {
             return Ok(None);
         }
         // (a key that does not exist yet, e.g. the packaged default on a
-        // fresh install, belongs to no CA: the new one's goes there)
-        if !key.exists() {
-            return Ok(Some(key));
+        // fresh install, belongs to no CA: the new one's goes there; nor
+        // may it replace another key where the name now leads)
+        if !key.exists() && !new_key.exists() {
+            return Ok(Some(new_key));
         }
         Err(format!(
             "{} keeps its CA key apart, in {}, for the data directory {}. Set \
@@ -1593,6 +1598,34 @@ mod tests {
         assert!(
             ServerConfig::revocation_list_for_new_pki(&path, &new).is_err(),
             "the old list"
+        );
+        // (the old config's services read a relative key from their own
+        // data directory: that is the key kept apart)
+        let old_dir = dir.path().join("a/b");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let deep = format!(
+            "[server]\ndata_dir = \"{}\"\n[security]\nca_key = \"../../ca/ca.key\"\n\
+             revocation_list = \"../../ca/list.json\"\n",
+            old_dir.display()
+        );
+        let elsewhere = dir.path().join("n1/n2/n3");
+        assert!(
+            read(&deep, &elsewhere).is_err(),
+            "the old CA's, by its own data directory"
+        );
+        std::fs::write(&path, &deep).unwrap();
+        assert!(
+            ServerConfig::revocation_list_for_new_pki(&path, &elsewhere)
+                .unwrap_err()
+                .contains(
+                    &dir.path()
+                        .canonicalize()
+                        .unwrap()
+                        .join("ca/list.json")
+                        .display()
+                        .to_string()
+                ),
+            "the old list, by its own data directory"
         );
         assert_eq!(
             read("[security]\nca_key = \"keys/ca.key\"\n", &new),

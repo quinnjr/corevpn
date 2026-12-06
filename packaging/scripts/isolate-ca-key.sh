@@ -424,30 +424,6 @@ unmask_held() {
     rm -f "${HOLD}.masked"
 }
 
-# start_stopped FILE: starts the units listed in FILE (those an older
-# package's prerm stopped for the upgrade), except held servers
-start_stopped() {
-    if [ ! -d /run/systemd/system ] || [ ! -f "$1" ]; then
-        return 0
-    fi
-    while read -r unit; do
-        if [ -f "${HOLD}" ] && grep -qxF "${unit}" "${HOLD}"; then
-            warn "${unit} was stopped for the upgrade and cannot start until its" \
-                 "ta.key is fixed (see above): the VPN it serves is down until then"
-            continue
-        fi
-        # (the web UI's unit binds to the main server's: starting it would
-        # start a held server too, and fail with it)
-        if [ "${unit}" = corevpn-web.service ] && [ -f "${HOLD}" ] \
-            && grep -qxF corevpn-server.service "${HOLD}" \
-            && ! systemctl is-active --quiet corevpn-server.service; then
-            warn "corevpn-web.service cannot start before corevpn-server.service" \
-                 "(held, see above): start it once that one runs"
-            continue
-        fi
-        systemctl start "${unit}" >/dev/null 2>&1 || true
-    done < "$1"
-}
 
 # main_list_held MAIN_DATA_DIR MAIN_LIST: the unit of an instance reading
 # the main list (through the main data directory, by any name, or by
@@ -537,6 +513,15 @@ beside() {
         return
     fi
     p="$(norm "${real}/$2")"
+    # (a link before a `..` is followed first, as the kernel and setup do:
+    # the existing directory the path leads to, resolved)
+    beside_dir="$(dirname -- "${real}/$2")" beside_base="$(basename -- "${real}/$2")"
+    case "${beside_base}" in
+        . | ..) beside_dir="${real}/$2" beside_base="" ;;
+    esac
+    if beside_dir="$(cd -P -- "${beside_dir}" 2>/dev/null && pwd -P)"; then
+        p="$(norm "${beside_dir}${beside_base:+/${beside_base}}")"
+    fi
     case "${p}" in
         "${real}") printf '%s\n' "$1" ;;
         "${real}"/*) printf '%s\n' "$1/${p#"${real}"/}" ;;
@@ -1156,7 +1141,6 @@ chmod 0750 "${REV_ROOT}"
 
 case "${1:-}" in
     --restart-running) restart_running; exit 0 ;;
-    --start-stopped) start_stopped "$2"; exit 0 ;;
     --mask-held) mask_held; exit 0 ;;
     --unmask-held) unmask_held; exit 0 ;;
 esac
