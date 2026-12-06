@@ -9,7 +9,7 @@ arch="all"
 license="MIT OR Apache-2.0"
 depends="openssl libgcc"
 makedepends="cargo rust openssl-dev"
-install="$pkgname-server.pre-install $pkgname-server.post-install $pkgname-server.post-upgrade $pkgname-server.pre-deinstall"
+install="$pkgname-server.pre-install $pkgname-server.post-install $pkgname-server.post-upgrade $pkgname-server.pre-deinstall $pkgname-server-openrc.post-upgrade"
 subpackages="$pkgname-server:server $pkgname-cli:cli $pkgname-server-openrc:server_openrc $pkgname-doc"
 source="$pkgname-$pkgver.tar.gz
 	corevpn-server.initd

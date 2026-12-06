@@ -156,6 +156,11 @@ if [[ "${INSTALL_OPENRC}" == "true" ]]; then
             /etc/init.d/corevpn-server /etc/init.d/corevpn-web
     fi
 
+    # Running services restart with the new scripts: the web UI as its own
+    # user (it alone reads the moved CA key), the server to follow the
+    # revocation list's new place
+    rc-service --ifstarted corevpn-server restart 2>/dev/null || true
+    rc-service --ifstarted corevpn-web restart 2>/dev/null || true
     echo "  Installed: /etc/init.d/corevpn-server"
     echo "  Installed: /etc/init.d/corevpn-web"
 fi

@@ -594,8 +594,14 @@ pub fn initialize_pki_with_ca_key(
         // Never written through a FIFO or device at the staging name (it is
         // replaced like any file), a leftover is removed first, and only a
         // regular file is renamed into place
-        let _ = fs::remove_file(&stage);
-        let written = write_file_atomically(&stage, content, *mode, Some(path), true, false)
+        // (a leftover that cannot be removed fails here, rather than being
+        // rewritten in place and renamed over a file)
+        let removed = match fs::remove_file(&stage) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        let written = removed
+            .and_then(|()| write_file_atomically(&stage, content, *mode, Some(path), true, false))
             .and_then(|()| {
                 if fs::symlink_metadata(&stage)?.file_type().is_file() {
                     Ok(())
@@ -750,6 +756,41 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_staged_file_never_splits_the_ca_key_from_its_certificate() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        let keys = dir.path().join("ca");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&keys).unwrap();
+        let key = keys.join("ca.key");
+        initialize_pki_with_ca_key(&data, &key, "old.example.com", "Test Org").unwrap();
+        // (left by an interrupted run, writable, in a directory that is not)
+        for name in [
+            "ca.crt.new",
+            "server.crt.new",
+            "server.key.new",
+            "ta.key.new",
+        ] {
+            std::fs::write(data.join(name), "stale").unwrap();
+        }
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = data.join("probe");
+        if std::fs::write(&probe, "").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let made = initialize_pki_with_ca_key(&data, &key, "new.example.com", "Test Org");
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        made.unwrap();
+        let crt = std::fs::read_to_string(data.join("ca.crt")).unwrap();
+        let key = std::fs::read_to_string(&key).unwrap();
+        corevpn_crypto::CertificateAuthority::from_pem(&crt, &key).unwrap();
     }
 
     #[test]

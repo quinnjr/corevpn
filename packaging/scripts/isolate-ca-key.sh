@@ -88,10 +88,22 @@ env_overrides() {
 resolved() {
     v="$(toml_value "$1" security "$3")"
     case "${v}" in
-        "") echo "$2/$4" ;;
-        /*) echo "${v}" ;;
-        *) echo "$2/${v}" ;;
+        "") norm "$2/$4" ;;
+        /*) norm "${v}" ;;
+        *) norm "$2/${v}" ;;
     esac
+}
+
+# PATH with repeated and trailing slashes removed, so paths compare as
+# strings (`/var/lib/corevpn/` is `/var/lib/corevpn`)
+norm() {
+    printf '%s\n' "$1" | sed -e 's|//*|/|g' -e 's|\(.\)/$|\1|'
+}
+
+# The data directory CONFIG names (normalized), or the default
+data_dir_of() {
+    d="$(toml_value "$1" server data_dir)"
+    norm "${d:-/var/lib/corevpn}"
 }
 
 # The value of KEY in TOML table SECTION of file CONFIG (a basic or literal
@@ -228,6 +240,17 @@ isolate_revocations() {
         install -d -m 0750 -o "${WEB_USER}" -g "${GROUP}" "$3" || return 1
         chown "${WEB_USER}:${GROUP}" "$3"
         chmod 0750 "$3"
+        # Its revocations so far are in the main list: kept (as are the main
+        # server's, which revoke the same names here, never fewer)
+        if [ ! -e "$3/revoked-clients.json" ] && [ ! -L "$3/revoked-clients.json" ] \
+            && [ -f "${MAIN_NEW_LIST}" ]; then
+            cp "${MAIN_NEW_LIST}" "$3/revoked-clients.json" || return 1
+            chown "${WEB_USER}:${GROUP}" "$3/revoked-clients.json"
+            chmod 0644 "$3/revoked-clients.json"
+            warn "$1 now has its own revocation list, $3/revoked-clients.json," \
+                 "copied from the main one: unrevoke there any name revoked only" \
+                 "on the main server"
+        fi
         set_security "$1" revocation_list "$3/revoked-clients.json"
         return
     fi
@@ -238,6 +261,9 @@ isolate_revocations() {
         # relative to the data directory
         *) named="$2/${named}" ;;
     esac
+    if [ -n "${named}" ]; then
+        named="$(norm "${named}")"
+    fi
     case "${named}" in
         "") ;;
         "$2"/*)
@@ -305,8 +331,7 @@ isolate() {
         return 1
     fi
 
-    data_dir="$(toml_value "${config}" server data_dir)"
-    data_dir="${data_dir:-/var/lib/corevpn}"
+    data_dir="$(data_dir_of "${config}")"
 
     # The web UI reads ta.key through the group (only the corevpn group, as
     # the server does). chmod runs as the server's user, who owns the file:
@@ -336,6 +361,9 @@ isolate() {
         # relative to the data directory
         *) named="${data_dir}/${named}" ;;
     esac
+    if [ -n "${named}" ]; then
+        named="$(norm "${named}")"
+    fi
     case "${named}" in
         "${data_dir}"/*)
             # In the server's reach: moved like the default one
@@ -382,8 +410,15 @@ isolate() {
 }
 
 if [ "$#" -gt 0 ]; then
+    # (an instance's config defaults to its own places, never the main
+    # CA key's)
+    ca_dir="${CA_ROOT}" rev_dir="${REV_ROOT}"
+    if [ "$1" != /etc/corevpn/config.toml ]; then
+        name="$(basename "$(dirname "$1")")"
+        ca_dir="${CA_ROOT}/${name}" rev_dir="${REV_ROOT}/${name}"
+    fi
     status=0
-    isolate "$1" "${2:-${CA_ROOT}}" "${3:-${REV_ROOT}}" "${4:-}" "${5:-}" || status=1
+    isolate "$1" "${2:-${ca_dir}}" "${3:-${rev_dir}}" "${4:-}" "${5:-}" || status=1
     exit "${status}"
 fi
 
@@ -397,8 +432,7 @@ chmod 0750 "${REV_ROOT}"
 status=0
 main_data_dir=/var/lib/corevpn
 if [ -f /etc/corevpn/config.toml ]; then
-    main_data_dir="$(toml_value /etc/corevpn/config.toml server data_dir)"
-    main_data_dir="${main_data_dir:-/var/lib/corevpn}"
+    main_data_dir="$(data_dir_of /etc/corevpn/config.toml)"
     # Where the main config's key and list were and are: an instance
     # naming the old place (or sharing the data directory) follows them
     old_main_key="$(resolved /etc/corevpn/config.toml "${main_data_dir}" ca_key ca.key)"
@@ -418,12 +452,13 @@ if [ -f /etc/corevpn/config.toml ]; then
         /*) ;;
         *) main_key="${main_data_dir}/${main_key}" ;;
     esac
+    main_key="$(norm "${main_key}")"
 fi
 for config in /etc/corevpn/*/config.toml; do
     if [ -f "${config}" ]; then
         name="$(basename "$(dirname "${config}")")"
-        data_dir="$(toml_value "${config}" server data_dir)"
-        if [ "${data_dir:-/var/lib/corevpn}" = "${main_data_dir}" ]; then
+        data_dir="$(data_dir_of "${config}")"
+        if [ "${data_dir}" = "${main_data_dir}" ]; then
             # The main data directory (handled above): nothing of its own
             # to move, but it follows the main key and list, where it used
             # them (an unset one is the moved default)

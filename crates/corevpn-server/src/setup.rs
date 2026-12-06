@@ -212,20 +212,31 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
         env_files.push(PathBuf::from("/etc/conf.d/corevpn-web"));
     }
     for var in ["COREVPN_CA_KEY", "COREVPN_REVOCATION_LIST"] {
-        if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
+        let own = std::env::var(var).ok().filter(|v| !v.is_empty());
+        // (the first file that sets it, as `env_overrides` in the packages'
+        // isolate-ca-key reads them)
+        let Some((file, theirs)) = env_files
+            .iter()
+            .find_map(|file| corevpn_config::server::env_file_value(file, var).map(|v| (file, v)))
+        else {
+            continue;
+        };
+        if let Some(own) = own {
+            if own != theirs {
+                anyhow::bail!(
+                    "{var} is {own} here but {theirs} in {} for the services: \
+                     make them the same, so the new PKI goes where they look",
+                    file.display()
+                );
+            }
             continue;
         }
-        if let Some(file) = env_files
-            .iter()
-            .find(|file| corevpn_config::server::env_file_value(file, var).is_some())
-        {
-            anyhow::bail!(
-                "{} sets {var} for the services: set it for setup too (e.g. \
-                 `set -a; . {}; set +a` first), so the new PKI goes where they look",
-                file.display(),
-                file.display()
-            );
-        }
+        anyhow::bail!(
+            "{} sets {var} for the services: set it for setup too (e.g. \
+             `set -a; . {}; set +a` first), so the new PKI goes where they look",
+            file.display(),
+            file.display()
+        );
     }
     // (and the revocation list where the replaced config kept it, e.g. the
     // packaged /var/lib/corevpn-revocation, which the web UI's user writes)

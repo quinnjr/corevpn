@@ -11,10 +11,7 @@ chmod 750 /var/lib/corevpn
 # key from an older install; idempotent)
 /usr/lib/corevpn/isolate-ca-key || true
 
-# Restart running services: the web UI still runs as the old user, which
-# can no longer read the moved CA key, and the server still watches the
-# revocation list's old place
-rc-service --ifstarted corevpn-server restart 2>/dev/null || true
-rc-service --ifstarted corevpn-web restart 2>/dev/null || true
+# (corevpn-server-openrc's post-upgrade restarts running services, once
+# their new init scripts are in place)
 
 exit 0

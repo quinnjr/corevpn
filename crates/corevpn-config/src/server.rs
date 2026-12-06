@@ -94,15 +94,27 @@ pub fn env_file_value(file: &Path, var: &str) -> Option<String> {
     value.filter(|v| !v.is_empty())
 }
 
-/// Whether two directory paths name one directory, compared resolved:
-/// `./data` and `data`, or a link and its target, are one directory
+/// `path` resolved where it can be: `./data` and `data`, or a link and its
+/// target, are one path
+fn resolve(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether two directory paths name one directory, compared resolved
 fn same_dir(a: &Path, b: &Path) -> bool {
-    let resolve = |dir: &Path| {
-        dir.canonicalize()
-            .or_else(|_| std::path::absolute(dir))
-            .unwrap_or_else(|_| dir.to_path_buf())
-    };
     resolve(a) == resolve(b)
+}
+
+/// Whether `path` is somewhere under directory `dir`, compared resolved
+/// (its parent resolved, for a file that does not exist)
+fn within(path: &Path, dir: &Path) -> bool {
+    let path = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !path.exists() => resolve(parent).join(name),
+        _ => resolve(path),
+    };
+    path.starts_with(resolve(dir))
 }
 
 fn default_data_dir() -> PathBuf {
@@ -1196,10 +1208,7 @@ impl ServerConfig {
         if list.is_relative() || same_dir(&configured_dir, data_dir) {
             return Ok(Some(list));
         }
-        if list
-            .parent()
-            .is_some_and(|dir| same_dir(dir, &configured_dir))
-        {
+        if within(&list, &configured_dir) {
             return Ok(None);
         }
         Err(format!(
@@ -1249,6 +1258,10 @@ impl ServerConfig {
             .map_or_else(default_data_dir, PathBuf::from);
         if key.is_relative() || same_dir(&configured_dir, data_dir) {
             return Ok(Some(key));
+        }
+        // In the old data directory, not kept apart: the new one's default
+        if within(&key, &configured_dir) {
+            return Ok(None);
         }
         Err(format!(
             "{} keeps its CA key apart, in {}, for the data directory {}. Set \
@@ -1323,6 +1336,11 @@ mod tests {
         // A new PKI elsewhere neither takes over this CA's key nor silently
         // puts its own in the server's reach
         assert!(read(same, Path::new("/srv/new")).is_err());
+        // A key in the old data directory (even spelled out) was not kept
+        // apart: the new directory's default
+        let inside = "[server]\ndata_dir = \"/var/lib/corevpn\"\n\
+                      [security]\nca_key = \"/var/lib/corevpn/sub/ca.key\"\n";
+        assert_eq!(read(inside, Path::new("/srv/new")), Ok(None));
         // Spelled differently, the same directory
         let here = std::env::current_dir().unwrap();
         let dotted = "[server]\ndata_dir = \"./y\"\n[security]\nca_key = \"/k/ca.key\"\n";
@@ -1363,7 +1381,7 @@ mod tests {
         assert!(ServerConfig::revocation_list_for_new_pki(&path, Path::new("/srv/new")).is_err());
         // In the old data directory: the new one's default
         let inside = "[server]\ndata_dir = \"/var/lib/corevpn\"\n\
-                      [security]\nrevocation_list = \"/var/lib/corevpn/r.json\"\n";
+                      [security]\nrevocation_list = \"/var/lib/corevpn/sub/r.json\"\n";
         std::fs::write(&path, inside).unwrap();
         assert_eq!(
             ServerConfig::revocation_list_for_new_pki(&path, Path::new("/srv/new")),

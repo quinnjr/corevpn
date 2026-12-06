@@ -1,0 +1,11 @@
+#!/bin/sh
+
+# Restart running services with the new init scripts, installed by this
+# package (upgraded after corevpn-server, whose post-upgrade moved the CA
+# key and revocation list): the web UI still runs as the old user, which
+# can no longer read the moved CA key, and the server still watches the
+# revocation list's old place
+rc-service --ifstarted corevpn-server restart 2>/dev/null || true
+rc-service --ifstarted corevpn-web restart 2>/dev/null || true
+
+exit 0
