@@ -788,7 +788,13 @@ pause_web() {
 # an interrupted run never strands a CA key or list
 interrupted() {
     if [ -n "${stage:-}" ] && [ -e "${stage}/file" ] && [ -n "${take_from:-}" ]; then
-        put_back "${take_from}" "interrupted while being moved"
+        # (once the config or environment names the new place, finished
+        # instead: put back, the key would be in the server's reach again)
+        if [ -n "${take_named:-}" ]; then
+            commit_take
+        else
+            put_back "${take_from}" "interrupted while being moved"
+        fi
     fi
 }
 
@@ -1131,7 +1137,7 @@ take_file() {
     # (moved from inside its real directory: a data directory the server's
     # user swapped for a link, e.g. to another instance's or the CA's,
     # cannot steer root to another file)
-    from="$(dirname "$1")" name="$(basename "$1")" take_from="$1"
+    from="$(dirname "$1")" name="$(basename "$1")" take_from="$1" take_named=""
     if ! in_dir "${from}" true; then
         warn "${from} is not a plain directory (a link?): $1 left in place;" \
              "move its contents to $2 yourself and run $0 again"
@@ -1155,9 +1161,10 @@ take_file() {
         # from the very file checked, through one descriptor (opened once,
         # never through a link; one link, so no other file's name), and the
         # original unlinked only once the config names the copy, and only
-        # if its name still leads to that file (see commit_take)
+        # if its name still leads to that file (see commit_take); within a
+        # timeout, as a FIFO swapped in would block the open)
         if [ ! -e "${stage}/file" ] \
-            && take_id="$(in_dir "${from}" sh -c '
+            && take_id="$(in_dir "${from}" timeout 10 sh -c '
                 [ -L "./$0" ] && exit 1
                 exec 3< "./$0" || exit 1
                 s="$(stat -L -c "%F:%h:%d:%i" /dev/fd/3)" || exit 1
@@ -1217,6 +1224,8 @@ put_back() {
 
 # The config names the file take_file wrote: the staged original goes
 commit_take() {
+    # (the new place is named: see interrupted)
+    take_named=1
     # (the new copy on disk before the original goes)
     sync
     # (copied: the original goes now, by its name, only while that still
@@ -1229,7 +1238,7 @@ commit_take() {
     fi
     unlink "${stage}/file"
     rmdir "${stage}"
-    stage=""
+    stage="" take_named=""
 }
 
 # The config could not be made to name NEW, which take_file wrote from
