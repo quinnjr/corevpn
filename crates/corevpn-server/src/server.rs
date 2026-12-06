@@ -3346,7 +3346,14 @@ fn staged_temporaries(key: &Path) -> Vec<PathBuf> {
     let (Some(dir), Some(name)) = (key.parent(), key.file_name()) else {
         return Vec::new();
     };
-    let prefix = format!(".{}.new.", name.to_string_lossy());
+    // (as write_file_atomically names it: at most the first 100 bytes of
+    // the staged file's name)
+    let staged = format!("{}.new", name.to_string_lossy());
+    let mut short = staged.len().min(100);
+    while !staged.is_char_boundary(short) {
+        short -= 1;
+    }
+    let prefix = format!(".{}.", &staged[..short]);
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -4281,6 +4288,14 @@ mod revocation_tests {
         assert_eq!(
             staged_temporaries(&key),
             vec![dir.path().join(".ca.key.new.12.ab.tmp")]
+        );
+        // (a long name's temporary file holds only its first 100 bytes)
+        let long = "k".repeat(120);
+        let short = format!(".{}.12.ab.tmp", &format!("{long}.new")[..100]);
+        std::fs::write(dir.path().join(&short), "k").unwrap();
+        assert_eq!(
+            staged_temporaries(&dir.path().join(&long)),
+            vec![dir.path().join(short)]
         );
     }
 

@@ -40,7 +40,7 @@ fn key_in_data_dir(key: &Path, data_dir: &Path) -> bool {
 fn check_list_dir(list: &Path, data_dir: &Path) -> Result<()> {
     let list = data_dir.join(list);
     if let Some(dir) = list.parent().filter(|d| !d.as_os_str().is_empty()) {
-        if dir != data_dir && !dir.is_dir() {
+        if !corevpn_config::server::same_place(dir, data_dir) && !dir.is_dir() {
             anyhow::bail!(
                 "The revocation list's directory {} does not exist: create it, owned by \
                  the user that revokes (e.g. the web UI's) and mode 0750",
@@ -751,6 +751,9 @@ mod tests {
         assert!(check_list_dir(Path::new("revoked-clients.json"), &data).is_ok());
         assert!(check_list_dir(&dir.path().join("list.json"), &data).is_ok());
         assert!(check_list_dir(&dir.path().join("none/list.json"), &data).is_err());
+        // (the data directory by another spelling, made by setup)
+        let cwd = std::env::current_dir().unwrap();
+        assert!(check_list_dir(&cwd.join("rel-data/list.json"), Path::new("rel-data")).is_ok());
     }
 
     #[test]

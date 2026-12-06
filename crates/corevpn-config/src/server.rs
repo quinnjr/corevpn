@@ -95,7 +95,20 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
             ),
         ));
     }
-    Ok(env_text_value(&text, var, openrc))
+    let value = env_text_value(&text, var, openrc);
+    // (a quoted value followed by other text, kept as written: systemd reads
+    // it otherwise, so the caller is told, never left to guess)
+    if !openrc && value.as_ref().is_some_and(|v| v.starts_with(['"', '\''])) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} quotes {var} with other text after the quote, which systemd reads \
+                 otherwise: quote only the value",
+                file.display()
+            ),
+        ));
+    }
+    Ok(value)
 }
 
 /// Whether `text` assigns `var` on an `export` line
@@ -1683,6 +1696,19 @@ mod tests {
             Some("/b")
         );
         assert!(exports(&text, "COREVPN_CA_KEY"));
+        // (a quoted value followed by other text is refused under systemd)
+        if !Path::new("/run/openrc").is_dir() {
+            let quoted = dir.path().join("quoted");
+            std::fs::write(&quoted, "COREVPN_CA_KEY=\"/k\" # moved\n").unwrap();
+            assert!(env_file_value(&quoted, "COREVPN_CA_KEY").is_err());
+            std::fs::write(&quoted, "COREVPN_CA_KEY=\"/k\" \n").unwrap();
+            assert_eq!(
+                env_file_value(&quoted, "COREVPN_CA_KEY")
+                    .unwrap()
+                    .as_deref(),
+                Some("/k")
+            );
+        }
         // (a variable no `export` line sets reads as ever)
         assert_eq!(
             env_file_value(&env, "COREVPN_REVOCATION_LIST").unwrap(),

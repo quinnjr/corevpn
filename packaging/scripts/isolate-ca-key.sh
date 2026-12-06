@@ -188,6 +188,17 @@ env_overrides() {
         env_files="/etc/conf.d/corevpn-server
 /etc/conf.d/corevpn-web"
     fi
+    # (a quoted value followed by other text: systemd reads it otherwise
+    # than as written, so nothing is moved, as setup refuses it)
+    if [ ! -d /run/openrc ]; then
+        case "${value}" in
+            \"* | \'*)
+                warn "${file} quotes $3 with other text after the quote, which" \
+                     "systemd reads otherwise: quote only the value, and run $0 again"
+                return 3
+                ;;
+        esac
+    fi
     # (systemd may ignore an `export` line: which value the units get is
     # unclear, so nothing is moved, as setup refuses it)
     if [ ! -d /run/openrc ] && [ -f "${file}" ] \
@@ -368,7 +379,7 @@ held() {
     if ! ta_key_unreadable "$1" "$2"; then
         return 1
     fi
-    warn "the VPN server (${SERVER_USER}) cannot read $2/ta.key, and now refuses" \
+    warn "the VPN server ($(server_user_of "$1")) cannot read $2/ta.key, and now refuses" \
          "to start without it: check it is the real key, then chown" \
          "${SERVER_USER}:${GROUP} $2/ta.key; chmod 0640 $2/ta.key; run $0 again," \
          "then restart $3. Until then $3, if running, keeps running as it" \
@@ -382,7 +393,17 @@ held() {
 # tls-auth but cannot read DATA_DIR's ta.key
 ta_key_unreadable() {
     [ -e "$2/ta.key" ] && [ "$(toml_value "$1" security tls_auth)" != false ] \
-        && ! as_user "${SERVER_USER}" 'test -r "$0"' "$2/ta.key"
+        && ! as_user "$(server_user_of "$1")" 'test -r "$0"' "$2/ta.key"
+}
+
+# server_user_of CONFIG: the user CONFIG's VPN server runs as (under
+# OpenRC, the main one as conf.d's COREVPN_USER says)
+server_user_of() {
+    user=""
+    if [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
+        user="$(env_value /etc/conf.d/corevpn-server COREVPN_USER)"
+    fi
+    printf '%s\n' "${user:-${SERVER_USER}}"
 }
 
 # unit_of CONFIG: the systemd unit running CONFIG's VPN server
@@ -920,42 +941,18 @@ isolate() {
     if [ ! -f "${config}" ]; then
         return 0
     fi
-    case "${new_key}" in
-        *\"* | *\\*)
-            warn "skipping ${config}: a quote or backslash in ${new_key}"
-            return 1
-            ;;
-    esac
-
-    if security_elsewhere "${config}"; then
-        warn "skipping ${config}: it writes security settings as dotted keys or" \
-             "an inline table, which this script cannot read; move its CA key" \
-             "and revocation list out of the data directory yourself (until" \
-             "then the web UI, as ${WEB_USER}, cannot issue client configs)"
-        return 1
-    fi
-
     data_dir="$(data_dir_of "${config}")"
 
-    # (a staged CA key, or its temporary file, a killed `setup` left, beside
-    # the default key or the one the config names in the data directory)
-    named_at="$(resolved "${config}" "${data_dir}" ca_key ca.key)"
-    set -- "${data_dir}/ca.key.new" "${data_dir}"/.ca.key.new.*.tmp
-    if [ "${named_at}" != "${data_dir}/ca.key" ]; then
-        set -- "$@" "${named_at}.new" \
-            "$(dirname "${named_at}")/.$(basename "${named_at}").new."*.tmp
-    fi
-    for staged in "$@"; do
-        case "${staged}" in
-            "${data_dir}"/*) ;;
-            *) continue ;;
-        esac
-        if [ -e "${staged}" ] || [ -L "${staged}" ]; then
-            warn "${staged}, a CA key a killed setup left staged, is readable by" \
-                 "the VPN server: remove it (run setup again if it did not finish)"
+    # (under OpenRC the server may run another config, which this run on
+    # the main one does not check)
+    if [ "${config}" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
+        runs="$(env_value /etc/conf.d/corevpn-server COREVPN_CONFIG)"
+        if [ -n "${runs}" ] && [ "${runs}" != "${config}" ] && ! [ "${runs}" -ef "${config}" ]; then
+            warn "corevpn-server runs ${runs} (COREVPN_CONFIG in /etc/conf.d/" \
+                 "corevpn-server), not ${config}: run $0 ${runs} for it too"
         fi
-    done
-
+    fi
+    # (first: every config's server is checked, also one skipped below)
     # The web UI reads ta.key through the group (only the corevpn group, as
     # the server does). chmod runs as the server's user, who owns the file:
     # a link planted in its directory can only lead to that user's own files.
@@ -978,6 +975,42 @@ isolate() {
              "${SERVER_USER}'s, group ${GROUP}, mode 0640 (until then it cannot" \
              "issue client configs)"
     fi
+
+    case "${new_key}" in
+        *\"* | *\\*)
+            warn "skipping ${config}: a quote or backslash in ${new_key}"
+            return 1
+            ;;
+    esac
+
+    if security_elsewhere "${config}"; then
+        warn "skipping ${config}: it writes security settings as dotted keys or" \
+             "an inline table, which this script cannot read; move its CA key" \
+             "and revocation list out of the data directory yourself (until" \
+             "then the web UI, as ${WEB_USER}, cannot issue client configs)"
+        return 1
+    fi
+
+    # (a staged CA key, or its temporary file, a killed `setup` left, beside
+    # the default key or the one the config names in the data directory)
+    named_at="$(resolved "${config}" "${data_dir}" ca_key ca.key)"
+    # (a temporary file's name holds at most the first 100 bytes of the
+    # staged one's: matched by its first 50)
+    set -- "${data_dir}/ca.key.new" "${data_dir}"/.ca.key.new.*.tmp
+    if [ "${named_at}" != "${data_dir}/ca.key" ]; then
+        staged_start="$(printf '%.50s' "$(basename "${named_at}").new")"
+        set -- "$@" "${named_at}.new" "$(dirname "${named_at}")/.${staged_start}"*.tmp
+    fi
+    for staged in "$@"; do
+        case "${staged}" in
+            "${data_dir}"/*) ;;
+            *) continue ;;
+        esac
+        if [ -e "${staged}" ] || [ -L "${staged}" ]; then
+            warn "${staged}, a CA key a killed setup left staged, is readable by" \
+                 "the VPN server: remove it (run setup again if it did not finish)"
+        fi
+    done
 
     # (a held server keeps reading its list where it is: moved, it would
     # read no revocations at all; so does the main list while any server
