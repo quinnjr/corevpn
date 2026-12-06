@@ -133,9 +133,16 @@ env_value() {
                 end = index(substr(v, 2), q)
                 if (end > 0) {
                     after = substr(v, end + 2)
-                    sub(/^[[:space:]]+/, "", after)
-                    if (after == "" || (openrc == 1 && substr(after, 1, 1) == "#")) {
+                    # (a `#` straight after the quote is no comment)
+                    if (after ~ /^[[:space:]]*$/ || (openrc == 1 && after ~ /^[[:space:]]+#/)) {
                         last = substr(v, 2, end - 1)
+                        next
+                    }
+                    # (under OpenRC, text straight after the quote joins the
+                    # value, up to a blank, as the shell reads `"x"#y`)
+                    if (openrc == 1 && after !~ /^[[:space:]]/) {
+                        sub(/[[:space:]].*$/, "", after)
+                        last = substr(v, 2, end - 1) after
                         next
                     }
                 }
@@ -206,6 +213,13 @@ env_overrides() {
 # set_env VAR VALUE: sets VAR to VALUE wherever env_files (from
 # env_overrides) set it, keeping each file's owner and mode
 set_env() {
+    # (unquoted, so a blank, quote or backslash would change its meaning)
+    case "$2" in
+        *\"* | *\'* | *\\* | *[[:space:]]*)
+            warn "not naming $2 for $1 in ${env_files}: a quote, backslash or blank in the path"
+            return 1
+            ;;
+    esac
     # (every file written first, then all renamed: a failure leaves them
     # all as they were, never the services naming different places)
     written=""
@@ -765,6 +779,18 @@ isolate() {
             "nothing can issue client configs"
         return
     fi
+    if [ "${rc}" = 0 ] && [ -n "${env_path}" ] && [ ! -e "${env_path}" ] \
+        && [ ! -L "${env_path}" ] && [ -e "${data_dir}/ca.key" ]; then
+        # (the environment names a key not there yet: the data directory's
+        # is moved there, never called a leftover to remove)
+        if take_file "${data_dir}/ca.key" "${env_path}" 0600; then
+            commit_take
+        else
+            warn "${env_path}, which the environment names, does not exist, and" \
+                 "${data_dir}/ca.key may be the CA's key: move it there yourself"
+        fi
+        return 0
+    fi
     if [ "${rc}" = 0 ]; then
         # (the environment names the key, but one left in the data
         # directory is still within the server's reach)
@@ -955,11 +981,14 @@ for config in /etc/corevpn/*/config.toml; do
             env_files="$(dirname "${config}")/environment"
             v="$(env_value "${env_files}" "$1")"
             if [ -n "${v}" ] && [ -n "${new}" ] && [ "${old}" != "${new}" ]; then
+                # (resolved as everywhere else: `..` from the real
+                # directory, and a linked spelling as the main one)
                 case "${v}" in
                     /*) v="$(norm "${v}")" ;;
+                    ../* | */../* | */.. | ..) v="$(beside "${data_dir}" "${v}")" ;;
                     *) v="$(norm "${data_dir}/${v}")" ;;
                 esac
-                if [ "${v}" = "${old}" ]; then
+                if [ "$(as_under "${main_data_dir}" "${v}")" = "$(as_under "${main_data_dir}" "${old}")" ]; then
                     set_env "$1" "${new}" || status=1
                 fi
             fi

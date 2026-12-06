@@ -119,12 +119,22 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
         }
         let mut rest = rest.trim();
         // A quoted value is what is between its quotes, when only blanks or
-        // (under OpenRC) a comment follow them
+        // (under OpenRC) a blank and a comment follow them (`"x"#y` is
+        // `x#y` to the shell)
         if let Some(q) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
             if let Some(end) = rest[1..].find(q) {
-                let after = rest[1 + end + 1..].trim_start();
-                if after.is_empty() || openrc && after.starts_with('#') {
+                let after = &rest[1 + end + 1..];
+                let comment =
+                    after.starts_with(char::is_whitespace) && after.trim_start().starts_with('#');
+                if after.trim_start().is_empty() || openrc && comment {
                     value = Some(rest[1..1 + end].to_string());
+                    continue;
+                }
+                // (under OpenRC, text straight after the quote joins the
+                // value, up to a blank, as the shell reads `"x"#y`)
+                if openrc && !after.starts_with(char::is_whitespace) {
+                    let tail = after.split(char::is_whitespace).next().unwrap_or("");
+                    value = Some(format!("{}{tail}", &rest[1..1 + end]));
                     continue;
                 }
             }
@@ -1303,7 +1313,8 @@ impl ServerConfig {
     /// or that config is for `data_dir` (e.g. the packaged
     /// /var/lib/corevpn-revocation, which the web UI's user can write);
     /// `None` (the default, in `data_dir`) if it was in the old data
-    /// directory. A list kept apart for another data directory is an error:
+    /// directory. A list kept apart for another data directory (there yet or
+    /// not) is an error:
     /// the caller must say where the new one goes (`COREVPN_REVOCATION_LIST`),
     /// so it neither silently shares that list nor lands where the web UI
     /// cannot write.
@@ -1354,11 +1365,8 @@ impl ServerConfig {
         if within(&list, &configured_dir) {
             return Ok(None);
         }
-        // (a list that does not exist yet, e.g. the packaged default on a
-        // fresh install, holds nothing to keep apart: it is used)
-        if !list.exists() {
-            return Ok(Some(list));
-        }
+        // (also one not there yet: the first revocation creates it, and
+        // the old data directory's servers would watch it too)
         Err(format!(
             "{} keeps its revocation list apart, in {}, for the data directory {}. \
              Set COREVPN_REVOCATION_LIST to where the list for {} goes (e.g. \
@@ -1663,6 +1671,11 @@ mod tests {
             Some("/k"),
             "single-quoted, then a comment"
         );
+        // (a `#` straight after the quote is no comment: not the quoted form)
+        assert_eq!(
+            env_text_value("COREVPN_CA_KEY=\"/k\"#x\n", "COREVPN_CA_KEY", true).as_deref(),
+            Some("/k#x")
+        );
         std::fs::write(&env, "COREVPN_CA_KEY=/a\n").unwrap();
         assert_eq!(
             env_file_value(&dir.path().join("none"), "COREVPN_CA_KEY").unwrap(),
@@ -1679,11 +1692,9 @@ mod tests {
             ServerConfig::revocation_list_for_new_pki(&path, data),
             Ok(Some(PathBuf::from("/var/lib/corevpn-revocation/r.json")))
         );
-        // Not there yet: used, for a new PKI anywhere
-        assert_eq!(
-            ServerConfig::revocation_list_for_new_pki(&path, Path::new("/srv/new")),
-            Ok(Some(PathBuf::from("/var/lib/corevpn-revocation/r.json")))
-        );
+        // Not there yet, for another directory: still the caller's choice
+        // (the old directory's servers would watch it once created)
+        assert!(ServerConfig::revocation_list_for_new_pki(&path, Path::new("/srv/new")).is_err());
         // An existing list kept apart for another directory: the caller
         // must choose
         let existing = dir.path().join("kept.json");

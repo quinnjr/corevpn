@@ -3363,8 +3363,21 @@ pub(crate) fn share_ta_key(ta_key: &Path, service_group: Option<u32>) -> bool {
         return false;
     }
     let me = nix::unistd::geteuid();
-    if meta.uid() != me.as_raw() && !me.is_root() {
-        debug!("Not sharing {}: not this process's file", ta_key.display());
+    // (root changes only the data directory owner's own file, with one
+    // link: never one that user could have hard-linked there from elsewhere)
+    let owner = if me.is_root() {
+        ta_key
+            .parent()
+            .and_then(|dir| std::fs::metadata(dir).ok())
+            .map(|dir| dir.uid())
+    } else {
+        Some(me.as_raw())
+    };
+    if Some(meta.uid()) != owner || meta.nlink() != 1 {
+        debug!(
+            "Not sharing {}: not the service's own file",
+            ta_key.display()
+        );
         return false;
     }
     match file.set_permissions(std::fs::Permissions::from_mode(mode | 0o040)) {
@@ -4216,6 +4229,25 @@ mod revocation_tests {
         config.server.data_dir = dir.to_path_buf();
         config.logging.connection_mode = ConnectionLogMode::None;
         VpnServer::new(config).await.unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_linked_ta_key_is_never_shared() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let ta = dir.path().join("ta.key");
+        std::fs::write(&ta, "k").unwrap();
+        std::fs::set_permissions(&ta, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let group = Some(std::fs::metadata(&ta).unwrap().gid());
+        std::fs::hard_link(&ta, dir.path().join("elsewhere")).unwrap();
+        assert!(!share_ta_key(&ta, group));
+        assert_eq!(
+            std::fs::metadata(&ta).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::remove_file(dir.path().join("elsewhere")).unwrap();
+        assert!(share_ta_key(&ta, group));
     }
 
     #[test]
