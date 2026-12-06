@@ -142,19 +142,17 @@ env_value() {
                         last = substr(v, 2, end - 1)
                         next
                     }
-                    # (outside OpenRC, other text after the quote: kept as
-                    # written, quotes and all, as setup keeps it)
-                    if (openrc != 1) {
-                        last = v
-                        next
-                    }
                     # (under OpenRC, text straight after the quote joins the
                     # value, up to a blank, as the shell reads `"x"#y`)
-                    if (after !~ /^[[:space:]]/) {
+                    if (openrc == 1 && after !~ /^[[:space:]]/) {
                         sub(/[[:space:]].*$/, "", after)
                         last = substr(v, 2, end - 1) after
                         next
                     }
+                    # (other text after the quote: kept as written, quotes
+                    # and all, as setup keeps it)
+                    last = v
+                    next
                 }
             }
             if (openrc == 1 && v !~ /^["\047]/) { sub(/[[:space:]]+#.*$/, "", v) }
@@ -367,18 +365,24 @@ config_follows() {
 # tls-auth but cannot read its ta.key, so would not start again: then UNIT
 # is added to the hold list and the admin told how to fix it
 held() {
-    if [ ! -e "$2/ta.key" ] || [ "$(toml_value "$1" security tls_auth)" = false ] \
-        || as_user "${SERVER_USER}" 'test -r "$0"' "$2/ta.key"; then
+    if ! ta_key_unreadable "$1" "$2"; then
         return 1
     fi
     warn "the VPN server (${SERVER_USER}) cannot read $2/ta.key, and now refuses" \
          "to start without it: check it is the real key, then chown" \
          "${SERVER_USER}:${GROUP} $2/ta.key; chmod 0640 $2/ta.key; run $0 again," \
-         "then restart $3. Until then $3 keeps running as it is," \
-         "with its revocation list where it is (the web UI cannot record" \
+         "then restart $3. Until then $3, if running, keeps running as it" \
+         "is, with its revocation list where it is (the web UI cannot record" \
          "revocations there)"
     printf '%s\n' "$3" >> "${HOLD}"
     return 0
+}
+
+# ta_key_unreadable CONFIG DATA_DIR: whether CONFIG's VPN server uses
+# tls-auth but cannot read DATA_DIR's ta.key
+ta_key_unreadable() {
+    [ -e "$2/ta.key" ] && [ "$(toml_value "$1" security tls_auth)" != false ] \
+        && ! as_user "${SERVER_USER}" 'test -r "$0"' "$2/ta.key"
 }
 
 # unit_of CONFIG: the systemd unit running CONFIG's VPN server
@@ -428,12 +432,24 @@ start_enabled() {
         case "${unit}" in
             *'*'*) continue ;;
         esac
-        if [ -f "${HOLD}" ] && grep -qxF "${unit}" "${HOLD}"; then
+        if ! systemctl is-enabled --quiet "${unit}" 2>/dev/null; then
             continue
         fi
-        if systemctl is-enabled --quiet "${unit}" 2>/dev/null; then
-            systemctl start "${unit}" >/dev/null 2>&1 || true
+        if [ -f "${HOLD}" ] && grep -qxF "${unit}" "${HOLD}"; then
+            warn "${unit} was stopped for the upgrade and cannot start until its" \
+                 "ta.key is fixed (see above): the VPN it serves is down until then"
+            continue
         fi
+        # (the web UI's unit binds to the main server's: starting it would
+        # start a held server too, and fail with it)
+        if [ "${unit}" = corevpn-web.service ] && [ -f "${HOLD}" ] \
+            && grep -qxF corevpn-server.service "${HOLD}" \
+            && ! systemctl is-active --quiet corevpn-server.service; then
+            warn "corevpn-web.service cannot start before corevpn-server.service" \
+                 "(held, see above): start it once that one runs"
+            continue
+        fi
+        systemctl start "${unit}" >/dev/null 2>&1 || true
     done
 }
 
@@ -954,8 +970,12 @@ isolate() {
     fi
 
     # (a held server keeps reading its list where it is: moved, it would
-    # read no revocations at all)
-    if [ -z "${hold}" ]; then
+    # read no revocations at all; so does the main list while any server
+    # reading it is held)
+    if [ "${config}" = /etc/corevpn/config.toml ] && [ -n "${MAIN_LIST_HELD:-}" ]; then
+        warn "the revocation list stays where it is while ${MAIN_LIST_HELD} (which" \
+             "reads it) cannot read its ta.key: run $0 again once that is fixed"
+    elif [ -z "${hold}" ]; then
         isolate_revocations "${config}" "${data_dir}" "${rev_dir}" || status=1
     fi
 
@@ -1167,6 +1187,25 @@ if [ -f /etc/corevpn/config.toml ]; then
     old_main_key="$(effective /etc/corevpn/config.toml "${main_data_dir}" ca_key ca.key COREVPN_CA_KEY)"
     old_main_list="$(effective /etc/corevpn/config.toml "${main_data_dir}" revocation_list \
         revoked-clients.json COREVPN_REVOCATION_LIST)"
+fi
+# (an instance reading the main list, through the main data directory or
+# by naming it, that cannot read its ta.key keeps running on it: the main
+# list then stays where it is)
+MAIN_LIST_HELD=""
+if [ -f /etc/corevpn/config.toml ]; then
+    for config in /etc/corevpn/*/config.toml; do
+        if [ ! -f "${config}" ]; then
+            continue
+        fi
+        data_dir="$(data_dir_of "${config}")"
+        at="$(effective "${config}" "${data_dir}" revocation_list revoked-clients.json \
+            COREVPN_REVOCATION_LIST)"
+        if { [ "${data_dir}" = "${main_data_dir}" ] \
+            || [ "$(as_under "${main_data_dir}" "${at}")" = "$(as_under "${main_data_dir}" "${old_main_list}")" ]; } \
+            && ta_key_unreadable "${config}" "${data_dir}"; then
+            MAIN_LIST_HELD="$(unit_of "${config}")"
+        fi
+    done
 fi
 isolate /etc/corevpn/config.toml "${CA_ROOT}" "${REV_ROOT}" || status=1
 main_key="${CA_ROOT}/ca.key"
