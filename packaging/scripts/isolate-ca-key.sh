@@ -186,6 +186,14 @@ env_overrides() {
         env_files="/etc/conf.d/corevpn-server
 /etc/conf.d/corevpn-web"
     fi
+    # (systemd may ignore an `export` line: which value the units get is
+    # unclear, so nothing is moved, as setup refuses it)
+    if [ ! -d /run/openrc ] && [ -f "${file}" ] \
+        && grep -Eq "^[[:space:]]*export[[:space:]]+$3[[:space:]]*=" "${file}"; then
+        warn "${file} sets $3 on an \`export\` line, which systemd may ignore:" \
+             "remove \`export\` there and run $0 again"
+        return 3
+    fi
     if [ -z "${value}" ]; then
         return 1
     fi
@@ -779,6 +787,14 @@ isolate() {
 
     data_dir="$(data_dir_of "${config}")"
 
+    # (a staged CA key, or its temporary file, a killed `setup` left)
+    for staged in "${data_dir}/ca.key.new" "${data_dir}"/.ca.key.new.*.tmp; do
+        if [ -e "${staged}" ] || [ -L "${staged}" ]; then
+            warn "${staged}, a CA key a killed setup left staged, is readable by" \
+                 "the VPN server: remove it (run setup again if it did not finish)"
+        fi
+    done
+
     # The web UI reads ta.key through the group (only the corevpn group, as
     # the server does). chmod runs as the server's user, who owns the file:
     # a link planted in its directory can only lead to that user's own files.
@@ -956,7 +972,11 @@ if [ "$#" -gt 0 ]; then
     # instance's directory, would name no instance)
     # (its directory only: a linked config, e.g. from configuration
     # management, keeps the name it is used by)
-    config_arg="$(cd -P -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")" || exit 1
+    config_arg="$(cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")" || exit 1
+    # (the main config by any name, e.g. through a linked /etc/corevpn)
+    if [ "${config_arg}" -ef /etc/corevpn/config.toml ]; then
+        config_arg=/etc/corevpn/config.toml
+    fi
     shift
     set -- "${config_arg}" "$@"
     # (an instance's config defaults to its own places, never the main

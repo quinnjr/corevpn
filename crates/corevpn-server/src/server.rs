@@ -798,10 +798,16 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
         paths.push(leftover);
     }
     for path in paths {
-        let mut old = path.clone().into_os_string();
-        old.push(".corevpn-old");
+        // (also a staged copy, or its temporary file, a killed `setup` left)
+        for suffix in [".corevpn-old", ".new"] {
+            let mut other = path.clone().into_os_string();
+            other.push(suffix);
+            warn_if_ca_key_readable(Path::new(&other));
+        }
         warn_if_ca_key_readable(&path);
-        warn_if_ca_key_readable(Path::new(&old));
+        for temp in staged_temporaries(&path) {
+            warn_if_ca_key_readable(&temp);
+        }
     }
     if server.config.security.tls_auth {
         share_ta_key(&server.config.ta_key_path(), service_group());
@@ -3343,6 +3349,32 @@ pub(crate) fn service_group() -> Option<u32> {
 /// descriptor (no symlink is followed); others (e.g. a read-only Kubernetes
 /// Secret) are left alone. Returns whether the key is now group-readable.
 #[cfg(unix)]
+/// The temporary files staging `<key>.new` may leave beside `key`
+/// (`.<name>.new.<pid>.<nonce>.tmp`), if any
+fn staged_temporaries(key: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(name)) = (key.parent(), key.file_name()) else {
+        return Vec::new();
+    };
+    let prefix = format!(".{}.new.", name.to_string_lossy());
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .map(|n| n.to_string_lossy())
+                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".tmp"))
+        })
+        .collect()
+}
+
 pub(crate) fn share_ta_key(ta_key: &Path, service_group: Option<u32>) -> bool {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let file = match std::fs::OpenOptions::new()
@@ -4238,6 +4270,18 @@ mod revocation_tests {
         config.server.data_dir = dir.to_path_buf();
         config.logging.connection_mode = ConnectionLogMode::None;
         VpnServer::new(config).await.unwrap()
+    }
+
+    #[test]
+    fn staged_temporaries_of_a_key_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("ca.key");
+        std::fs::write(dir.path().join(".ca.key.new.12.ab.tmp"), "k").unwrap();
+        std::fs::write(dir.path().join(".ta.key.new.12.ab.tmp"), "t").unwrap();
+        assert_eq!(
+            staged_temporaries(&key),
+            vec![dir.path().join(".ca.key.new.12.ab.tmp")]
+        );
     }
 
     #[cfg(unix)]

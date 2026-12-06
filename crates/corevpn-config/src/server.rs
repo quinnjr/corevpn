@@ -82,11 +82,37 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    Ok(env_text_value(
-        &text,
-        var,
-        Path::new("/run/openrc").is_dir(),
-    ))
+    let openrc = Path::new("/run/openrc").is_dir();
+    // (systemd may ignore an `export` line: which value the units get is
+    // unclear, so the caller is told, never left to guess)
+    if !openrc && exports(&text, var) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} sets {var} on an `export` line, which systemd may ignore: remove \
+                 `export` there",
+                file.display()
+            ),
+        ));
+    }
+    Ok(env_text_value(&text, var, openrc))
+}
+
+/// Whether `text` assigns `var` on an `export` line
+fn exports(text: &str, var: &str) -> bool {
+    text.lines().any(|line| {
+        line.trim()
+            .strip_prefix("export")
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .and_then(|rest| rest.trim_start().strip_prefix(var))
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    })
+}
+
+/// Whether two paths name one place, each resolved as the kernel opens it
+/// (from the current directory if relative)
+pub fn same_place(a: &Path, b: &Path) -> bool {
+    joined(a, Path::new(".")) == joined(b, Path::new("."))
 }
 
 /// The value environment file `text` gives `var`, as `env_file_value`;
@@ -1618,10 +1644,15 @@ mod tests {
             "# x\nCOREVPN_CA_KEY=/a\nexport\tCOREVPN_CA_KEY=\"/b\"\nexportX=1\nOTHER=1\n",
         )
         .unwrap();
+        // (`export`, as the OpenRC services' shell reads it; under systemd
+        // an `export` line for the variable is refused as unclear)
+        let text = std::fs::read_to_string(&env).unwrap();
         assert_eq!(
-            env_file_value(&env, "COREVPN_CA_KEY").unwrap().as_deref(),
+            env_text_value(&text, "COREVPN_CA_KEY", true).as_deref(),
             Some("/b")
         );
+        assert!(exports(&text, "COREVPN_CA_KEY"));
+        // (a variable no `export` line sets reads as ever)
         assert_eq!(
             env_file_value(&env, "COREVPN_REVOCATION_LIST").unwrap(),
             None
@@ -1651,6 +1682,23 @@ mod tests {
             env_text_value("COREVPN_CA_KEY = /x\n", "COREVPN_CA_KEY", false).as_deref(),
             Some("/x")
         );
+        assert!(exports("export COREVPN_CA_KEY=/x\n", "COREVPN_CA_KEY"));
+        assert!(!exports(
+            "COREVPN_CA_KEY=/x\nexport OTHER=1\n",
+            "COREVPN_CA_KEY"
+        ));
+        assert!(same_place(
+            Path::new("rel/ta.key"),
+            &Path::new("rel").join("ta.key")
+        ));
+        assert!(same_place(
+            Path::new("rel/keys/../ta.key"),
+            Path::new("rel/ta.key")
+        ));
+        assert!(!same_place(
+            Path::new("rel/ca.key"),
+            Path::new("rel/ta.key")
+        ));
         let comment = "COREVPN_CA_KEY=/k/ca.key\t#old #note\n";
         assert_eq!(
             env_text_value(comment, "COREVPN_CA_KEY", true).as_deref(),

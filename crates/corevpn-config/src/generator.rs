@@ -578,9 +578,9 @@ pub fn initialize_pki_with_ca_key(
     // (the CA key never shares a name with another PKI file: both would be
     // staged at one name, and one lost)
     // (compared resolved: `..` or a linked directory can lead to one too)
-    let resolved_key = crate::server::joined(ca_key, data_dir);
+    // (ca_key is already joined to data_dir, which may be relative)
     for other in ["ca.crt", "server.crt", "server.key", "ta.key"] {
-        if resolved_key == crate::server::joined(Path::new(other), data_dir) {
+        if crate::server::same_place(ca_key, &data_dir.join(other)) {
             return Err(ConfigError::ValidationError(format!(
                 "The CA key cannot be {}, another PKI file: name another place \
                  (e.g. ca.key, or /var/lib/corevpn-ca/ca.key)",

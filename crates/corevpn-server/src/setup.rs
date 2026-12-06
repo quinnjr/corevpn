@@ -49,10 +49,10 @@ fn check_list_dir(list: &Path, data_dir: &Path) -> Result<()> {
 /// error, not "unset".
 fn service_env_value(files: &[PathBuf], var: &str) -> Result<Option<(PathBuf, String)>> {
     for file in files {
-        let value = corevpn_config::server::env_file_value(file, var).with_context(|| {
-            format!(
-                "Cannot read {}, which may set {var} for the services: run setup as \
-                 a user that can (e.g. root)",
+        let value = corevpn_config::server::env_file_value(file, var).map_err(|e| {
+            anyhow::anyhow!(
+                "Cannot tell what {} sets {var} to for the services ({e}): fix that \
+                 (or run setup as a user that can read it, e.g. root)",
                 file.display()
             )
         })?;
@@ -171,9 +171,9 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
         .map_or_else(|| data_dir.join("ca.key"), |key| data_dir.join(key));
     // (refused before anything is asked, as initialize_pki_with_ca_key
     // refuses it)
-    let resolved_key = corevpn_config::server::joined(&key_path, data_dir);
+    // (key_path is already joined to data_dir, which may be relative)
     for other in ["ca.crt", "server.crt", "server.key", "ta.key"] {
-        if resolved_key == corevpn_config::server::joined(Path::new(other), data_dir) {
+        if corevpn_config::server::same_place(&key_path, &data_dir.join(other)) {
             anyhow::bail!(
                 "The CA key cannot be {}, another PKI file: set COREVPN_CA_KEY (or \
                  security.ca_key) to another place",
