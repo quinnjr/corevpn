@@ -177,7 +177,8 @@ env_overrides() {
             return 3
         fi
         value="${server_value}" file=/etc/conf.d/corevpn-server
-        env_files="/etc/conf.d/corevpn-server /etc/conf.d/corevpn-web"
+        env_files="/etc/conf.d/corevpn-server
+/etc/conf.d/corevpn-web"
     fi
     if [ -z "${value}" ]; then
         return 1
@@ -221,8 +222,14 @@ set_env() {
             ;;
     esac
     # (every file written first, then all renamed: a failure leaves them
-    # all as they were, never the services naming different places)
+    # all as they were, never the services naming different places; one
+    # file per line, as a path may hold blanks)
+    nl='
+'
     written=""
+    old_ifs="${IFS}"
+    IFS="${nl}"
+    set -f
     for f in ${env_files}; do
         if [ ! -f "${f}" ]; then
             continue
@@ -245,22 +252,28 @@ set_env() {
             }
             { print }
         ' "${f}" > "${tmp}"; then
-            written="${written} ${f}"
+            written="${written}${f}${nl}"
             continue
         fi
         unlink "${tmp}" 2>/dev/null
         for w in ${written}; do
             unlink "${w}.corevpn-tmp"
         done
-        warn "could not rewrite ${f} (${env_files} left as they were)"
+        IFS="${old_ifs}"
+        set +f
+        warn "could not rewrite ${f} (all left as they were)"
         return 1
     done
     for w in ${written}; do
         if ! mv -f "${w}.corevpn-tmp" "${w}"; then
+            IFS="${old_ifs}"
+            set +f
             warn "could not rename ${w}.corevpn-tmp over ${w}: move it yourself"
             return 1
         fi
     done
+    IFS="${old_ifs}"
+    set +f
 }
 
 # clear_old_backup FILE: a backup an interrupted `setup` left (a hard link
@@ -637,9 +650,11 @@ isolate_revocations() {
     fi
     # The main config's list (where it is, or was before this run moved
     # it), named by an instance
-    at="$(resolved "$1" "$2" revocation_list revoked-clients.json)"
+    # (spelled as the main data directory spells it, so a linked spelling
+    # matches too)
+    at="$(as_under "${main_data_dir}" "$(resolved "$1" "$2" revocation_list revoked-clients.json)")"
     if [ -n "${MAIN_NEW_LIST:-}" ] && { [ "${at}" = "${MAIN_NEW_LIST}" ] \
-        || [ "${at}" = "${MAIN_OLD_LIST}" ] || { [ "${at}" = "${main_data_dir}/revoked-clients.json" ] \
+        || [ "${at}" = "$(as_under "${main_data_dir}" "${MAIN_OLD_LIST}")" ] || { [ "${at}" = "${main_data_dir}/revoked-clients.json" ] \
             && [ ! -e "${at}" ] && [ ! -L "${at}" ]; }; }; then
         if same_ca_cert "$2"; then
             # Sharing the main CA: it shares the list too, where it now is
@@ -799,7 +814,12 @@ isolate() {
     if [ "${rc}" = 0 ] && [ -n "${env_path}" ] && [ ! -e "${env_path}" ] \
         && [ ! -L "${env_path}" ] && [ -e "${data_dir}/ca.key" ]; then
         # (the environment names a key not there yet: the data directory's
-        # is moved there, never called a leftover to remove)
+        # is moved there, never called a leftover to remove; its directory
+        # made if it is one of the web UI's)
+        case "$(dirname "${env_path}")" in
+            "${CA_ROOT}" | "${CA_ROOT}"/*) web_dir "$(dirname "${env_path}")" 0700 ;;
+        esac
+        clear_old_backup "${data_dir}/ca.key"
         if take_file "${data_dir}/ca.key" "${env_path}" 0600; then
             commit_take
         else
@@ -834,10 +854,12 @@ isolate() {
     # the main CA (also the main data directory's default key, emptied by
     # an earlier run, for an instance added since); one with its own CA gets
     # its own place below, as one naming the main key does
-    at="$(resolved "${config}" "${data_dir}" ca_key ca.key)"
+    # (spelled as the main data directory spells it, so a linked spelling
+    # matches too)
+    at="$(as_under "${main_data_dir}" "$(resolved "${config}" "${data_dir}" ca_key ca.key)")"
     own_ca=""
     if [ -n "${MAIN_NEW_KEY:-}" ] && [ "${at}" != "${MAIN_NEW_KEY}" ] \
-        && { [ "${at}" = "${MAIN_OLD_KEY}" ] || { [ "${at}" = "${main_data_dir}/ca.key" ] \
+        && { [ "${at}" = "$(as_under "${main_data_dir}" "${MAIN_OLD_KEY}")" ] || { [ "${at}" = "${main_data_dir}/ca.key" ] \
             && [ ! -e "${at}" ] && [ ! -L "${at}" ]; }; }; then
         if same_ca_cert "${data_dir}"; then
             set_security "${config}" ca_key "${MAIN_NEW_KEY}"
@@ -926,7 +948,9 @@ chmod 0750 "${REV_ROOT}"
 if [ "$#" -gt 0 ]; then
     # (resolved first: a relative path, e.g. `config.toml` run from an
     # instance's directory, would name no instance)
-    config_arg="$(readlink -f -- "$1")" || exit 1
+    # (its directory only: a linked config, e.g. from configuration
+    # management, keeps the name it is used by)
+    config_arg="$(cd -P -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")" || exit 1
     shift
     set -- "${config_arg}" "$@"
     # (an instance's config defaults to its own places, never the main
