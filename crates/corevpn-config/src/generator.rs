@@ -548,6 +548,15 @@ fn write_file_atomically(
 /// writable), never through a symlink, restricting its mode first
 fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
     use std::io::Write;
+    #[cfg(test)]
+    if FAIL_REWRITE.get().is_some_and(|name| path.ends_with(name)) {
+        FAIL_REWRITE.set(None);
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_len(0));
+        return Err(std::io::Error::other("disk full"));
+    }
     let mut options = std::fs::OpenOptions::new();
     options.write(true);
     #[cfg(unix)]
@@ -774,13 +783,49 @@ pub fn initialize_pki_with_ca_key(
             // A directory this user cannot write, holding files it can (as
             // `setup` could rewrite before staging): rewritten in place, one
             // by one, never through a link, only once every one of them is
-            // known to open for writing, and the CA key last (not
-            // all-or-nothing, as staging is)
+            // known to open for writing, and the CA key last; each old one
+            // is read first, and all are put back if one rewrite fails (a
+            // truncated CA key would otherwise be the only one left)
             let rewritable = files.iter().all(|(path, _, _)| can_rewrite(path));
             if e.kind() == std::io::ErrorKind::PermissionDenied && rewritable {
-                for i in ORDER {
-                    let (path, content, mode) = &files[i];
-                    rewrite_in_place(path, content, *mode)?;
+                let mut old = Vec::new();
+                for (path, _, _) in &files {
+                    let content = read_old_file(path).map_err(|read| {
+                        std::io::Error::new(
+                            read.kind(),
+                            format!(
+                                "{}: {e}; and {} cannot be read to keep while it is \
+                                 rewritten in place ({read}): nothing was changed",
+                                data_dir.display(),
+                                path.display()
+                            ),
+                        )
+                    })?;
+                    old.push(content);
+                }
+                for (done, i) in ORDER.iter().enumerate() {
+                    let (path, content, mode) = &files[*i];
+                    if let Err(e) = rewrite_in_place(path, content, *mode) {
+                        let mut lost = Vec::new();
+                        for j in ORDER[..=done].iter().rev() {
+                            let (path, _, _) = &files[*j];
+                            let (content, mode) = &old[*j];
+                            if rewrite_in_place(path, content, *mode).is_err() {
+                                lost.push(path.display().to_string());
+                            }
+                        }
+                        if lost.is_empty() {
+                            return Err(e.into());
+                        }
+                        return Err(std::io::Error::new(
+                            e.kind(),
+                            format!(
+                                "{e}; and {} could not be put back: restore them from a backup",
+                                lost.join(", ")
+                            ),
+                        )
+                        .into());
+                    }
                 }
                 return Ok((ca, ta_key));
             }
@@ -939,6 +984,31 @@ thread_local! {
     static NO_HARD_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether no copy can be kept at all, as of a file this user cannot read
     static NO_COPIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A file name whose in-place rewrite fails once, truncated, as on a
+    /// full disk
+    static FAIL_REWRITE: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The contents and mode of `path`, a file about to be rewritten in place,
+/// to put back (never through a link: `rewrite_in_place` refuses one too)
+fn read_old_file(path: &Path) -> std::io::Result<(zeroize::Zeroizing<Vec<u8>>, u32)> {
+    use std::io::Read;
+    let mut file = open_regular_file(path)?;
+    let mode = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.metadata()?.permissions().mode() & 0o7777
+        }
+        #[cfg(not(unix))]
+        {
+            0o600
+        }
+    };
+    let mut content = zeroize::Zeroizing::new(Vec::new());
+    file.read_to_end(&mut content)?;
+    Ok((content, mode))
 }
 
 /// Moves `path` aside to `to`, for an old file no copy of can be kept
@@ -1253,6 +1323,38 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_rewrite_in_place_puts_every_old_file_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        initialize_pki(&data, "old.example.com", "Test Org").unwrap();
+        let names = ["ca.crt", "ca.key", "server.crt", "server.key", "ta.key"];
+        let before: Vec<_> = names
+            .iter()
+            .map(|n| std::fs::read(data.join(n)).unwrap())
+            .collect();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = data.join("probe");
+        if std::fs::write(&probe, "").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        FAIL_REWRITE.set(Some("ca.key"));
+        let made = initialize_pki(&data, "new.example.com", "Test Org");
+        FAIL_REWRITE.set(None);
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(made.is_err());
+        let after: Vec<_> = names
+            .iter()
+            .map(|n| std::fs::read(data.join(n)).unwrap())
+            .collect();
+        assert_eq!(before, after);
     }
 
     #[cfg(unix)]

@@ -554,7 +554,16 @@ pause_web() {
 
 resume_web() {
     case "${web_paused:-}" in
-        systemd) systemctl start corevpn-web.service >/dev/null 2>&1 || true ;;
+        # (with the unit a package upgrade just installed, which runs it as
+        # the user that can read the moved CA key: the package scripts
+        # reload units only after this)
+        systemd)
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl start corevpn-web.service >/dev/null 2>&1 || true
+            ;;
+        # (OpenRC reads the init script as it starts it; on Alpine the
+        # openrc subpackage, upgraded in the same transaction, restarts it
+        # with its new one)
         openrc) rc-service corevpn-web start >/dev/null 2>&1 || true ;;
     esac
     web_paused=""
