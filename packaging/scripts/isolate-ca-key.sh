@@ -126,7 +126,7 @@ env_value() {
                 sub(/^[^=]*=/, "", w)
                 # (but `VAR= cmd` sets VAR for cmd only, not for the shell)
                 if (w ~ /^[[:space:]]/) {
-                    if (w ~ /^[[:space:]]*(#.*)?$/) { last = "" }
+                    if (w ~ /^[[:space:]]*(#.*)?$/) { last = ""; kept = 0 }
                     next
                 }
             }
@@ -141,29 +141,44 @@ env_value() {
                 end = index(substr(v, 2), q)
                 if (end > 0) {
                     after = substr(v, end + 2)
-                    # (a `#` straight after the quote is no comment)
-                    if (after ~ /^[[:space:]]*$/ || (openrc == 1 && after ~ /^[[:space:]]+#/)) {
-                        last = substr(v, 2, end - 1)
+                    if (openrc == 1) {
+                        # (as the shell reads it: text straight after the
+                        # quote joins the value, up to a blank (`"x"#y` is
+                        # `x#y`); after a blank, a comment, or else a
+                        # command, for which alone VAR is set: the shell
+                        # value stays)
+                        tail = after
+                        sub(/[[:space:]].*$/, "", tail)
+                        more = substr(after, length(tail) + 1)
+                        sub(/^[[:space:]]+/, "", more)
+                        if (more != "" && more !~ /^#/) { next }
+                        last = substr(v, 2, end - 1) tail
+                        kept = 0
                         next
                     }
-                    # (under OpenRC, text straight after the quote joins the
-                    # value, up to a blank, as the shell reads `"x"#y`)
-                    if (openrc == 1 && after !~ /^[[:space:]]/) {
-                        sub(/[[:space:]].*$/, "", after)
-                        last = substr(v, 2, end - 1) after
+                    if (after ~ /^[[:space:]]*$/) {
+                        last = substr(v, 2, end - 1)
+                        kept = 0
                         next
                     }
                     # (other text after the quote: kept as written, quotes
                     # and all, as setup keeps it)
                     last = v
+                    kept = 1
                     next
                 }
             }
-            if (openrc == 1 && v !~ /^["\047]/) { sub(/[[:space:]]+#.*$/, "", v) }
+            if (openrc == 1 && v !~ /^["\047]/) {
+                sub(/[[:space:]]+#.*$/, "", v)
+                # (`VAR=x cmd` sets VAR for cmd alone: the shell value stays)
+                if (v ~ /[[:space:]]/) { next }
+            }
             last = v
+            kept = 0
         }
-        END { if (last != "") { print last } }
-    ' "$1"
+        # (with MARK, a value kept as written is told by a leading \001)
+        END { if (last != "") { print ((mark != "" && kept) ? "\001" : "") last } }
+    ' mark="${3:-}" "$1"
 }
 
 # Whether the services of CONFIG (with data directory DATA_DIR) get VAR
@@ -178,7 +193,11 @@ env_overrides() {
     env_path=""
     file="$(dirname "$1")/environment"
     env_files="${file}"
-    value="$(env_value "${file}" "$3")"
+    value="$(env_value "${file}" "$3" mark)"
+    as_written=""
+    case "${value}" in
+        "$(printf '\001')"*) as_written=1 value="${value#?}" ;;
+    esac
     if [ -z "${value}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
         server_value="$(env_value /etc/conf.d/corevpn-server "$3")"
         web_value="$(env_value /etc/conf.d/corevpn-web "$3")"
@@ -194,14 +213,10 @@ env_overrides() {
     fi
     # (a quoted value followed by other text: systemd reads it otherwise
     # than as written, so nothing is moved, as setup refuses it)
-    if [ ! -d /run/openrc ]; then
-        case "${value}" in
-            \"* | \'*)
-                warn "${file} quotes $3 with other text after the quote, which" \
-                     "systemd reads otherwise: quote only the value, and run $0 again"
-                return 3
-                ;;
-        esac
+    if [ ! -d /run/openrc ] && [ -n "${as_written}" ]; then
+        warn "${file} quotes $3 with other text after the quote, which" \
+             "systemd reads otherwise: quote only the value, and run $0 again"
+        return 3
     fi
     # (systemd may ignore an `export` line: which value the units get is
     # unclear, so nothing is moved, as setup refuses it)
@@ -484,6 +499,34 @@ start_enabled() {
         fi
         systemctl start "${unit}" >/dev/null 2>&1 || true
     done
+}
+
+# pause_web: stops a running web UI while keys and lists move (an old one,
+# still able to write the data directory, would otherwise record a
+# revocation in a list nothing reads any more); resumed when this exits,
+# for the package scripts to restart it with its new unit
+pause_web() {
+    web_paused=""
+    if [ -d /run/systemd/system ]; then
+        if systemctl is-active --quiet corevpn-web.service 2>/dev/null \
+            && systemctl stop corevpn-web.service >/dev/null 2>&1; then
+            web_paused=systemd
+        fi
+    elif [ -d /run/openrc ] && command -v rc-service >/dev/null 2>&1; then
+        if rc-service corevpn-web status >/dev/null 2>&1 \
+            && rc-service corevpn-web stop >/dev/null 2>&1; then
+            web_paused=openrc
+        fi
+    fi
+    trap resume_web EXIT
+}
+
+resume_web() {
+    case "${web_paused:-}" in
+        systemd) systemctl start corevpn-web.service >/dev/null 2>&1 || true ;;
+        openrc) rc-service corevpn-web start >/dev/null 2>&1 || true ;;
+    esac
+    web_paused=""
 }
 
 # main_list_held MAIN_DATA_DIR MAIN_LIST: the unit of an instance reading
@@ -1292,6 +1335,7 @@ if [ "$#" -gt 0 ]; then
             revocation_list revoked-clients.json COREVPN_REVOCATION_LIST)")"
     fi
     status=0
+    pause_web
     isolate "$1" "${2:-${ca_dir}}" "${3:-${rev_dir}}" "${4:-${inherited_key}}" \
         "${5:-${main_cert}}" || status=1
     exit "${status}"
@@ -1305,6 +1349,7 @@ rm -f "${HOLD}"
 if server_unclear /etc/corevpn/config.toml; then
     exit 1
 fi
+pause_web
 main_data_dir=/var/lib/corevpn
 if [ -f /etc/corevpn/config.toml ]; then
     main_data_dir="$(data_dir_of /etc/corevpn/config.toml)"

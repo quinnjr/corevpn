@@ -95,10 +95,10 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
             ),
         ));
     }
-    let value = env_text_value(&text, var, openrc);
+    let (value, as_written) = env_text_value_as_written(&text, var, openrc);
     // (a quoted value followed by other text, kept as written: systemd reads
     // it otherwise, so the caller is told, never left to guess)
-    if !openrc && value.as_ref().is_some_and(|v| v.starts_with(['"', '\''])) {
+    if as_written && value.is_some() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -139,7 +139,15 @@ pub fn same_place(a: &Path, b: &Path) -> bool {
 /// with `openrc`, as the OpenRC services' shell reads it (an unquoted value
 /// ends at a blank before `#`)
 fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
+    env_text_value_as_written(text, var, openrc).0
+}
+
+/// [`env_text_value`], and whether that value was kept as written (outside
+/// OpenRC, a quoted value followed by other text, which systemd reads
+/// otherwise)
+fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<String>, bool) {
     let mut value = None;
+    let mut as_written = false;
     for line in text.lines() {
         let line = line.trim();
         // (`export` and any blank, as a shell reads it)
@@ -165,6 +173,7 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
             let after = rest.trim_start();
             if after.is_empty() || after.starts_with('#') {
                 value = None;
+                as_written = false;
             }
             continue;
         }
@@ -174,23 +183,32 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
         // `x#y` to the shell)
         if let Some(q) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
             if let Some(end) = rest[1..].find(q) {
+                let inner = &rest[1..1 + end];
                 let after = &rest[1 + end + 1..];
-                let comment =
-                    after.starts_with(char::is_whitespace) && after.trim_start().starts_with('#');
-                if after.trim_start().is_empty() || openrc && comment {
-                    value = Some(rest[1..1 + end].to_string());
+                if openrc {
+                    // (as the shell reads it: text straight after the quote
+                    // joins the value, up to a blank (`"x"#y` is `x#y`);
+                    // after a blank, a comment, or else a command, for which
+                    // alone `VAR="x" cmd` sets VAR: the shell's stays)
+                    let (tail, more) =
+                        after.split_at(after.find(char::is_whitespace).unwrap_or(after.len()));
+                    let more = more.trim_start();
+                    if !more.is_empty() && !more.starts_with('#') {
+                        continue;
+                    }
+                    value = Some(format!("{inner}{tail}"));
+                    as_written = false;
                     continue;
                 }
-                // (under OpenRC, text straight after the quote joins the
-                // value, up to a blank, as the shell reads `"x"#y`)
-                if openrc && !after.starts_with(char::is_whitespace) {
-                    let tail = after.split(char::is_whitespace).next().unwrap_or("");
-                    value = Some(format!("{}{tail}", &rest[1..1 + end]));
+                if after.trim_start().is_empty() {
+                    value = Some(inner.to_string());
+                    as_written = false;
                     continue;
                 }
                 // (other text after the quote: kept as written, quotes and
                 // all, as the helper keeps it)
                 value = Some(rest.to_string());
+                as_written = true;
                 continue;
             }
         }
@@ -205,14 +223,19 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
             if let Some(((at, _), _)) = comment {
                 rest = rest[..at].trim_end();
             }
+            // (`VAR=x cmd` sets VAR for cmd alone: the shell's stays)
+            if rest.contains(char::is_whitespace) {
+                continue;
+            }
         }
         let unquoted = ['"', '\'']
             .iter()
             .find_map(|q| rest.strip_prefix(*q).and_then(|r| r.strip_suffix(*q)))
             .unwrap_or(rest);
         value = Some(unquoted.to_string());
+        as_written = false;
     }
-    value.filter(|v| !v.is_empty())
+    (value.filter(|v| !v.is_empty()), as_written)
 }
 
 /// `path` resolved where it can be: `./data` and `data`, or a link and its
@@ -1853,7 +1876,34 @@ mod tests {
         );
         assert_eq!(
             env_text_value("COREVPN_CA_KEY=\"/a\" \"/b\"\n", "COREVPN_CA_KEY", true).as_deref(),
-            Some("\"/a\" \"/b\"")
+            None,
+            "under OpenRC a command follows: VAR is set for it alone"
+        );
+        // (`VAR=x cmd` under OpenRC: the shell's value stays)
+        for line in [
+            "COREVPN_CA_KEY=/x true",
+            "COREVPN_CA_KEY=\"/x\" true",
+            "COREVPN_CA_KEY=\"/x\"y true",
+        ] {
+            assert_eq!(
+                env_text_value(
+                    &format!("COREVPN_CA_KEY=/k\n{line}\n"),
+                    "COREVPN_CA_KEY",
+                    true
+                )
+                .as_deref(),
+                Some("/k"),
+                "{line}"
+            );
+        }
+        // (a quoted value starting with the other quote is no unclear one)
+        assert_eq!(
+            env_text_value_as_written("COREVPN_CA_KEY=\"'x'\"\n", "COREVPN_CA_KEY", false),
+            (Some("'x'".to_string()), false)
+        );
+        assert_eq!(
+            env_text_value_as_written("COREVPN_CA_KEY=\"/k\" # c\n", "COREVPN_CA_KEY", false),
+            (Some("\"/k\" # c".to_string()), true)
         );
         std::fs::write(&env, "COREVPN_CA_KEY=/a\n").unwrap();
         assert_eq!(

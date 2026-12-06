@@ -601,7 +601,8 @@ pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
                     continue;
                 }
                 // (sliced by byte below: only ASCII hex, in whole bytes)
-                if !line.is_ascii() || line.len() % 2 != 0 {
+                // (`from_str_radix` alone would take a sign, e.g. `+f`)
+                if !line.bytes().all(|b| b.is_ascii_hexdigit()) || line.len() % 2 != 0 {
                     return Err(CryptoError::InvalidPem("Invalid hex in static key".into()));
                 }
                 for i in (0..line.len()).step_by(2) {
@@ -927,6 +928,12 @@ mod tests {
         assert!(parse_static_key(&longer).is_err(), "more than 256 bytes");
         let odd = text.replacen("-----END", "0\n-----END", 1);
         assert!(parse_static_key(&odd).is_err(), "half a byte");
+        let hex_line = text
+            .lines()
+            .find(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_hexdigit()))
+            .unwrap();
+        let signed = text.replacen(hex_line, &format!("+f{}", &hex_line[2..]), 1);
+        assert!(parse_static_key(&signed).is_err(), "a sign is no hex");
     }
 
     #[test]
