@@ -771,9 +771,16 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
     // (also a key left in the data directory after it was moved elsewhere)
     let ca_key = server.config.ca_key_path();
     let leftover = server.config.data_dir().join("ca.key");
-    warn_if_ca_key_readable(&ca_key);
+    // (and a replaced key an interrupted `setup` kept beside either)
+    let mut paths = vec![ca_key.clone()];
     if leftover != ca_key {
-        warn_if_ca_key_readable(&leftover);
+        paths.push(leftover);
+    }
+    for path in paths {
+        let mut old = path.clone().into_os_string();
+        old.push(".corevpn-old");
+        warn_if_ca_key_readable(&path);
+        warn_if_ca_key_readable(Path::new(&old));
     }
     if server.config.security.tls_auth {
         share_ta_key(&server.config.ta_key_path(), service_group());

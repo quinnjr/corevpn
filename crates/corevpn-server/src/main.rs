@@ -362,8 +362,8 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
         if e.kind() != std::io::ErrorKind::NotFound {
             error!(
                 "Cannot read the CA key {}: {e}. Client configs cannot be issued until this \
-                 user can (packages: see the warnings of /usr/lib/corevpn/isolate-ca-key, \
-                 and run it again)",
+                 user can (packages: see the warnings of isolate-ca-key, in /usr/lib/corevpn \
+                 or <prefix>/lib/corevpn, and run it again)",
                 ca_key.display()
             );
         }

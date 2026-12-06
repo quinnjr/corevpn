@@ -48,10 +48,12 @@ as_user() {
 }
 
 # Whether DATA_DIR's CA certificate is the main config's (main_ca_cert):
-# only a regular file is compared, and not for long (the server could make
-# it a FIFO)
+# the same file (e.g. a link to it), or a regular file (after links) with
+# the same contents, compared not for long (the server could make it a
+# FIFO meanwhile)
 same_ca_cert() {
-    [ -f "$1/ca.crt" ] && [ ! -L "$1/ca.crt" ] \
+    [ "$1/ca.crt" -ef "${main_ca_cert}" ] && return 0
+    [ -f "$1/ca.crt" ] \
         && timeout 10 cmp -s "$1/ca.crt" "${main_ca_cert}" </dev/null
 }
 
@@ -192,6 +194,13 @@ set_security() {
             ;;
     esac
     tmp="$1.corevpn-tmp"
+    # (a copy first, for the config's owner and mode; renamed over the
+    # config only once whole, so a failed write leaves the config as it was)
+    if ! cp -p "$1" "${tmp}"; then
+        unlink "${tmp}" 2>/dev/null
+        warn "could not rewrite $1"
+        return 1
+    fi
     # (through the environment: awk -v would interpret backslashes)
     KEY_NAME="$2" KEY_LINE="$2 = \"$3\"" awk '
         {
@@ -217,14 +226,10 @@ set_security() {
             }
             if (!keyline && !header) { print ""; print "[security]"; print line }
         }
-    ' "$1" > "${tmp}" || { rm -f "${tmp}"; return 1; }
-    # Rewrite in place, keeping the config's owner and mode (on failure,
-    # the full new config stays in the temporary file)
-    if ! cat "${tmp}" > "$1"; then
-        warn "could not rewrite $1: the intended config is in ${tmp}"
-        return 1
-    fi
-    rm -f "${tmp}"
+    ' "$1" > "${tmp}" && mv -f "${tmp}" "$1" && return 0
+    unlink "${tmp}" 2>/dev/null
+    warn "could not rewrite $1 (left as it was)"
+    return 1
 }
 
 # Move plain file FROM to TO, the web UI's user's with MODE: renamed (never
@@ -477,6 +482,11 @@ isolate() {
         # make the key look hard-linked elsewhere and keep it from moving
         if [ -f "${old_key}.corevpn-old" ] && [ "${old_key}" -ef "${old_key}.corevpn-old" ]; then
             unlink "${old_key}.corevpn-old"
+        fi
+        if [ -e "${old_key}.corevpn-old" ] || [ -L "${old_key}.corevpn-old" ]; then
+            warn "${old_key}.corevpn-old, a replaced CA key an interrupted setup" \
+                 "left, is readable by the VPN server: remove it (or keep it" \
+                 "elsewhere if you still need that CA)"
         fi
         if ! take_file "${old_key}" "${new_key}" 0600; then
             warn "nothing can issue until a CA key is in place"

@@ -22,7 +22,6 @@ static GLOBE: Emoji<'_, '_> = Emoji("🌍 ", "");
 static KEY: Emoji<'_, '_> = Emoji("🔑 ", "");
 static GEAR: Emoji<'_, '_> = Emoji("⚙️  ", "");
 
-/// Run interactive CLI setup
 /// Where a new PKI's CA key and revocation list go
 struct PkiLocations {
     ca_key: Option<PathBuf>,
@@ -87,12 +86,27 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
             ServerConfig::ca_key_for_new_pki(&config_path, data_dir).map_err(anyhow::Error::msg)?
         }
     };
+    // The CA key's directory must exist (setup does not make it root's):
+    // refused here, before anything is asked or made
+    let key_path = ca_key
+        .as_ref()
+        .map_or_else(|| data_dir.join("ca.key"), |key| data_dir.join(key));
+    if let Some(dir) = key_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if dir != data_dir && !dir.is_dir() {
+            anyhow::bail!(
+                "The CA key's directory {} does not exist: create it, owned by the \
+                 user that issues certificates (e.g. the web UI's) and mode 0700",
+                dir.display()
+            );
+        }
+    }
     Ok(PkiLocations {
         ca_key,
         revocation_list,
     })
 }
 
+/// Run interactive CLI setup
 pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     let term = Term::stdout();
     term.clear_screen()?;

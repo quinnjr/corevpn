@@ -517,10 +517,10 @@ pub fn initialize_pki_with_ca_key(
 ) -> Result<(CertificateAuthority, String)> {
     use std::fs;
 
-    // Create data directory
-    fs::create_dir_all(data_dir)?;
+    // (checked before the data directory is made, so a refusal leaves
+    // nothing; the data directory itself is made here)
     if let Some(dir) = ca_key.parent().filter(|d| !d.as_os_str().is_empty()) {
-        if !dir.is_dir() {
+        if dir != data_dir && !dir.is_dir() {
             return Err(ConfigError::ValidationError(format!(
                 "The CA key's directory {} does not exist: create it, owned by the \
                  user that issues certificates (e.g. the web UI's) and mode 0700",
@@ -528,6 +528,7 @@ pub fn initialize_pki_with_ca_key(
             )));
         }
     }
+    fs::create_dir_all(data_dir)?;
 
     // Generate CA
     let ca = CertificateAuthority::new(
@@ -662,6 +663,20 @@ pub fn initialize_pki_with_ca_key(
         let _ = fs::remove_file(backup(path));
         existed[i] = fs::symlink_metadata(path).is_ok();
         backed[i] = existed[i] && fs::hard_link(path, backup(path)).is_ok();
+        if existed[i] && !backed[i] {
+            // (no way to put it back if a later rename failed)
+            remove_staged(&files);
+            for (path, _, _) in &files[..i] {
+                let _ = fs::remove_file(backup(path));
+            }
+            return Err(std::io::Error::other(format!(
+                "could not keep a copy of {} while replacing it (no hard links \
+                 here, or {} is in the way): nothing was replaced",
+                path.display(),
+                backup(path).display()
+            ))
+            .into());
+        }
     }
     let remove_backups = || {
         for (path, _, _) in &files {
@@ -967,6 +982,23 @@ mod tests {
             old_server
         );
         assert_eq!(std::fs::read_to_string(&key).unwrap(), old_key);
+    }
+
+    #[test]
+    fn a_pki_file_that_cannot_be_kept_replaces_nothing() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        initialize_pki(&data, "old.example.com", "Test Org").unwrap();
+        let old_crt = std::fs::read_to_string(data.join("ca.crt")).unwrap();
+        // (in the way of ta.key's backup, and not removable as a file)
+        std::fs::create_dir_all(data.join("ta.key.corevpn-old/x")).unwrap();
+        assert!(initialize_pki(&data, "new.example.com", "Test Org").is_err());
+        assert_eq!(
+            std::fs::read_to_string(data.join("ca.crt")).unwrap(),
+            old_crt
+        );
+        assert!(!data.join("ca.crt.corevpn-old").exists());
     }
 
     #[test]
