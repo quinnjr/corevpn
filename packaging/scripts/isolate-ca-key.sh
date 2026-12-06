@@ -74,9 +74,25 @@ in_dir() {
 # the web UI's directories (which that user can change under us, e.g. by
 # planting a link) is done as that user, never as root
 as_user() {
-    u="$1" c="$2"
+    u="$(user_name "$1")" c="$2"
     shift 2
     su -s /bin/sh -c "${c}" "${u}" "$@"
+}
+
+# user_name USER: USER's name, for su (which refuses a uid, as
+# COREVPN_USER may give); USER itself if no account has that uid
+user_name() {
+    case "$1" in
+        "" | *[!0-9]*)
+            printf '%s\n' "$1"
+            return 0
+            ;;
+    esac
+    un="$(awk -F: -v uid="$1" '$3 == uid { print $1; exit }' /etc/passwd 2>/dev/null)"
+    if [ -z "${un}" ] && command -v getent >/dev/null 2>&1; then
+        un="$(getent passwd "$1" | cut -d: -f1)"
+    fi
+    printf '%s\n' "${un:-$1}"
 }
 
 # Whether DATA_DIR's CA certificate is the main config's (main_ca_cert):
@@ -85,8 +101,14 @@ as_user() {
 # FIFO meanwhile)
 same_ca_cert() {
     [ "$1/ca.crt" -ef "${main_ca_cert}" ] && return 0
-    [ -f "$1/ca.crt" ] \
-        && timeout 10 cmp -s "$1/ca.crt" "${main_ca_cert}" </dev/null
+    # (compared byte for byte with od, which every system here has: cmp
+    # comes with diffutils, which a minimal install may lack)
+    [ -f "$1/ca.crt" ] && [ -f "${main_ca_cert}" ] \
+        && [ "$(stat -L -c %s "$1/ca.crt")" = "$(stat -L -c %s "${main_ca_cert}")" ] \
+        && [ "$(stat -L -c %s "$1/ca.crt")" -le 1048576 ] \
+        && scc_a="$(timeout 10 od -An -v -tx1 "$1/ca.crt" </dev/null)" \
+        && scc_b="$(timeout 10 od -An -v -tx1 "${main_ca_cert}" </dev/null)" \
+        && [ "${scc_a}" = "${scc_b}" ]
 }
 
 # Make DIR (in a directory the web UI's user owns) that user's, with MODE
@@ -540,11 +562,22 @@ ta_key_malformed() {
             { for (i = 1; i <= NF; i++) {
                 b = $i + 0
                 if (need > 0) {
-                    if (b < 128 || b > 191) { bad = 1; exit }
+                    # (the second byte narrower after some leads: no
+                    # overlong forms, surrogates or code points past
+                    # U+10FFFF, as Rust takes UTF-8)
+                    lo = 128; hi = 191
+                    if (first) {
+                        if (lead == 224) { lo = 160 }
+                        else if (lead == 237) { hi = 159 }
+                        else if (lead == 240) { lo = 144 }
+                        else if (lead == 244) { hi = 143 }
+                    }
+                    if (b < lo || b > hi) { bad = 1; exit }
+                    first = 0
                     need--
-                } else if (b >= 194 && b <= 223) { need = 1 }
-                else if (b >= 224 && b <= 239) { need = 2 }
-                else if (b >= 240 && b <= 244) { need = 3 }
+                } else if (b >= 194 && b <= 223) { need = 1; lead = b; first = 1 }
+                else if (b >= 224 && b <= 239) { need = 2; lead = b; first = 1 }
+                else if (b >= 240 && b <= 244) { need = 3; lead = b; first = 1 }
                 else if (b >= 128) { bad = 1; exit }
             } }
             END { exit (bad || need) ? 1 : 0 }
@@ -571,8 +604,10 @@ ta_key_malformed() {
         '
 }
 
+# (a user su cannot switch to says nothing about the file: not held)
 ta_key_unreadable() {
     [ -e "$2/ta.key" ] && ! tls_auth_off "$1" \
+        && as_user "$(server_user_of "$1")" true 2>/dev/null \
         && ! as_user "$(server_user_of "$1")" 'test -r "$0"' "$2/ta.key"
 }
 
@@ -611,6 +646,10 @@ mask_held() {
                 warn "${unit} could not be kept from restarting (a copy of its unit" \
                      "file in /etc/systemd/system outranks the mask): the upgrade" \
                      "may restart it, and it will not start until its ta.key is fixed"
+            else
+                warn "${unit} is masked until this upgrade ends; should the upgrade" \
+                     "fail before then, unmask it with $0 --unmask-held (or" \
+                     "systemctl unmask --runtime ${unit})"
             fi
         fi
     done < "${HOLD}"
@@ -679,6 +718,9 @@ pause_web() {
         fi
     fi
     trap resume_web EXIT
+    # (dash and BusyBox sh skip the EXIT trap on a signal: an interrupted
+    # upgrade must not leave the web UI stopped)
+    trap 'resume_web; trap - EXIT; exit 1' INT TERM HUP
 }
 
 resume_web() {
