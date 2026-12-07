@@ -1230,10 +1230,11 @@ restart_running() {
         # in root's /run, where the service user cannot remove the note:
         # the new scripts then tell the processes those started, see
         # old_processes there)
+        # (on every upgrade, as the pidfile may be gone, e.g. removed by
+        # an older script stopping one instance while others ran: the new
+        # scripts drop the note once no process it may name runs)
         for rr_prog in corevpn-server corevpn-web; do
-            if [ -f "/run/corevpn/${rr_prog}.pid" ] && [ ! -L "/run/corevpn/${rr_prog}.pid" ] \
-                && [ "$(stat -c %u "/run/corevpn/${rr_prog}.pid" 2>/dev/null)" = 0 ] \
-                && [ ! -e "/run/corevpn-old-${rr_prog}" ]; then
+            if [ ! -e "/run/corevpn-old-${rr_prog}" ]; then
                 : > "/run/corevpn-old-${rr_prog}"
             fi
         done

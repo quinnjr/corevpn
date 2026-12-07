@@ -346,9 +346,10 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
         if let Some(own) = own {
             // (shell syntax this reading cannot follow, e.g. `$VAR`: setup's
             // own value, which the shell gave it from that file, counts;
-            // under OpenRC one such is refused above, and what is left is a
-            // single-quoted literal, compared as a path)
-            if theirs.contains(['$', '`', '\\']) && !Path::new("/run/openrc").is_dir() {
+            // a backslash is refused above, as under OpenRC an expanding
+            // value is, so what is left there is a single-quoted literal,
+            // compared as a path)
+            if theirs.contains(['$', '`']) && !Path::new("/run/openrc").is_dir() {
                 eprintln!(
                     "Note: {} sets {var} with shell syntax ({theirs}): using {} from \
                      setup's environment; make sure the services get the same",

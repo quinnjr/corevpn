@@ -506,7 +506,11 @@ fn write_file_atomically(
     let mut file = match options.open(&temp) {
         Ok(file) => file,
         Err(e) if replace && e.kind() == std::io::ErrorKind::PermissionDenied => {
-            return rewrite_in_place(path, content, mode).map_err(|_| e);
+            // (its own error too, e.g. a full disk, never hidden behind
+            // the one that sent it here, whose kind callers act on)
+            return rewrite_in_place(path, content, mode).map_err(|re| {
+                std::io::Error::new(e.kind(), format!("{e}; rewriting it in place: {re}"))
+            });
         }
         Err(e) => return Err(e),
     };
@@ -586,8 +590,17 @@ fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
-    file.set_len(0)?;
-    file.write_all(content)?;
+    // (the new text first, padded with blank lines to the old length, and
+    // synced, before the file is cut to it: a write that fails, e.g. on a
+    // full disk, never leaves it empty, as cutting it first would)
+    let old_len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+    let mut padded = zeroize::Zeroizing::new(content.to_vec());
+    if padded.len() < old_len {
+        padded.resize(old_len, b'\n');
+    }
+    file.write_all(&padded)?;
+    file.sync_all()?;
+    file.set_len(content.len() as u64)?;
     file.sync_all()
 }
 
@@ -1304,6 +1317,20 @@ fn can_rewrite(path: &Path) -> bool {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_rewrite_in_place_leaves_exactly_the_new_text() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("client.ovpn");
+        for (old, new) in [
+            ("a much longer old config\n", "short\n"),
+            ("old\n", "a longer new one\n"),
+        ] {
+            std::fs::write(&path, old).unwrap();
+            rewrite_in_place(&path, new.as_bytes(), 0o600).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), new);
+        }
+    }
 
     #[cfg(unix)]
     #[test]

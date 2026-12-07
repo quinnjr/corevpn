@@ -181,17 +181,25 @@ upgrade_note() {
     fi
 }
 
-# before_upgrade PID: whether process PID may be an older script's: there
-# is an upgrade note, and PID started no later than it (or when cannot be
-# told)
-before_upgrade() {
+# upgrade_times: the upgrade note (bu_note), its time, the boot time and
+# the clock rate, read once for before_upgrade's calls in one scan
+upgrade_times() {
     bu_note="$(upgrade_note)"
+    bu_noted="" bu_boot="" bu_hz=""
+    if [ -n "${bu_note}" ]; then
+        bu_noted="$(stat -c %Y "${bu_note}" 2>/dev/null)"
+        bu_boot="$(awk '$1 == "btime" { print $2 }' /proc/stat 2>/dev/null)"
+        bu_hz="$(getconf CLK_TCK 2>/dev/null)"
+    fi
+}
+
+# before_upgrade PID: whether process PID may be an older script's: there
+# is an upgrade note (as upgrade_times read it), and PID started no later
+# than it (or when cannot be told)
+before_upgrade() {
     if [ -z "${bu_note}" ]; then
         return 1
     fi
-    bu_noted="$(stat -c %Y "${bu_note}" 2>/dev/null)"
-    bu_boot="$(awk '$1 == "btime" { print $2 }' /proc/stat 2>/dev/null)"
-    bu_hz="$(getconf CLK_TCK 2>/dev/null)"
     bu_at="$(started_at "$1")"
     if [ -n "${bu_at}" ] && [ -n "${bu_noted}" ] && [ -n "${bu_boot}" ] && [ -n "${bu_hz}" ] \
         && [ $((bu_boot + bu_at / bu_hz)) -gt "${bu_noted}" ]; then
@@ -202,7 +210,8 @@ before_upgrade() {
 
 old_processes() {
     opr_legacy="/run/corevpn/${RC_SVCNAME%%.*}.pid"
-    opr_note="$(upgrade_note)"
+    upgrade_times
+    opr_note="${bu_note}"
     if [ -z "${opr_note}" ]; then
         return 0
     fi
@@ -226,11 +235,12 @@ old_processes() {
         esac
         # (one started after the upgrade's note is no older script's, e.g.
         # one run by hand)
-        if ! before_upgrade "${opr_pid}"; then
-            continue
-        fi
         case "$({ tr '\0' '\n' < "/proc/${opr_pid}/cmdline"; } 2>/dev/null)" in
-            "${opr_kind}" | "${opr_kind}${opr_nl}"*) opr_loose="${opr_loose} ${opr_pid}" ;;
+            "${opr_kind}" | "${opr_kind}${opr_nl}"*)
+                if before_upgrade "${opr_pid}"; then
+                    opr_loose="${opr_loose} ${opr_pid}"
+                fi
+                ;;
         esac
     done
     if [ -z "${opr_loose}" ]; then
@@ -272,6 +282,7 @@ own_pidfile() {
     # one process on this host, never in a container, running its command
     # line)
     op_ns="$(readlink /proc/self/ns/pid 2>/dev/null)"
+    upgrade_times
     op_found=""
     for op_cmdline in /proc/[0-9]*/cmdline; do
         op_pid="${op_cmdline#/proc/}"
@@ -321,7 +332,7 @@ own_pidfile() {
             eerror "${RC_SVCNAME}: process(es) ${op_loose} run ${command} ${command_args%% *}," \
                 "started before the upgrade (no service's pidfile names them): one may" \
                 "be this service's. Stop it yourself if so; once none is, remove" \
-                "/run/corevpn/${RC_SVCNAME%%.*}.pid"
+                "/run/corevpn/${RC_SVCNAME%%.*}.pid and /run/corevpn-old-${RC_SVCNAME%%.*}"
             return 2
         fi
         return 1
