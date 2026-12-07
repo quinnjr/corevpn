@@ -1992,13 +1992,15 @@ for config in /etc/corevpn/*/config.toml; do
         # An instance's environment file naming the main key's or list's
         # old place follows them there (the environment wins over its
         # config, so set_security alone would not do)
-        for item in "COREVPN_CA_KEY MAIN_OLD_KEY MAIN_NEW_KEY" \
-            "COREVPN_REVOCATION_LIST MAIN_OLD_LIST MAIN_NEW_LIST"; do
+        # (also the main data directory's default place, emptied by an
+        # earlier run, for an environment file added since)
+        for item in "COREVPN_CA_KEY MAIN_OLD_KEY MAIN_NEW_KEY ca.key" \
+            "COREVPN_REVOCATION_LIST MAIN_OLD_LIST MAIN_NEW_LIST revoked-clients.json"; do
             set -- ${item}
             eval "old=\${$2:-} new=\${$3:-}"
             env_files="$(dirname "${config}")/environment"
             v="$(env_value "${env_files}" "$1")"
-            if [ -n "${v}" ] && [ -n "${new}" ] && [ "${old}" != "${new}" ]; then
+            if [ -n "${v}" ] && [ -n "${new}" ]; then
                 # (resolved as everywhere else: `..` from the real
                 # directory, and a linked spelling as the main one)
                 case "${v}" in
@@ -2006,7 +2008,14 @@ for config in /etc/corevpn/*/config.toml; do
                     ../* | */../* | */.. | ..) v="$(beside "${data_dir}" "${v}")" ;;
                     *) v="$(norm "${data_dir}/${v}")" ;;
                 esac
-                if [ "$(as_under "${main_data_dir}" "${v}")" = "$(as_under "${main_data_dir}" "${old}")" ]; then
+                v_at="$(as_under "${main_data_dir}" "${v}")"
+                if [ "${v_at}" = "$(as_under "${main_data_dir}" "${new}")" ]; then
+                    :
+                elif [ "${old}" != "${new}" ] \
+                    && [ "${v_at}" = "$(as_under "${main_data_dir}" "${old}")" ]; then
+                    set_env "$1" "${new}" || status=1
+                elif [ "${v_at}" = "$(as_under "${main_data_dir}" "${main_data_dir}/$4")" ] \
+                    && [ ! -e "${v}" ] && [ ! -L "${v}" ]; then
                     set_env "$1" "${new}" || status=1
                 fi
             fi

@@ -185,7 +185,10 @@ impl RevocationList {
             // root can, and only a file with no other name, never a link
             // to another file planted here)
             use std::os::unix::fs::MetadataExt as _;
+            // (not in a sticky directory, where only the lock's owner could
+            // open it again: there it keeps its owner, as the list does)
             if let (Ok(now), Ok(owner)) = (lock.metadata(), std::fs::metadata(dir))
+                && owner.mode() & 0o1000 == 0
                 && (now.uid(), now.gid()) != (owner.uid(), owner.gid())
             {
                 let _ = std::os::unix::fs::fchown(&lock, Some(owner.uid()), Some(owner.gid()));
