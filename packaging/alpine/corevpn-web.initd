@@ -43,6 +43,11 @@ start_pre() {
         if [ -z "${value}" ] && [ "${RC_SVCNAME}" = corevpn-web ]; then
             eval "value=\"\${${var}:-}\""
         fi
+        if [ "${RC_SVCNAME}" != corevpn-web ] && [ -f "/etc/conf.d/${RC_SVCNAME}" ] \
+            && [ -n "$(unset "${var}"; . "/etc/conf.d/${RC_SVCNAME}"
+                eval "printf '%s' \"\${${var}:-}\"")" ]; then
+            ewarn "${var} in /etc/conf.d/${RC_SVCNAME} is ignored: set it in ${env_file}"
+        fi
         unset "${var}"
         if [ -n "${value}" ]; then
             export "${var}=${value}"
@@ -98,6 +103,7 @@ start_pre() {
 }
 
 reload() {
+    own_pidfile
     ebegin "Reloading ${name}"
     start-stop-daemon --signal HUP --pidfile "${pidfile}"
     eend $?
@@ -108,16 +114,13 @@ reload() {
 # upgrade gave every instance (or copy) its own pidfile wrote one shared
 # file, which may hold another's process, or none for this service
 own_pidfile() {
-    op_conf="${COREVPN_CONFIG:-/etc/corevpn/config.toml}"
-    op_want="$(printf '%s\n' /usr/bin/corevpn-server web --config "${op_conf}")"
-    op_nl='
-'
+    # (the whole command line this script runs, as its words: never
+    # another's that only begins the same)
+    # shellcheck disable=SC2086
+    op_want="$(printf '%s\n' "${command}" ${command_args})"
     op_runs() {
         op_args="$(tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null)" || return 1
-        case "${op_args}" in
-            "${op_want}" | "${op_want}${op_nl}"*) return 0 ;;
-        esac
-        return 1
+        [ "${op_args}" = "${op_want}" ]
     }
     if [ -f "${pidfile}" ] && op_runs "$(cat "${pidfile}" 2>/dev/null)"; then
         return 0
@@ -131,6 +134,9 @@ own_pidfile() {
             return 0
         fi
     done
+    # (none runs it: a pidfile naming another process, e.g. the shared one
+    # holding an instance's, is dropped, never signalled)
+    rm -f "${pidfile}"
     return 0
 }
 

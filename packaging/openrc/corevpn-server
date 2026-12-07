@@ -14,8 +14,14 @@ command_background=true
 # (one each for an instance, corevpn-server.NAME, a link to this script:
 # never another's process to stop)
 pidfile="/run/corevpn/${RC_SVCNAME}.pid"
-output_log="/var/log/corevpn/server${RC_SVCNAME#corevpn-server}.log"
-error_log="/var/log/corevpn/server${RC_SVCNAME#corevpn-server}.err"
+# (an instance, perhaps another user's, logs in a directory of its own,
+# which that user can write)
+log_dir=/var/log/corevpn
+if [ "${RC_SVCNAME}" != corevpn-server ]; then
+    log_dir="/var/log/corevpn/${RC_SVCNAME#corevpn-server.}"
+fi
+output_log="${log_dir}/server.log"
+error_log="${log_dir}/server.err"
 
 # Additional options
 extra_started_commands="reload"
@@ -84,9 +90,10 @@ start_pre() {
     else
         for dir in /run/corevpn /var/log/corevpn; do
             if [ ! -d "${dir}" ]; then
-                checkpath -d -m 0750 -o ${command_user} "${dir}"
+                checkpath -d -m 0750 -o corevpn:corevpn "${dir}"
             fi
         done
+        checkpath -d -m 0750 -o ${command_user} "${log_dir}"
     fi
 
     # Ensure TUN device exists
@@ -110,6 +117,7 @@ start_pre() {
 }
 
 reload() {
+    own_pidfile
     ebegin "Reloading ${name}"
     start-stop-daemon --signal HUP --pidfile "${pidfile}"
     eend $?
@@ -120,16 +128,13 @@ reload() {
 # upgrade gave every instance (or copy) its own pidfile wrote one shared
 # file, which may hold another's process, or none for this service
 own_pidfile() {
-    op_conf="${COREVPN_CONFIG:-/etc/corevpn/config.toml}"
-    op_want="$(printf '%s\n' /usr/bin/corevpn-server run --config "${op_conf}")"
-    op_nl='
-'
+    # (the whole command line this script runs, as its words: never
+    # another's that only begins the same)
+    # shellcheck disable=SC2086
+    op_want="$(printf '%s\n' "${command}" ${command_args})"
     op_runs() {
         op_args="$(tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null)" || return 1
-        case "${op_args}" in
-            "${op_want}" | "${op_want}${op_nl}"*) return 0 ;;
-        esac
-        return 1
+        [ "${op_args}" = "${op_want}" ]
     }
     if [ -f "${pidfile}" ] && op_runs "$(cat "${pidfile}" 2>/dev/null)"; then
         return 0
@@ -143,6 +148,9 @@ own_pidfile() {
             return 0
         fi
     done
+    # (none runs it: a pidfile naming another process, e.g. the shared one
+    # holding an instance's, is dropped, never signalled)
+    rm -f "${pidfile}"
     return 0
 }
 
