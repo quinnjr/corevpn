@@ -1161,7 +1161,8 @@ impl ServerConfig {
             }
         }
         use std::io::Write;
-        let text = self.to_toml()?;
+        // (wiped once written: it may hold the OAuth secret or API key)
+        let text = zeroize::Zeroizing::new(self.to_toml()?);
         // (the old text first, written back if the rewrite fails, e.g. on a
         // full disk; the new text is written padded with blank lines to the
         // old one's length, and synced, before the file is cut to it: a
@@ -1179,7 +1180,7 @@ impl ServerConfig {
             options.custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = options.open(&path)?;
-        let mut padded = zeroize::Zeroizing::new(text.clone().into_bytes());
+        let mut padded = zeroize::Zeroizing::new(text.as_bytes().to_vec());
         if padded.len() < old.len() {
             padded.resize(old.len(), b'\n');
         }
@@ -1228,7 +1229,8 @@ impl ServerConfig {
         group: Option<u32>,
     ) -> Result<()> {
         use std::io::Write;
-        let text = self.to_toml()?;
+        // (wiped once written: it may hold the OAuth secret or API key)
+        let text = zeroize::Zeroizing::new(self.to_toml()?);
         // (one made afresh gets the mode below, which reopening an
         // existing file would not)
         match std::fs::remove_file(staged) {

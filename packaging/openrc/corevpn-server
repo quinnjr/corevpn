@@ -31,19 +31,28 @@ start_pre() {
     # The CA key's and revocation list's places, as systemd's units take
     # them: from the environment file beside the config this service runs
     # (/etc/corevpn/environment for the main one, an instance's own for
-    # corevpn-server.NAME, as corevpn-server@NAME reads), else this
-    # service's own conf.d file (never the server's, which OpenRC loads
-    # for every instance too: its places are the main config's)
+    # corevpn-server.NAME, as corevpn-server@NAME reads), else, for the
+    # main server only, its conf.d file (OpenRC loads it for every instance
+    # too, but its places are the main config's; an instance's own conf.d
+    # names only its config, as setup and isolate-ca-key read it)
     # (an empty value there sets nothing, as the install tools read it)
     env_file="$(dirname "${COREVPN_CONFIG:-/etc/corevpn/config.toml}")/environment"
-    conf_file="/etc/conf.d/${RC_SVCNAME}"
+    conf_file=""
+    if [ "${RC_SVCNAME}" = corevpn-server ]; then
+        conf_file=/etc/conf.d/corevpn-server
+    fi
     for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
         value="$(unset "${var}"
         if [ -f "${env_file}" ]; then
             . "${env_file}"
         fi
         eval "printf '%s' \"\${${var}:-}\"")"
-        if [ -z "${value}" ]; then
+        if [ -z "${conf_file}" ] && [ -f "/etc/conf.d/${RC_SVCNAME}" ] \
+            && [ -n "$(unset "${var}"; . "/etc/conf.d/${RC_SVCNAME}"
+                eval "printf '%s' \"\${${var}:-}\"")" ]; then
+            ewarn "${var} in /etc/conf.d/${RC_SVCNAME} is ignored: set it in ${env_file}"
+        fi
+        if [ -z "${value}" ] && [ -n "${conf_file}" ]; then
             value="$(unset "${var}"
             if [ -f "${conf_file}" ]; then
                 . "${conf_file}"

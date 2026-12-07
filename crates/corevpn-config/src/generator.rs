@@ -729,7 +729,7 @@ pub fn initialize_pki_with_ca_key(
     .map_err(|e| ConfigError::ValidationError(e.to_string()))?;
 
     // Generate server certificate
-    let server_cert = ca
+    let mut server_cert = ca
         .issue_server_certificate(
             server_cn,
             &[server_cn.to_string()],
@@ -739,7 +739,8 @@ pub fn initialize_pki_with_ca_key(
         .map_err(|e| ConfigError::ValidationError(e.to_string()))?;
 
     // Generate tls-auth key
-    let ta_key_bytes = corevpn_crypto::cert::generate_static_key();
+    let ta_key_bytes = zeroize::Zeroizing::new(corevpn_crypto::cert::generate_static_key());
+    // (returned to the caller, as the PEM text it uses)
     let ta_key = corevpn_crypto::cert::format_static_key(&ta_key_bytes);
 
     // Write every file under a staging name first (the CA key, which may
@@ -750,7 +751,9 @@ pub fn initialize_pki_with_ca_key(
     // could still leave a mix. Each staged file takes the owner of the file
     // it replaces (else its directory's). Keys are readable by their owner
     // only (the server shares ta.key with the corevpn group itself).
-    let ca_key_pem = ca.private_key_pem();
+    // (private keys wiped from memory once written)
+    let ca_key_pem = zeroize::Zeroizing::new(ca.private_key_pem());
+    let server_key_pem = zeroize::Zeroizing::new(std::mem::take(&mut server_cert.key_pem));
     let files: [(std::path::PathBuf, &[u8], u32); 5] = [
         (ca_key.to_path_buf(), ca_key_pem.as_bytes(), 0o600),
         (
@@ -765,7 +768,7 @@ pub fn initialize_pki_with_ca_key(
         ),
         (
             data_dir.join("server.key"),
-            server_cert.key_pem.as_bytes(),
+            server_key_pem.as_bytes(),
             0o600,
         ),
         (data_dir.join("ta.key"), ta_key.as_bytes(), 0o600),
