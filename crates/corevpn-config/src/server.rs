@@ -1086,7 +1086,10 @@ impl ServerConfig {
 
     /// Save to TOML file: written beside it (beside the file a link leads
     /// to) as `write_staged` writes it, with the corevpn group if there is
-    /// one, then renamed over it
+    /// one, then renamed over it. A caller not permitted to (e.g. one who
+    /// may write the file but not its directory, or not give a new file the
+    /// old one's owner) rewrites it in place, which keeps its owner, group
+    /// and mode, unless that would leave a secret readable by all.
     pub fn save(&self, path: &Path) -> Result<()> {
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -1095,10 +1098,36 @@ impl ServerConfig {
         let written = self
             .write_staged(&path, &temp, group_named("corevpn"))
             .and_then(|()| Ok(std::fs::rename(&temp, &path)?));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temp);
+        let Err(e) = written else {
+            return Ok(());
+        };
+        let _ = std::fs::remove_file(&temp);
+        let denied = matches!(
+            &e,
+            crate::ConfigError::IoError(io) if io.kind() == std::io::ErrorKind::PermissionDenied
+        );
+        if !denied || !path.is_file() {
+            return Err(e);
         }
-        written
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if self.holds_secrets() && std::fs::metadata(&path)?.permissions().mode() & 0o004 != 0 {
+                return Err(e);
+            }
+        }
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(&path)?;
+        file.write_all(self.to_toml()?.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
     }
 
     /// Writes the config to `staged` (a leftover there is removed first),
@@ -1148,8 +1177,24 @@ impl ServerConfig {
                 }
                 mode &= !0o007;
             }
-            // (not permitted unless root: then it stays the caller's)
+            // (not permitted unless root: a new config stays the caller's,
+            // but one that would lose the old one's owner, or the group the
+            // services read it as, is refused)
             let _ = std::os::unix::fs::fchown(&file, uid, gid);
+            let now = file.metadata()?;
+            if uid.is_some_and(|u| u != now.uid())
+                || (uid.is_some() && gid.is_some_and(|g| g != now.gid()))
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "cannot give {} the owner and group of {}",
+                        staged.display(),
+                        existing.display()
+                    ),
+                )
+                .into());
+            }
             file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
         #[cfg(not(unix))]
@@ -1812,16 +1857,20 @@ where
     }
 }
 
-/// The id of the group `name`, from /etc/group (none if it has no entry
-/// there)
+/// The id of the group `name`, as the system's name service (NSS) gives it
 fn group_named(name: &str) -> Option<u32> {
-    let groups = std::fs::read_to_string("/etc/group").ok()?;
-    groups.lines().find_map(|line| {
-        let mut fields = line.split(':');
-        (fields.next() == Some(name))
-            .then(|| fields.nth(1).and_then(|gid| gid.parse().ok()))
+    #[cfg(unix)]
+    {
+        nix::unistd::Group::from_name(name)
+            .ok()
             .flatten()
-    })
+            .map(|g| g.gid.as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = name;
+        None
+    }
 }
 
 /// Deserialize a SecretString from a regular string
@@ -2302,6 +2351,34 @@ mod tests {
             toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(loaded.admin.api_key.is_some());
         assert!(!dir.path().join("config.toml.corevpn-tmp").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_in_a_closed_directory_is_saved_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        let saved = config.save(&path);
+        // (with a secret, never in place while readable by all)
+        config.admin.api_key = Some(SecretString::new("k".into()));
+        let refused = config.save(&path);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        saved.unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("vpn.example.com")
+        );
+        assert!(refused.is_err());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("api_key"));
     }
 
     #[test]
