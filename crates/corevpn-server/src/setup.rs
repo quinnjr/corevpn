@@ -165,25 +165,6 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes `from`'s content over `to`'s in place (for a file no rename can
-/// replace): the new text first, padded to the old length, synced, then cut
-/// to its own, so a crash after the write leaves the whole new config
-fn copy_in_place(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::io::{Seek, Write};
-    let text = zeroize::Zeroizing::new(std::fs::read(from)?);
-    let mut file = std::fs::OpenOptions::new().write(true).open(to)?;
-    let old_len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
-    let mut padded = zeroize::Zeroizing::new(text.to_vec());
-    if padded.len() < old_len {
-        padded.resize(old_len, b'\n');
-    }
-    file.seek(std::io::SeekFrom::Start(0))?;
-    file.write_all(&padded)?;
-    file.sync_all()?;
-    file.set_len(text.len() as u64)?;
-    file.sync_all()
-}
-
 /// The name setup stages the config at `config` under (beside the file a
 /// linked config leads to)
 fn staged_config_of(config: &Path) -> PathBuf {
@@ -678,9 +659,22 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     // (a config bind-mounted on its own, e.g. into a container, takes no
     // rename: rewritten in place instead)
     let renamed = match std::fs::rename(&staged_config, &config_path) {
+        // (as ServerConfig::save writes it: never a secret left readable by
+        // all, and the old text back if the write fails)
         Err(e) if matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EXDEV)) => {
-            copy_in_place(&staged_config, &config_path)
-                .and_then(|()| std::fs::remove_file(&staged_config))
+            match config.save(&config_path) {
+                Ok(()) => {
+                    // (saved: a staged copy left behind is only a leftover)
+                    if let Err(e) = std::fs::remove_file(&staged_config) {
+                        eprintln!(
+                            "  warning: could not remove {}: {e}; delete it before setup runs again",
+                            staged_config.display()
+                        );
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(std::io::Error::other(e)),
+            }
         }
         other => other,
     };
@@ -994,21 +988,6 @@ fn setup_okta_oauth(theme: &ColorfulTheme) -> Result<corevpn_config::server::OAu
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn copy_in_place_replaces_a_longer_or_shorter_config_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let (from, to) = (dir.path().join("new"), dir.path().join("config.toml"));
-        for (old, new) in [
-            ("a much longer old config\n", "short\n"),
-            ("old\n", "a longer new one\n"),
-        ] {
-            std::fs::write(&to, old).unwrap();
-            std::fs::write(&from, new).unwrap();
-            copy_in_place(&from, &to).unwrap();
-            assert_eq!(std::fs::read_to_string(&to).unwrap(), new);
-        }
-    }
-
     use super::*;
 
     #[test]

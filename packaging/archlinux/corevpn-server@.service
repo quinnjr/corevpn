@@ -54,7 +54,6 @@ LogsDirectoryMode=0750
 
 # Execution (per-instance config)
 ExecStart=/usr/bin/corevpn-server run --config /etc/corevpn/%i/config.toml
-ExecReload=/bin/kill -HUP $MAINPID
 
 # Restart policy
 Restart=on-failure

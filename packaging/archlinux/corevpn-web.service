@@ -40,7 +40,6 @@ EnvironmentFile=-/etc/corevpn/environment
 
 # Execution
 ExecStart=/usr/bin/corevpn-server web --config /etc/corevpn/config.toml --listen 127.0.0.1:8080
-ExecReload=/bin/kill -HUP $MAINPID
 
 # Restart policy
 Restart=on-failure

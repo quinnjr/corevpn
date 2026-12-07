@@ -233,7 +233,12 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
                     // (another quote in the text joined, e.g. `"/a"'/b'`,
                     // which the shell reads as `/a/b`: kept as written, for
                     // the caller to refuse, never guessed)
-                    if tail.contains(['"', '\'']) {
+                    // (likewise a double-quoted one the shell expands, e.g.
+                    // `"$BASE/ca.key"`)
+                    if tail.contains(['"', '\''])
+                        || (q == '"' && inner.contains(['$', '`', '\\']))
+                        || tail.contains(['$', '`', '\\'])
+                    {
                         value = Some(rest.to_string());
                         as_written = true;
                         continue;
@@ -2569,6 +2574,17 @@ mod tests {
         std::fs::write(&path, "# not filled in yet\n\n").unwrap();
         assert_eq!(ServerConfig::data_dir_and_ca_key_of(&path), Ok(None));
         assert_eq!(ServerConfig::revocation_list_of(&path), Ok(None));
+    }
+
+    #[test]
+    fn an_expanded_double_quoted_openrc_value_is_refused_not_guessed() {
+        let (_, as_written) =
+            env_text_value_as_written("COREVPN_CA_KEY=\"$BASE/ca.key\"\n", "COREVPN_CA_KEY", true);
+        assert!(as_written);
+        let (value, as_written) =
+            env_text_value_as_written("COREVPN_CA_KEY='$BASE/ca.key'\n", "COREVPN_CA_KEY", true);
+        assert!(!as_written);
+        assert_eq!(value.as_deref(), Some("$BASE/ca.key"));
     }
 
     #[test]

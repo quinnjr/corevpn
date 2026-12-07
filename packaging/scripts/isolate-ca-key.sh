@@ -212,6 +212,10 @@ env_value() {
                         # (another quote in the text joined, as setup
                         # refuses it: kept as written)
                         if (tail ~ /["\047]/) { last = v; kept = 1; next }
+                        # (or a double-quoted one the shell expands, as
+                        # setup refuses it too)
+                        if ((q == "\"" && substr(v, 2, end - 1) ~ /[$`\\]/) \
+                            || tail ~ /[$`\\]/) { last = v; kept = 1; next }
                         last = substr(v, 2, end - 1) tail
                         kept = 0
                         next
