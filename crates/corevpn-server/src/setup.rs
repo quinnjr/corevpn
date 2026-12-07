@@ -440,7 +440,15 @@ impl ServiceEnvironment {
         // it where a later file counts, its value is not known)
         let mut unreadable = None;
         for file in &self.files {
-            match corevpn_config::server::env_file_value(file, var) {
+            // (under systemd an empty value is passed on, overriding an
+            // earlier file's: the config's place, as the services take it;
+            // OpenRC's scripts skip one)
+            let read = if self.last_wins {
+                corevpn_config::server::env_file_assignment(file, var)
+            } else {
+                corevpn_config::server::env_file_value(file, var)
+            };
+            match read {
                 Ok(Some(value)) => {
                     found = Some(ServiceValue::Set {
                         from: file.display().to_string(),
@@ -561,72 +569,128 @@ fn systemd_unit_environment(unit: &str) -> Option<ServiceEnvironment> {
 }
 
 /// The environment the services running `config_path` get, as their init
-/// system gives it: a systemd unit's (the main config's corevpn-server, an
-/// instance's corevpn-server@NAME), else under OpenRC the files of the
-/// service running it (the environment file beside the config, by the name
-/// it is used by, a link's own, then the service's conf.d file and the
-/// server's); `None` where no init system here runs it
-fn service_environment(config_path: &Path) -> Option<ServiceEnvironment> {
-    use corevpn_config::server::{env_file_value, same_place};
-    let dir = match config_path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
-        _ => PathBuf::from("."),
+/// system gives it: a loaded systemd unit's (the main config's
+/// corevpn-server, an instance's corevpn-server@NAME), else under OpenRC
+/// the files the init script of the service running it reads (the
+/// environment file beside the config that service is given, as it names
+/// it, and for the main server its conf.d file after it; an instance
+/// ignores both conf.d files); `None` where no init system here runs it.
+/// A `COREVPN_CONFIG` that cannot be read as the services do is an error,
+/// never guessed.
+fn service_environment(config_path: &Path) -> Result<Option<ServiceEnvironment>> {
+    let config_path = match std::env::current_dir() {
+        Ok(cwd) => absolute_from(config_path, &cwd),
+        Err(_) => config_path.to_path_buf(),
     };
-    let main_config = Path::new("/etc/corevpn/config.toml");
-    let instance = (config_path.file_name() == Some(std::ffi::OsStr::new("config.toml"))
-        && dir
-            .parent()
-            .is_some_and(|etc| same_place(etc, Path::new("/etc/corevpn"))))
-    .then(|| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
-    .flatten();
+    let etc = Path::new("/etc/corevpn");
     if Path::new("/run/systemd/system").is_dir() {
-        let unit = if same_place(config_path, main_config) {
-            Some("corevpn-server.service".to_string())
-        } else {
-            instance.map(|name| format!("corevpn-server@{name}.service"))
-        };
-        if let Some(env) = unit.as_deref().and_then(systemd_unit_environment) {
-            return Some(env);
+        if let Some(env) = systemd_unit_of(&config_path, etc)
+            .as_deref()
+            .and_then(systemd_unit_environment)
+        {
+            return Ok(Some(env));
         }
     }
     if Path::new("/run/openrc").is_dir() {
-        // (the service running it: the main one runs its conf.d's
-        // COREVPN_CONFIG, else the main config; an instance, its own
-        // conf.d's, else the server's)
-        let server_confd = PathBuf::from("/etc/conf.d/corevpn-server");
-        let named = |confd: &Path| env_file_value(confd, "COREVPN_CONFIG").ok().flatten();
-        let server_runs = named(&server_confd);
-        let runs = |config: Option<String>| {
-            same_place(
-                config.as_deref().map_or(main_config, Path::new),
-                config_path,
+        return openrc_service_environment(
+            &config_path,
+            etc,
+            Path::new("/etc/conf.d"),
+            Path::new("/etc/init.d"),
+        );
+    }
+    Ok(None)
+}
+
+/// `path`, absolute: from `cwd` if relative, by its own names (links never
+/// followed), so `config.toml` from an instance's directory is that
+/// instance's
+fn absolute_from(path: &Path, cwd: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
+/// The systemd unit running absolute `config_path`: `ETC/config.toml`'s
+/// corevpn-server, `ETC/NAME/config.toml`'s corevpn-server@NAME
+fn systemd_unit_of(config_path: &Path, etc: &Path) -> Option<String> {
+    use corevpn_config::server::same_place;
+    if same_place(config_path, &etc.join("config.toml")) {
+        return Some("corevpn-server.service".to_string());
+    }
+    let dir = config_path.parent()?;
+    (config_path.file_name() == Some(std::ffi::OsStr::new("config.toml"))
+        && dir.parent().is_some_and(|parent| same_place(parent, etc)))
+    .then(|| {
+        dir.file_name()
+            .map(|name| format!("corevpn-server@{}.service", name.to_string_lossy()))
+    })
+    .flatten()
+}
+
+/// Under OpenRC, the files the init script of the service running absolute
+/// `config_path` reads (see [`service_environment`]), with `ETC`'s main
+/// config, conf.d files in `confd` and init scripts in `initd`
+fn openrc_service_environment(
+    config_path: &Path,
+    etc: &Path,
+    confd: &Path,
+    initd: &Path,
+) -> Result<Option<ServiceEnvironment>> {
+    use corevpn_config::server::{env_file_value, same_place};
+    let main_config = etc.join("config.toml");
+    let named = |file: &Path| {
+        env_file_value(file, "COREVPN_CONFIG").map_err(|e| {
+            anyhow::anyhow!(
+                "Cannot tell which config {} gives its service: {e}",
+                file.display()
             )
-        };
-        let environment = dir.join("environment");
-        if runs(server_runs.clone()) {
-            return Some(ServiceEnvironment {
-                files: vec![environment, server_confd],
+        })
+    };
+    // (the environment file beside the config a service is given, as it
+    // names it)
+    let beside = |config: &Path| {
+        config
+            .parent()
+            .unwrap_or(Path::new("/"))
+            .join("environment")
+    };
+    let server_confd = confd.join("corevpn-server");
+    let server_runs = named(&server_confd)?.map(PathBuf::from);
+    let main_runs = server_runs.clone().unwrap_or_else(|| main_config.clone());
+    if same_place(&main_runs, config_path) {
+        return Ok(Some(ServiceEnvironment {
+            files: vec![beside(&main_runs), server_confd],
+            last_wins: false,
+            settings: Vec::new(),
+        }));
+    }
+    let Ok(scripts) = std::fs::read_dir(initd) else {
+        return Ok(None);
+    };
+    for script in scripts.flatten() {
+        let name = script.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("corevpn-server.") {
+            continue;
+        }
+        // (its own conf.d's, else the one OpenRC loads for it from the
+        // server's; its places from its environment file alone, as its
+        // script reads them)
+        let runs = named(&confd.join(&name))?
+            .map(PathBuf::from)
+            .or_else(|| server_runs.clone())
+            .unwrap_or_else(|| main_config.clone());
+        if same_place(&runs, config_path) {
+            return Ok(Some(ServiceEnvironment {
+                files: vec![beside(&runs)],
                 last_wins: false,
                 settings: Vec::new(),
-            });
-        }
-        let scripts = std::fs::read_dir("/etc/init.d").ok()?;
-        for script in scripts.flatten() {
-            let name = script.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("corevpn-server.") {
-                continue;
-            }
-            let confd = Path::new("/etc/conf.d").join(&name);
-            if runs(named(&confd).or_else(|| server_runs.clone())) {
-                return Some(ServiceEnvironment {
-                    files: vec![environment, confd, server_confd],
-                    last_wins: false,
-                    settings: Vec::new(),
-                });
-            }
+            }));
         }
     }
-    None
+    Ok(None)
 }
 
 /// For a command run from a shell on `config_path` (e.g. `revoke`,
@@ -643,7 +707,7 @@ pub(crate) fn follow_service_environment(
 ) -> Result<()> {
     let own = ServerConfig::load_as_written(config_path)
         .with_context(|| format!("Failed to load config from {:?}", config_path))?;
-    let services = service_environment(config_path);
+    let services = service_environment(config_path)?;
     follow_service_environment_with(
         config,
         &own,
@@ -1960,6 +2024,20 @@ mod tests {
                 .unwrap(),
             ServiceValue::Unset
         );
+        // (under systemd an empty value in a later file overrides an
+        // earlier file's and Environment=; OpenRC's scripts skip it)
+        std::fs::write(&b, "COREVPN_CA_KEY=\n").unwrap();
+        let settings = vec![("COREVPN_CA_KEY".to_string(), "/s".to_string())];
+        assert_eq!(
+            value(&env(true, settings), "COREVPN_CA_KEY").as_deref(),
+            Some("")
+        );
+        std::fs::write(&a, "\n").unwrap();
+        assert_eq!(
+            env(false, Vec::new()).value("COREVPN_CA_KEY").unwrap(),
+            ServiceValue::Unset
+        );
+        std::fs::write(&a, "COREVPN_CA_KEY=/a\n").unwrap();
         // (a value setup cannot read as the services do: an error)
         std::fs::write(&b, "COREVPN_CA_KEY=\"/b\" x\n").unwrap();
         assert!(env(true, Vec::new()).value("COREVPN_CA_KEY").is_err());
@@ -1985,6 +2063,92 @@ mod tests {
                 ServiceValue::Unreadable { .. }
             ));
         }
+    }
+
+    #[test]
+    fn a_config_is_matched_to_the_unit_running_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("corevpn");
+        std::fs::create_dir_all(etc.join("site2")).unwrap();
+        assert_eq!(
+            systemd_unit_of(&etc.join("config.toml"), &etc).as_deref(),
+            Some("corevpn-server.service")
+        );
+        assert_eq!(
+            systemd_unit_of(&etc.join("site2/./config.toml"), &etc).as_deref(),
+            Some("corevpn-server@site2.service")
+        );
+        assert_eq!(
+            systemd_unit_of(&etc.join("site2/../site2/config.toml"), &etc).as_deref(),
+            Some("corevpn-server@site2.service")
+        );
+        assert_eq!(systemd_unit_of(&dir.path().join("config.toml"), &etc), None);
+        // (a relative path, made absolute from where it is run)
+        assert_eq!(
+            systemd_unit_of(
+                &absolute_from(Path::new("config.toml"), &etc.join("site2")),
+                &etc
+            )
+            .as_deref(),
+            Some("corevpn-server@site2.service")
+        );
+        assert_eq!(
+            absolute_from(Path::new("/a/config.toml"), &etc),
+            PathBuf::from("/a/config.toml")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openrc_services_read_the_files_their_scripts_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("corevpn");
+        let confd = dir.path().join("conf.d");
+        let initd = dir.path().join("init.d");
+        let cm = dir.path().join("cm");
+        for d in [&etc, &confd, &initd, &cm, &etc.join("site2")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(cm.join("config.toml"), "").unwrap();
+        std::os::unix::fs::symlink(cm.join("config.toml"), etc.join("config.toml")).unwrap();
+        std::fs::write(etc.join("site2/config.toml"), "").unwrap();
+        std::fs::write(initd.join("corevpn-server.site2"), "").unwrap();
+        std::fs::write(
+            confd.join("corevpn-server.site2"),
+            format!(
+                "COREVPN_CONFIG={}\n",
+                etc.join("site2/config.toml").display()
+            ),
+        )
+        .unwrap();
+        let files = |config: &Path| {
+            openrc_service_environment(config, &etc, &confd, &initd)
+                .unwrap()
+                .map(|e| e.files)
+        };
+        // (the main one, by the link's target: the environment file beside
+        // the name the service is given, then its conf.d)
+        assert_eq!(
+            files(&cm.join("config.toml")),
+            Some(vec![etc.join("environment"), confd.join("corevpn-server")])
+        );
+        // (an instance: its environment file alone)
+        assert_eq!(
+            files(&etc.join("site2/config.toml")),
+            Some(vec![etc.join("site2/environment")])
+        );
+        // (one no service runs)
+        assert_eq!(files(&dir.path().join("other.toml")), None);
+        // (a COREVPN_CONFIG that cannot be read as the services do: refused)
+        std::fs::write(
+            confd.join("corevpn-server"),
+            "COREVPN_CONFIG=\"/srv/a\"/config.toml\n",
+        )
+        .unwrap();
+        assert!(
+            openrc_service_environment(&etc.join("site2/config.toml"), &etc, &confd, &initd)
+                .is_err()
+        );
     }
 
     #[test]

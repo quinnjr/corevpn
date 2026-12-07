@@ -2415,7 +2415,9 @@ isolate() {
     # reading it is held)
     if [ "${config}" = /etc/corevpn/config.toml ] && [ -n "${MAIN_LIST_HELD:-}" ]; then
         warn "the revocation list stays where it is while ${MAIN_LIST_HELD} (which" \
-             "reads it) cannot read its ta.key: run $0 again once that is fixed"
+             "reads it) cannot read its ta.key: run $0 again once that is fixed." \
+             "Until then the web UI, now its own user, cannot record revocations" \
+             "there: revoke with \`corevpn-server revoke --user NAME\` as root"
     elif [ -z "${hold}" ]; then
         isolate_revocations "${config}" "${data_dir}" "${rev_dir}" || status=1
     fi

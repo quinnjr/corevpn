@@ -607,9 +607,42 @@ fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
     // full disk, never leaves it empty, as cutting it first would)
     // (padded in bounded chunks: never a buffer the size of the old file)
     let old_len = file.metadata()?.len();
-    file.write_all(content)?;
-    write_padding(&mut file, old_len.saturating_sub(content.len() as u64))?;
-    file.sync_all()?;
+    // (longer than the file: a write that fails while growing it, e.g. on a
+    // full disk, would leave only part of the new text, so the old bytes,
+    // no more than the new text's length, are kept to put back, over space
+    // the file has already)
+    let old = if content.len() as u64 > old_len {
+        use std::io::Read;
+        let mut old = Vec::with_capacity(old_len as usize);
+        std::fs::File::open(path)?
+            .take(old_len)
+            .read_to_end(&mut old)?;
+        Some(old)
+    } else {
+        None
+    };
+    let written = (|| -> std::io::Result<()> {
+        #[cfg(test)]
+        if FAIL_GROWING.get().is_some_and(|name| path.ends_with(name)) {
+            FAIL_GROWING.set(None);
+            file.write_all(&content[..content.len() / 2])?;
+            return Err(std::io::Error::other("disk full"));
+        }
+        file.write_all(content)?;
+        write_padding(&mut file, old_len.saturating_sub(content.len() as u64))?;
+        file.sync_all()
+    })();
+    if let Err(e) = written {
+        if let Some(old) = old {
+            use std::io::{Seek, SeekFrom};
+            let _ = file
+                .seek(SeekFrom::Start(0))
+                .and_then(|_| file.write_all(&old))
+                .and_then(|_| file.set_len(old_len))
+                .and_then(|_| file.sync_all());
+        }
+        return Err(e);
+    }
     file.set_len(content.len() as u64)?;
     file.sync_all()
 }
@@ -1109,6 +1142,10 @@ thread_local! {
     /// full disk
     static FAIL_REWRITE: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
+    /// A file name whose in-place rewrite to longer text fails once, half
+    /// written, as on a disk filling while it grows
+    static FAIL_GROWING: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The contents and mode of `path`, a file about to be rewritten in place,
@@ -1355,6 +1392,18 @@ fn can_rewrite(path: &Path) -> bool {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_rewrite_in_place_that_fails_while_growing_leaves_the_old_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "old = 1\n").unwrap();
+        FAIL_GROWING.set(Some("config.toml"));
+        let new = "new = \"a much longer text than the old one\"\n";
+        assert!(rewrite_in_place(&path, new.as_bytes(), 0o600).is_err());
+        FAIL_GROWING.set(None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old = 1\n");
+    }
 
     #[test]
     fn a_rewrite_in_place_leaves_exactly_the_new_text() {

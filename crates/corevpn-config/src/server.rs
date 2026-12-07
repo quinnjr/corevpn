@@ -75,8 +75,16 @@ fn default_max_clients() -> u32 {
 
 /// The value `file` (a systemd environment file or OpenRC conf.d file) gives
 /// `var` (its last assignment, quotes removed), if any. A missing file sets
-/// nothing; one that cannot be read is an error (it may set `var`).
+/// nothing; one that cannot be read is an error (it may set `var`). An
+/// empty value sets nothing, as the install tools read it (see
+/// [`env_file_assignment`] for systemd, which passes it on).
 pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>> {
+    Ok(env_file_assignment(file, var)?.filter(|v| !v.is_empty()))
+}
+
+/// As [`env_file_value`], an empty value included (`VAR=`): systemd passes
+/// one on, overriding an earlier file's or `Environment=`
+pub fn env_file_assignment(file: &Path, var: &str) -> std::io::Result<Option<String>> {
     let bytes = match std::fs::read(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -230,6 +238,25 @@ pub fn same_place(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
     env_text_value_as_written(text, var, openrc).0
+}
+
+#[cfg(test)]
+#[test]
+fn an_empty_assignment_is_kept_only_where_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("environment");
+    std::fs::write(&file, "COREVPN_CA_KEY=\n").unwrap();
+    assert_eq!(env_file_value(&file, "COREVPN_CA_KEY").unwrap(), None);
+    assert_eq!(
+        env_file_assignment(&file, "COREVPN_CA_KEY")
+            .unwrap()
+            .as_deref(),
+        Some("")
+    );
+    assert_eq!(
+        env_file_assignment(&file, "COREVPN_REVOCATION_LIST").unwrap(),
+        None
+    );
 }
 
 /// Under OpenRC, whether logical `line` (lines it carries on joined, by
@@ -455,7 +482,7 @@ fn env_line_leaves_open(line: &str, open: Option<char>, openrc: bool) -> Option<
 #[cfg(test)]
 fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<String>, bool) {
     let (value, as_written, _) = env_text_scan(text, var, openrc);
-    (value, as_written)
+    (value.filter(|v| !v.is_empty()), as_written)
 }
 
 /// As `env_text_value_as_written`, with the number (from 1) of the line
@@ -681,7 +708,7 @@ fn env_text_scan(text: &str, var: &str, openrc: bool) -> (Option<String>, bool, 
     if let Some((n, line)) = unclear {
         return (Some(line), true, Some(n));
     }
-    (value.filter(|v| !v.is_empty()), as_written, at)
+    (value, as_written, at)
 }
 
 /// `path` resolved where it can be: `./data` and `data`, or a link and its
