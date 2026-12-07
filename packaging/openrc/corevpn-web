@@ -204,8 +204,11 @@ before_upgrade() {
         return 1
     fi
     bu_at="$(started_at "$1")"
+    # (both times whole seconds, rounded down: one started in the note's
+    # second, or the one before, e.g. restarted just after the upgrade
+    # made it, counts as after it)
     if [ -n "${bu_at}" ] && [ -n "${bu_noted}" ] && [ -n "${bu_boot}" ] && [ -n "${bu_hz}" ] \
-        && [ $((bu_boot + bu_at / bu_hz)) -gt "${bu_noted}" ]; then
+        && [ $((bu_boot + bu_at / bu_hz + 1)) -ge "${bu_noted}" ]; then
         return 1
     fi
     return 0

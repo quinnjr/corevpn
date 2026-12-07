@@ -395,11 +395,13 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
                  without tls-auth, as the server runs",
                 config.ta_key_path().display()
             ),
-            // (not a whole key: the server refuses it too)
+            // (not a usable key, whether the file's kind, size or text:
+            // the server refuses it too)
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => error!(
-                "{e}: not a whole OpenVPN static key. The VPN server refuses to start on it \
-                 and no client config can be issued: regenerate it with setup, or wrap the \
-                 key in its BEGIN and END lines"
+                "{e}: not a usable tls-auth key. The VPN server refuses to start on it and \
+                 no client config can be issued: it must be a regular UTF-8 text file of at \
+                 most 64 KiB holding one OpenVPN static key in its BEGIN and END lines; if \
+                 it is mounted, check the mount before regenerating it with setup"
             ),
             // (the server makes its own ta.key readable by the group as it
             // starts, maybe just after this: issuing is checked again then)
@@ -534,7 +536,9 @@ async fn run_doctor(
                     println!("{} {e}", CROSS);
                     issues.push(format!(
                         "TLS auth key unusable ({e}): the server refuses to start on it; \
-                         regenerate it with setup"
+                         it must be a regular UTF-8 text file of at most 64 KiB holding one \
+                         OpenVPN static key (check a mount first, else regenerate it with \
+                         setup)"
                     ));
                 }
                 // (an I/O error, not the key's text: the storage or path to
