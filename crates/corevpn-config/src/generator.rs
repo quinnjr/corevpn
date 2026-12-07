@@ -767,8 +767,8 @@ pub fn initialize_pki_with_ca_key(
     check_pki_destinations(data_dir, ca_key)?;
     fs::create_dir_all(data_dir)?;
     // A key directory under the data directory, made here, is private and
-    // the data directory's owner's (not root's, when setup runs as root:
-    // the key in it takes the directory's owner)
+    // the writer's (root's, when setup runs as root): never the data
+    // directory's owner's, the server's user, which the key is kept from
     if let Some(dir) = ca_key
         .parent()
         .filter(|d| key_dir_made_with(d, data_dir) && !d.is_dir())

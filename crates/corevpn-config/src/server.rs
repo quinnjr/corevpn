@@ -111,7 +111,10 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
                         ),
                     ));
                 }
-                text.push('\n');
+                // (kept, with U+FFFD for its bytes: never a quote or a
+                // backslash, so what it leaves open for the next line,
+                // e.g. a trailing backslash, still counts)
+                text.push_str(&lossy);
             }
         }
     }
@@ -216,14 +219,20 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
     env_text_value_as_written(text, var, openrc).0
 }
 
-/// Whether `line`, as the shell reads it, may set `var` after another
-/// word: a word starting outside quotes, after the first and before a
-/// comment, that begins with `var=` (never text inside another value, e.g.
-/// `X="a VAR=b"`)
-fn sets_beside_another(line: &str, var: &str) -> bool {
+/// Whether `line` (blanks and `export` stripped), as the shell reads it,
+/// may set `var` other than as a plain `var=` assignment opening it: it
+/// sources another file (`.` or `source`), or names `var` anywhere else
+/// outside quotes and before a comment, e.g. `A=1 VAR=x`, `X=1;VAR=x`,
+/// `: ${VAR:=x}` (never text inside another value, e.g. `X="a VAR=b"`)
+fn mentions_otherwise(line: &str, var: &str) -> bool {
+    let first = line.split_whitespace().next().unwrap_or_default();
+    if first == "." || first == "source" {
+        return true;
+    }
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut quote = None;
-    let mut in_word = false;
-    let mut words = 0;
+    let mut word_start = true;
+    let mut prev = None;
     let mut chars = line.char_indices();
     while let Some((at, c)) = chars.next() {
         if let Some(q) = quote {
@@ -232,24 +241,23 @@ fn sets_beside_another(line: &str, var: &str) -> bool {
             } else if q == '"' && c == '\\' {
                 chars.next();
             }
+            prev = Some(c);
             continue;
         }
-        if c.is_whitespace() {
-            in_word = false;
-            continue;
+        if c == '#' && word_start {
+            break;
         }
-        if !in_word {
-            in_word = true;
-            words += 1;
-            if c == '#' {
-                break;
-            }
-            if words > 1
-                && line[at..]
-                    .strip_prefix(var)
-                    .is_some_and(|r| r.starts_with('='))
-            {
-                return true;
+        if !prev.is_some_and(ident) {
+            if let Some(after) = line[at..].strip_prefix(var) {
+                let next = after.chars().next();
+                if !next.is_some_and(ident) {
+                    // (the plain assignment opening the line, or a command
+                    // named so, which sets nothing)
+                    let plain = at == 0 && next.is_some_and(|n| n == '=' || n.is_whitespace());
+                    if !plain {
+                        return true;
+                    }
+                }
             }
         }
         if c == '\\' {
@@ -257,6 +265,8 @@ fn sets_beside_another(line: &str, var: &str) -> bool {
         } else if c == '"' || c == '\'' {
             quote = Some(c);
         }
+        word_start = c.is_whitespace();
+        prev = Some(c);
     }
     false
 }
@@ -361,11 +371,11 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
             .strip_prefix("export")
             .filter(|rest| rest.starts_with(char::is_whitespace))
             .map_or(line, str::trim_start);
-        // (under OpenRC, a line setting this variable beside another
-        // assignment, e.g. `A=1 VAR=/x` or `VAR=/x B=2`, both of which the
-        // shell sets: kept as written, for the caller to refuse, never
-        // guessed)
-        if openrc && sets_beside_another(line, var) {
+        // (under OpenRC, a line that may set this variable other than as a
+        // plain assignment opening it, e.g. `A=1 VAR=/x`, `X=1;VAR=/x`,
+        // `: ${VAR:=/x}`, or one sourcing another file: kept as written,
+        // for the caller to refuse, never guessed)
+        if openrc && mentions_otherwise(line, var) {
             value = Some(line.to_string());
             as_written = true;
             continue;
@@ -2051,7 +2061,8 @@ impl ServerConfig {
             .get("server")
             .and_then(|s| s.get("data_dir"))
             .and_then(|d| d.as_str())
-            .map_or_else(default_data_dir, PathBuf::from);
+            // (a relative one as the services resolve it: against /)
+            .map_or_else(default_data_dir, |d| Path::new("/").join(d));
         // (a relative one is in the new data directory, unless `..` leads
         // out of it: then it is a place apart, like an absolute one)
         if same_dir(&configured_dir, data_dir) || list.is_relative() && !escapes(&list, data_dir) {
@@ -2138,7 +2149,8 @@ impl ServerConfig {
             .get("server")
             .and_then(|s| s.get("data_dir"))
             .and_then(|d| d.as_str())
-            .map_or_else(default_data_dir, PathBuf::from);
+            // (a relative one as the services resolve it: against /)
+            .map_or_else(default_data_dir, |d| Path::new("/").join(d));
         // (a relative one is in the new data directory, unless `..` leads
         // out of it: then it is a place apart, like an absolute one, and may
         // be the old CA's key)
@@ -2218,7 +2230,8 @@ impl ServerConfig {
             .get("server")
             .and_then(|s| s.get("data_dir"))
             .and_then(|d| d.as_str())
-            .map_or_else(default_data_dir, PathBuf::from);
+            // (a relative one as the services resolve it: against /)
+            .map_or_else(default_data_dir, |d| Path::new("/").join(d));
         let at = joined(key, data_dir);
         // (a key inside the new data directory is refused too if it is the
         // one the replaced config uses, as `ca_key_for_new_pki` refuses it)
@@ -2308,7 +2321,8 @@ impl ServerConfig {
             .get("server")
             .and_then(|s| s.get("data_dir"))
             .and_then(|d| d.as_str())
-            .map_or_else(default_data_dir, PathBuf::from);
+            // (a relative one as the services resolve it: against /)
+            .map_or_else(default_data_dir, |d| Path::new("/").join(d));
         let ca_key = value
             .get("security")
             .and_then(|s| s.get("ca_key"))
@@ -2353,7 +2367,8 @@ impl ServerConfig {
             .get("server")
             .and_then(|s| s.get("data_dir"))
             .and_then(|d| d.as_str())
-            .map_or_else(default_data_dir, PathBuf::from);
+            // (a relative one as the services resolve it: against /)
+            .map_or_else(default_data_dir, |d| Path::new("/").join(d));
         let list = value
             .get("security")
             .and_then(|s| s.get("revocation_list"))
@@ -2972,6 +2987,11 @@ mod tests {
                     "COREVPN_REVOCATION_LIST=/r/list.json COREVPN_CA_KEY=/x\n",
                     "COREVPN_CA_KEY=/x COREVPN_REVOCATION_LIST=/r/list.json\n",
                     "export A=1 COREVPN_CA_KEY=/x\n",
+                    "X=1;COREVPN_CA_KEY=/x\n",
+                    ": ${COREVPN_CA_KEY:=/x}\n",
+                    "true && COREVPN_CA_KEY=/x\n",
+                    ". /etc/corevpn/more.env\n",
+                    "source /etc/corevpn/more.env\n",
                 ] {
                     let (value, as_written) =
                         env_text_value_as_written(text, "COREVPN_CA_KEY", openrc);
@@ -3124,10 +3144,35 @@ mod tests {
             env_file_value(&file, "COREVPN_CA_KEY").unwrap().as_deref(),
             Some("/k/ca.key")
         );
+        // (one that carries on to the next line, which is then no
+        // assignment: an error, never read as plainly set)
+        for carried in [
+            &b"COREVPN_ADMIN_PASSWORD=caf\xe9\\\nCOREVPN_CA_KEY=/srv/x\n"[..],
+            &b"OTHER='caf\xe9\nCOREVPN_CA_KEY=/srv/x\n'\n"[..],
+        ] {
+            std::fs::write(&file, carried).unwrap();
+            assert!(
+                env_file_value(&file, "COREVPN_CA_KEY").is_err(),
+                "{}",
+                String::from_utf8_lossy(carried)
+            );
+        }
         // (the line setting it, not UTF-8: an error)
         bytes.extend_from_slice(b"COREVPN_CA_KEY=/k/\xe9\n");
         std::fs::write(&file, &bytes).unwrap();
         assert!(env_file_value(&file, "COREVPN_CA_KEY").is_err());
+    }
+
+    #[test]
+    fn another_configs_relative_data_dir_is_resolved_against_the_root() {
+        // (as the services resolve it, never against setup's directory)
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "[server]\ndata_dir = \"var/lib/corevpn/office\"\n").unwrap();
+        let (data_dir, _) = ServerConfig::data_dir_and_ca_key_of(&config)
+            .unwrap()
+            .unwrap();
+        assert_eq!(data_dir, Path::new("/var/lib/corevpn/office"));
     }
 
     #[test]

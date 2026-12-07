@@ -251,20 +251,20 @@ env_value() {
                 next
             }
         }
-        # (under OpenRC, a line setting this variable beside another
-        # assignment, e.g. `A=1 VAR=/x` or `VAR=/x B=2`, both of which the
-        # shell sets: kept as written, as setup keeps it)
+        # (under OpenRC, a line that may set this variable other than as a
+        # plain assignment opening it, e.g. `A=1 VAR=/x`, `X=1;VAR=/x`,
+        # `: ${VAR:=/x}`, or one sourcing another file: kept as written, as
+        # setup keeps it; never text inside another value, e.g. X="a VAR=b")
         openrc == 1 {
             w = $0
             sub(/^[ \t\r\f\v]+/, "", w)
             sub(/^export[ \t\r\f\v]+/, "", w)
-            # (only words that start outside quotes, up to a comment: never
-            # text inside another value, e.g. X="a VAR=b")
+            beside = (w ~ /^(\.|source)([ \t\r\f\v]|$)/)
             q = ""
-            inword = 0
-            nw = 0
-            beside = 0
-            for (k = 1; k <= length(w); k++) {
+            ws = 1
+            prev = ""
+            lv = length(var)
+            for (k = 1; k <= length(w) && !beside; k++) {
                 c = substr(w, k, 1)
                 if (q != "") {
                     if (c == q) {
@@ -272,23 +272,22 @@ env_value() {
                     } else if (q == "\"" && c == "\\") {
                         k++
                     }
+                    prev = c
                     continue
                 }
-                if (c ~ /[ \t\r\f\v]/) {
-                    inword = 0
-                    continue
-                }
-                if (!inword) {
-                    inword = 1
-                    nw++
-                    if (c == "#") { break }
-                    if (nw > 1 && index(substr(w, k), var "=") == 1) { beside = 1 }
+                if (c == "#" && ws) { break }
+                if (prev !~ /^[A-Za-z0-9_]$/ && substr(w, k, lv) == var) {
+                    nx = substr(w, k + lv, 1)
+                    if (nx !~ /^[A-Za-z0-9_]$/ \
+                        && !(k == 1 && nx ~ /^[= \t\r\f\v]$/)) { beside = 1 }
                 }
                 if (c == "\\") {
                     k++
                 } else if (c == "\"" || c == "\047") {
                     q = c
                 }
+                ws = (c ~ /[ \t\r\f\v]/)
+                prev = c
             }
             if (beside) {
                 last = w
