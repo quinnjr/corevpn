@@ -77,11 +77,32 @@ fn default_max_clients() -> u32 {
 /// `var` (its last assignment, quotes removed), if any. A missing file sets
 /// nothing; one that cannot be read is an error (it may set `var`).
 pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>> {
-    let text = match std::fs::read_to_string(file) {
-        Ok(text) => text,
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    // (a line that is not UTF-8, e.g. another variable's Latin-1 password,
+    // is skipped, as the services' shell reads the file byte by byte; only
+    // one that may set `var` is an error)
+    let mut text = String::with_capacity(bytes.len());
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        match std::str::from_utf8(line) {
+            Ok(line) => text.push_str(line),
+            Err(_) => {
+                if String::from_utf8_lossy(line).contains(var) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "{}: the line that may set {var} is not UTF-8",
+                            file.display()
+                        ),
+                    ));
+                }
+                text.push('\n');
+            }
+        }
+    }
     let openrc = Path::new("/run/openrc").is_dir();
     // (systemd may ignore an `export` line: which value the units get is
     // unclear, so the caller is told, never left to guess)
@@ -1125,9 +1146,12 @@ impl ServerConfig {
         let text = self.to_toml()?;
         // (the old text first, written back if the rewrite fails, e.g. on a
         // full disk; the new text is written padded with blank lines to the
-        // old one's length, and synced, before the file is cut to it, so a
-        // process killed at any point leaves the old text or the new one,
-        // never an empty file or the new text with the old one's tail)
+        // old one's length, and synced, before the file is cut to it: a
+        // process killed after the write leaves the whole new config, never
+        // the new text with the old one's tail. Not atomic: one killed (or
+        // a power loss) during the write itself can leave a mix, as any
+        // rewrite in place can; only a rename, which this user may not do
+        // here, is atomic)
         let old = zeroize::Zeroizing::new(std::fs::read(&path)?);
         let mut options = std::fs::OpenOptions::new();
         options.write(true);
@@ -2429,6 +2453,22 @@ mod tests {
         assert!(config.client_ta_key().is_err());
         std::fs::remove_file(config.ta_key_path()).unwrap();
         assert!(config.client_ta_key().is_err());
+    }
+
+    #[test]
+    fn another_lines_non_utf8_bytes_do_not_hide_a_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("environment");
+        let mut bytes = b"COREVPN_ADMIN_PASSWORD=caf\xe9\nCOREVPN_CA_KEY=/k/ca.key\n".to_vec();
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(
+            env_file_value(&file, "COREVPN_CA_KEY").unwrap().as_deref(),
+            Some("/k/ca.key")
+        );
+        // (the line setting it, not UTF-8: an error)
+        bytes.extend_from_slice(b"COREVPN_CA_KEY=/k/\xe9\n");
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(env_file_value(&file, "COREVPN_CA_KEY").is_err());
     }
 
     #[test]

@@ -183,13 +183,23 @@ COREVPN_GHOST_MODE="yes"
 
 | Directory | Description |
 |-----------|-------------|
-| `/var/lib/corevpn` | State data (certificates, database) |
-| `/var/log/corevpn` | Log files |
-| `/run/corevpn` | Runtime files (PID, sockets) |
+| `/var/lib/corevpn` | VPN server state: certificates, `ta.key` (user `corevpn`) |
+| `/var/lib/corevpn-ca` | CA private keys, readable only by the web UI's user `corevpn-web` (mode 0700) |
+| `/var/lib/corevpn-revocation` | Revocation lists, written by `corevpn-web`, read by the server |
+| `/var/log/corevpn` | VPN server log files |
+| `/var/log/corevpn-web` | Web UI log files |
+| `/run/corevpn` | VPN server runtime files (PID, sockets) |
+| `/run/corevpn-web` | Web UI runtime files |
+
+Back up `/var/lib/corevpn`, `/var/lib/corevpn-ca` and
+`/var/lib/corevpn-revocation` together: the CA key and the revocation list
+no longer live in the data directory.
 
 ## Security Notes
 
 1. The `environment` file should be mode 0600 (owner-only read)
 2. Set `COREVPN_ADMIN_PASSWORD` for web admin access
-3. TLS certificates are stored in `/var/lib/corevpn/certs/`
+3. TLS certificates are stored in `/var/lib/corevpn/`; the CA private key in
+   `/var/lib/corevpn-ca/`, out of the VPN server's reach: the web UI runs as
+   its own user, `corevpn-web`, the only one that can issue certificates
 4. By default, the web interface listens on 127.0.0.1:8080 (use a reverse proxy for external access)

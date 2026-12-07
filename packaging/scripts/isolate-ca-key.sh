@@ -155,24 +155,24 @@ env_value() {
     fi
     awk -v var="$2" -v openrc="${openrc}" '
         { sub(/\r$/, "") }
-        $0 ~ ("^[[:space:]]*(export[[:space:]]+)?" var "[[:space:]]*=") {
+        $0 ~ ("^[ \t\r\f\v]*(export[ \t\r\f\v]+)?" var "[ \t\r\f\v]*=") {
             v = $0
             # (under OpenRC, where the shell reads it, `VAR =` is no
             # assignment, and a blank right after `=` ends an empty value)
             if (openrc == 1) {
-                if ($0 !~ ("^[[:space:]]*(export[[:space:]]+)?" var "=")) { next }
+                if ($0 !~ ("^[ \t\r\f\v]*(export[ \t\r\f\v]+)?" var "=")) { next }
                 w = v
                 sub(/^[^=]*=/, "", w)
                 # (but `VAR= cmd` sets VAR for cmd only, not for the shell)
-                if (w ~ /^[[:space:]]/) {
-                    if (w ~ /^[[:space:]]*(#.*)?$/) { last = ""; kept = 0 }
+                if (w ~ /^[ \t\r\f\v]/) {
+                    if (w ~ /^[ \t\r\f\v]*(#.*)?$/) { last = ""; kept = 0 }
                     next
                 }
             }
             # (blanks around `=` too, as systemd reads the file)
-            sub(/^[^=]*=[[:space:]]*/, "", v)
+            sub(/^[^=]*=[ \t\r\f\v]*/, "", v)
             # (trailing blanks go before quotes, as setup reads it)
-            sub(/[[:space:]]+$/, "", v)
+            sub(/[ \t\r\f\v]+$/, "", v)
             # (a quoted value is what is between its quotes, when only
             # blanks or, under OpenRC, a comment follow them)
             q = substr(v, 1, 1)
@@ -187,15 +187,15 @@ env_value() {
                         # command, for which alone VAR is set: the shell
                         # value stays)
                         tail = after
-                        sub(/[[:space:]].*$/, "", tail)
+                        sub(/[ \t\r\f\v].*$/, "", tail)
                         more = substr(after, length(tail) + 1)
-                        sub(/^[[:space:]]+/, "", more)
+                        sub(/^[ \t\r\f\v]+/, "", more)
                         if (more != "" && more !~ /^#/) { next }
                         last = substr(v, 2, end - 1) tail
                         kept = 0
                         next
                     }
-                    if (after ~ /^[[:space:]]*$/) {
+                    if (after ~ /^[ \t\r\f\v]*$/) {
                         last = substr(v, 2, end - 1)
                         kept = 0
                         next
@@ -208,9 +208,9 @@ env_value() {
                 }
             }
             if (openrc == 1 && v !~ /^["\047]/) {
-                sub(/[[:space:]]+#.*$/, "", v)
+                sub(/[ \t\r\f\v]+#.*$/, "", v)
                 # (`VAR=x cmd` sets VAR for cmd alone: the shell value stays)
-                if (v ~ /[[:space:]]/) { next }
+                if (v ~ /[ \t\r\f\v]/) { next }
             }
             last = v
             kept = 0
@@ -335,34 +335,34 @@ set_env() {
                 l = $0
                 sub(/\r$/, "", l)
             }
-            openrc == 1 && l ~ ("^[[:space:]]*(export[[:space:]]+)?" ENVIRON["VAR_NAME"] "[[:space:]]*=") {
+            openrc == 1 && l ~ ("^[ \t\r\f\v]*(export[ \t\r\f\v]+)?" ENVIRON["VAR_NAME"] "[ \t\r\f\v]*=") {
                 keep = 0
-                if (l !~ ("^[[:space:]]*(export[[:space:]]+)?" ENVIRON["VAR_NAME"] "=")) { keep = 1 }
+                if (l !~ ("^[ \t\r\f\v]*(export[ \t\r\f\v]+)?" ENVIRON["VAR_NAME"] "=")) { keep = 1 }
                 w = l
                 sub(/^[^=]*=/, "", w)
-                if (w ~ /^[[:space:]]/ && w !~ /^[[:space:]]*(#.*)?$/) { keep = 1 }
+                if (w ~ /^[ \t\r\f\v]/ && w !~ /^[ \t\r\f\v]*(#.*)?$/) { keep = 1 }
                 q = substr(w, 1, 1)
                 if (q == "\"" || q == "\047") {
                     end = index(substr(w, 2), q)
                     if (end > 0) {
                         after = substr(w, end + 2)
                         tail = after
-                        sub(/[[:space:]].*$/, "", tail)
+                        sub(/[ \t\r\f\v].*$/, "", tail)
                         more = substr(after, length(tail) + 1)
-                        sub(/^[[:space:]]+/, "", more)
+                        sub(/^[ \t\r\f\v]+/, "", more)
                         if (more != "" && more !~ /^#/) { keep = 1 }
                     }
-                } else if (w !~ /^[[:space:]]/) {
+                } else if (w !~ /^[ \t\r\f\v]/) {
                     v = w
-                    sub(/[[:space:]]+#.*$/, "", v)
-                    sub(/[[:space:]]+$/, "", v)
-                    if (v ~ /[[:space:]]/) { keep = 1 }
+                    sub(/[ \t\r\f\v]+#.*$/, "", v)
+                    sub(/[ \t\r\f\v]+$/, "", v)
+                    if (v ~ /[ \t\r\f\v]/) { keep = 1 }
                 }
                 if (keep) { print; next }
             }
-            l ~ ("^[[:space:]]*(export[[:space:]]+)?" ENVIRON["VAR_NAME"] "[[:space:]]*=") {
+            l ~ ("^[ \t\r\f\v]*(export[ \t\r\f\v]+)?" ENVIRON["VAR_NAME"] "[ \t\r\f\v]*=") {
                 e = ""
-                if (l ~ /^[[:space:]]*export[[:space:]]/) { e = "export " }
+                if (l ~ /^[ \t\r\f\v]*export[ \t\r\f\v]/) { e = "export " }
                 print e ENVIRON["VAR_NAME"] "=" ENVIRON["VAR_VALUE"]
                 next
             }
@@ -576,9 +576,9 @@ tls_auth_off() {
     fi
     security_elsewhere "$1" && awk '
         { sub(/\r$/, "") }
-        /^[[:space:]]*\[/ { exit }
-        /^[[:space:]]*"?security"?[[:space:]]*\.[[:space:]]*"?tls_auth"?[[:space:]]*=[[:space:]]*false([[:space:]]|#|$)/ { found = 1; exit }
-        /^[[:space:]]*"?security"?[[:space:]]*=[[:space:]]*\{/ && /[{,][[:space:]]*"?tls_auth"?[[:space:]]*=[[:space:]]*false([[:space:]]|,|\}|$)/ { found = 1; exit }
+        /^[ \t\r\f\v]*\[/ { exit }
+        /^[ \t\r\f\v]*"?security"?[ \t\r\f\v]*\.[ \t\r\f\v]*"?tls_auth"?[ \t\r\f\v]*=[ \t\r\f\v]*false([ \t\r\f\v]|#|$)/ { found = 1; exit }
+        /^[ \t\r\f\v]*"?security"?[ \t\r\f\v]*=[ \t\r\f\v]*\{/ && /[{,][ \t\r\f\v]*"?tls_auth"?[ \t\r\f\v]*=[ \t\r\f\v]*false([ \t\r\f\v]|,|\}|$)/ { found = 1; exit }
         END { exit !found }
     ' "$1"
 }
@@ -1281,19 +1281,19 @@ data_dir_of() {
 toml_value() {
     awk -v sec="$2" -v key="$3" '
         { sub(/\r$/, "") }
-        /^[[:space:]]*\[/ {
+        /^[ \t\r\f\v]*\[/ {
             h = $0
             sub(/#.*$/, "", h)
-            gsub(/[[:space:]"\047]/, "", h)
+            gsub(/[ \t\r\f\v"\047]/, "", h)
             in_sec = (h == "[" sec "]")
             next
         }
-        in_sec && $0 ~ ("^[[:space:]]*[\"\047]?" key "[\"\047]?[[:space:]]*=") {
+        in_sec && $0 ~ ("^[ \t\r\f\v]*[\"\047]?" key "[\"\047]?[ \t\r\f\v]*=") {
             v = $0
-            sub(/^[^=]*=[[:space:]]*/, "", v)
+            sub(/^[^=]*=[ \t\r\f\v]*/, "", v)
             if (v ~ /^"/) { sub(/^"/, "", v); sub(/".*$/, "", v) }
             else if (v ~ /^\047/) { sub(/^\047/, "", v); sub(/\047.*$/, "", v) }
-            else { sub(/[[:space:]]*(#.*)?$/, "", v) }
+            else { sub(/[ \t\r\f\v]*(#.*)?$/, "", v) }
             print v
             exit
         }
@@ -1312,8 +1312,8 @@ security_elsewhere() {
 table_elsewhere() {
     awk -v t="$2" '
         { sub(/\r$/, "") }
-        /^[[:space:]]*\[/ { in_root = 0; next }
-        in_root && $0 ~ ("^[[:space:]]*\"?" t "\"?[[:space:]]*[.=]") { found = 1; exit }
+        /^[ \t\r\f\v]*\[/ { in_root = 0; next }
+        in_root && $0 ~ ("^[ \t\r\f\v]*\"?" t "\"?[ \t\r\f\v]*[.=]") { found = 1; exit }
         END { exit !found }
     ' in_root=1 "$1"
 }
@@ -1364,13 +1364,13 @@ set_security() {
             raw[NR] = $0
             l = $0
             sub(/\r$/, "", l)
-            if (l ~ /^[[:space:]]*\[/) {
+            if (l ~ /^[ \t\r\f\v]*\[/) {
                 h = l
                 sub(/#.*$/, "", h)
-                gsub(/[[:space:]"\047]/, "", h)
+                gsub(/[ \t\r\f\v"\047]/, "", h)
                 in_sec = (h == "[security]")
                 if (in_sec && !header) { header = NR }
-            } else if (in_sec && !keyline && l ~ ("^[[:space:]]*[\"\047]?" ENVIRON["KEY_NAME"] "[\"\047]?[[:space:]]*=")) {
+            } else if (in_sec && !keyline && l ~ ("^[ \t\r\f\v]*[\"\047]?" ENVIRON["KEY_NAME"] "[\"\047]?[ \t\r\f\v]*=")) {
                 keyline = NR
             }
         }
