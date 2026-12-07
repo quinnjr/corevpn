@@ -853,6 +853,11 @@ fn openrc_service_environment(
             }
         };
         if same_place(&runs, config_path) {
+            // (the web UI's own conf.d unclear: what it adds for this
+            // config cannot be told, never this server's taken for it)
+            if let Some(e) = web_unclear.take() {
+                return Err(e);
+            }
             return Ok(Some(ServiceEnvironment {
                 files: vec![beside(&runs)],
                 last_wins: false,
@@ -1537,6 +1542,13 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     // of its own with the target left unwritten)
     check_config_path(&config_path)?;
     let staged_config = staged_config_of(&config_path);
+    // (as named, made absolute: which service runs it is told by that name,
+    // e.g. /etc/corevpn/NAME/config.toml's corevpn-server@NAME, never by
+    // where a linked directory leads)
+    let named_config = match std::env::current_dir() {
+        Ok(cwd) => absolute_from(&config_path, &cwd),
+        Err(_) => config_path.clone(),
+    };
     let config_path = std::fs::canonicalize(&config_path).unwrap_or(config_path);
     // (one mounted on its own is rewritten in place: refused now, if that
     // would be, never once the new PKI is in place)
@@ -1560,7 +1572,7 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
             // /var/lib/corevpn is, so the PKI files in it, which take its
             // owner, are the server's to read, never root's alone)
             if made.iter().any(|d| d == data_dir) {
-                let user = server_user(&config_path)?;
+                let user = server_user(&named_config)?;
                 match give_to_service_user(data_dir, &user)
                     .context("Failed to set up the data directory")?
                 {
@@ -2845,7 +2857,8 @@ mod tests {
         assert_eq!(files(&site2), Some(vec![etc.join("site2/environment")]));
         // (the web UI's conf.d that cannot be read as its script does: the
         // main config's web UI refused, never given the server's; an
-        // instance's still its own)
+        // instance's too, as that conf.d may run the web UI on it and set
+        // its CA key; the instance's server still its own)
         std::fs::write(
             confd.join("corevpn-web"),
             "COREVPN_CONFIG=\"/srv/w\"/config.toml\n",
@@ -2855,12 +2868,8 @@ mod tests {
             openrc_service_environment(&cm.join("config.toml"), Role::Web, &etc, &confd, &initd)
                 .is_err()
         );
-        assert_eq!(
-            openrc_service_environment(&site2, Role::Web, &etc, &confd, &initd)
-                .unwrap()
-                .map(|e| e.files),
-            Some(vec![etc.join("site2/environment")])
-        );
+        assert!(openrc_service_environment(&site2, Role::Web, &etc, &confd, &initd).is_err());
+        assert_eq!(files(&site2), Some(vec![etc.join("site2/environment")]));
         std::fs::remove_file(confd.join("corevpn-web")).unwrap();
         // (the server's COREVPN_CONFIG that cannot be read as the services
         // do: the main config refused, as it may run it; an instance its
