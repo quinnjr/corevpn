@@ -870,7 +870,7 @@ start_enabled() {
                  "(held, see above): start it once that one runs"
             continue
         fi
-        systemctl start "${unit}" >/dev/null 2>&1 || true
+        unit_do start "${unit}" >/dev/null 2>&1 || true
     done
 }
 
@@ -924,7 +924,7 @@ pause_web() {
     web_paused=""
     if [ -d /run/systemd/system ]; then
         if systemctl is-active --quiet corevpn-web.service 2>/dev/null \
-            && systemctl stop corevpn-web.service >/dev/null 2>&1; then
+            && unit_do stop corevpn-web.service >/dev/null 2>&1; then
             web_paused=systemd
         fi
     elif [ -d /run/openrc ] && command -v rc-service >/dev/null 2>&1; then
@@ -1064,7 +1064,7 @@ resume_web() {
         # reload units only after this)
         systemd)
             systemctl daemon-reload >/dev/null 2>&1 || true
-            systemctl start corevpn-web.service >/dev/null 2>&1 || true
+            unit_do start corevpn-web.service >/dev/null 2>&1 || true
             ;;
         # (OpenRC reads the init script as it starts it: only one that runs
         # it as its own user, never an older one still in place, e.g. on
@@ -1156,6 +1156,19 @@ note_upgrade() {
             cut -d' ' -f1 /proc/uptime > "/run/corevpn-old-${nu_prog}"
         fi
     done
+}
+
+# unit_do ACTION UNIT: systemctl ACTION UNIT, unless the local policy
+# (Debian's policy-rc.d, as deb-systemd-invoke and invoke-rc.d ask it)
+# forbids that action now, e.g. while an image is built
+unit_do() {
+    if [ -x /usr/sbin/policy-rc.d ]; then
+        /usr/sbin/policy-rc.d "${2%.service}" "$1" >/dev/null 2>&1
+        if [ $? -eq 101 ]; then
+            return 1
+        fi
+    fi
+    systemctl "$1" "$2"
 }
 
 # rc_running SERVICE: whether OpenRC's SERVICE runs: started, or "crashed",
@@ -1253,7 +1266,7 @@ restart_running() {
             if [ -n "${since}" ] && restarted_since "${unit}"; then
                 continue
             fi
-            if systemctl try-restart "${unit}" >/dev/null 2>&1 \
+            if unit_do try-restart "${unit}" >/dev/null 2>&1 \
                 && [ "${unit}" = corevpn-server.service ]; then
                 main_restarted=1
             fi
@@ -1262,7 +1275,7 @@ restart_running() {
         # it: never a second time)
         if [ -z "${main_restarted:-}" ] \
             && { [ -z "${since}" ] || ! restarted_since corevpn-web.service; }; then
-            systemctl try-restart corevpn-web.service >/dev/null 2>&1 || true
+            unit_do try-restart corevpn-web.service >/dev/null 2>&1 || true
         fi
         if [ -n "${since}" ]; then
             rm -f /run/corevpn-restart-mark

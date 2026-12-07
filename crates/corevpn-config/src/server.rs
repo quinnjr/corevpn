@@ -1749,7 +1749,7 @@ impl ServerConfig {
                 // (another key than the one read earlier, e.g. setup run
                 // again: the running server still uses the one it started
                 // with, so its clients could not connect with this one)
-                Some(Some(earlier)) if *earlier != digest => {
+                Some(Some((earlier, _))) if *earlier != digest => {
                     return Err(std::io::Error::other(format!(
                         "{} holds another tls-auth key than it did earlier: the running \
                          VPN server still uses the key it started with, so no config is \
@@ -1762,18 +1762,21 @@ impl ServerConfig {
                 // restarted, and its clients' configs carry it; said on
                 // every issue, as this cannot tell whether the server was
                 // restarted since: restarting the web UI ends it)
-                Some(None) => {
+                // (kept with the key, so a later change or removal is
+                // still refused, as for one read first)
+                Some(None) | Some(Some((_, true))) => {
                     tracing::warn!(
                         "{} appeared after the web UI issued configs without a tls-auth \
                          key: configs now carry it, so restart a VPN server started \
                          without it (then the web UI, to end this warning)",
                         path.display()
                     );
+                    seen.insert(path, Some((digest, true)));
                     return Ok(Some(key.clone()));
                 }
                 _ => {}
             }
-            seen.insert(path, Some(digest));
+            seen.insert(path, Some((digest, false)));
         } else if self.security.tls_auth && !seen.contains_key(&path) {
             seen.insert(path, None);
         } else if self.security.tls_auth && matches!(seen.get(&path), Some(None)) {
@@ -2200,8 +2203,9 @@ impl ServerConfig {
 }
 
 /// The tls-auth key files `client_ta_key` has read: the SHA-256 of the key
-/// read from each, or `None` for one found with no key first
-type TaKeysSeen = std::collections::HashMap<PathBuf, Option<[u8; 32]>>;
+/// read from each, and whether it appeared after none was found (warned
+/// about on each issue), or `None` for one found with no key first
+type TaKeysSeen = std::collections::HashMap<PathBuf, Option<([u8; 32], bool)>>;
 
 /// Forgets the tls-auth key file `path` as `client_ta_key` has read it, as
 /// a restart of the web UI does
@@ -2789,9 +2793,14 @@ mod tests {
         assert_eq!(seen(&config), Some(None));
         std::fs::write(config.ta_key_path(), &key).unwrap();
         // (appeared since: issued with it, with a warning each time, as
-        // the server may still run without it)
+        // the server may still run without it; a later change refused)
         assert!(config.client_ta_key().unwrap().is_some());
-        assert_eq!(seen(&config), Some(None));
+        assert!(matches!(seen(&config), Some(Some((_, true)))));
+        let third =
+            corevpn_crypto::cert::format_static_key(&corevpn_crypto::cert::generate_static_key());
+        std::fs::write(config.ta_key_path(), &third).unwrap();
+        assert!(config.client_ta_key().is_err(), "changed after it appeared");
+        std::fs::write(config.ta_key_path(), &key).unwrap();
         // (as after a restart of the web UI)
         forget_ta_key_seen(&config.ta_key_path());
         assert!(config.client_ta_key().unwrap().is_some());
