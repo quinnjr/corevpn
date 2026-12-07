@@ -287,12 +287,52 @@ env_value() {
                 }
                 ws = (c ~ /[ \t\r\f\v;&|()]/)
             }
+            # (a command that may set anything: a word in command position,
+            # at the start or after ; & | ( ) and any assignments, quotes
+            # and escapes taken off; never a word inside a value)
             beside = 0
-            n = split(code, words, /[ \t\r\f\v;&|()]+/)
-            for (k = 1; k <= n; k++) {
-                u = words[k]
-                gsub(/["\047\\]/, "", u)
-                if (u == "." || u == "source" || u == "eval") { beside = 1 }
+            q = ""
+            u = ""
+            inw = 0
+            cpos = 1
+            wcmd = 0
+            cw = code " "
+            for (k = 1; k <= length(cw) && !beside; k++) {
+                c = substr(cw, k, 1)
+                if (q != "") {
+                    if (c == q) {
+                        q = ""
+                    } else if (q == "\"" && c == "\\") {
+                        k++
+                        u = u substr(cw, k, 1)
+                    } else {
+                        u = u c
+                    }
+                    continue
+                }
+                sep = (c ~ /[;&|()]/)
+                if (c ~ /[ \t\r\f\v]/ || sep) {
+                    if (inw) {
+                        inw = 0
+                        if (wcmd && (u == "." || u == "source" || u == "eval")) { beside = 1 }
+                        cpos = (wcmd && u ~ /^[A-Za-z_][A-Za-z0-9_]*=/)
+                    }
+                    if (sep) { cpos = 1 }
+                    continue
+                }
+                if (!inw) {
+                    inw = 1
+                    wcmd = cpos
+                    u = ""
+                }
+                if (c == "\\") {
+                    k++
+                    u = u substr(cw, k, 1)
+                } else if (c == "\"" || c == "\047") {
+                    q = c
+                } else {
+                    u = u c
+                }
             }
             n = split(code, words, /[ \t\r\f\v]+/)
             first = 0
@@ -467,9 +507,13 @@ env_overrides() {
     # the services read it otherwise than as written, so nothing is moved,
     # as setup refuses it)
     if [ -n "${as_written}" ]; then
-        warn "${file} sets $3 in a way the services read otherwise (text after" \
-             "a closing quote, or shell syntax their shell expands): write the" \
-             "plain path, quoted as a whole if at all, and run $0 again"
+        # (by its number, never its text, which may hold a secret)
+        aw_line="$(grep -nF -- "${value}" "${file}" 2>/dev/null | head -n 1 | cut -d: -f1)"
+        warn "${file}${aw_line:+ (line ${aw_line})} may set $3 in a way the services" \
+             "read otherwise (text after a closing quote; shell syntax their shell" \
+             "expands; or, under OpenRC, another mention of $3, or a \`.\`," \
+             "\`source\` or \`eval\` command): write the plain path, quoted as a" \
+             "whole if at all, on a line of its own, and run $0 again"
         return 3
     fi
     # (systemd may ignore an `export` line: which value the units get is

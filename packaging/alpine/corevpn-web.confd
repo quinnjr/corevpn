@@ -11,6 +11,7 @@
 # Set this to a strong password
 #COREVPN_ADMIN_PASSWORD=""
 
-# Or source from a separate file for security
-# This file should be mode 0600 owned by root
-#. /etc/corevpn/admin-password
+# Or, kept out of this file, set COREVPN_ADMIN_PASSWORD in
+# /etc/corevpn/environment (mode 0600, owned by root), which the init
+# script reads. Do not source another file here (`. file`): setup and the
+# upgrade helper cannot tell what it sets, and refuse to go on.

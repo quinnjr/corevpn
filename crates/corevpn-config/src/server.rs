@@ -142,14 +142,21 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
     let (value, as_written) = env_text_value_as_written(&text, var, openrc);
     // (a quoted value followed by other text, kept as written: systemd reads
     // it otherwise, so the caller is told, never left to guess)
-    if as_written && value.is_some() {
+    if let (true, Some(value)) = (as_written, &value) {
+        // (by its number, never its text, which may hold a secret)
+        let line = text
+            .lines()
+            .position(|l| l.contains(value.as_str()))
+            .map_or_else(String::new, |n| format!(" (line {})", n + 1));
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "{} sets {var} in a way the services read otherwise than setup can \
-                 (text after a closing quote, or shell syntax their shell expands \
-                 or reads, e.g. `$`, a backslash or `;`): write the plain path, \
-                 quoted as a whole if at all, with nothing the shell expands",
+                "{}{line} may set {var} in a way the services read otherwise than \
+                 setup can (text after a closing quote; shell syntax their shell \
+                 expands or reads, e.g. `$`, a backslash or `;`; or, under OpenRC, \
+                 another mention of {var}, or a `.`, `source` or `eval` command): \
+                 write the plain path, quoted as a whole if at all, with nothing \
+                 the shell expands, on a line of its own",
                 file.display()
             ),
         ));
@@ -278,18 +285,57 @@ fn mentions_otherwise(line: &str, var: &str) -> bool {
         }
         &line[..end]
     };
-    // (a command that may set anything: as any word, quotes and escapes
-    // taken off as the shell takes them, e.g. `"eval"` or `\.`)
-    let unquoted = |w: &str| {
-        w.chars()
-            .filter(|c| !matches!(c, '"' | '\'' | '\\'))
-            .collect::<String>()
-    };
-    if code
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
-        .any(|w| matches!(unquoted(w).as_str(), "." | "source" | "eval"))
+    // (a command that may set anything: a word in command position, at the
+    // start or after `;`, `&`, `|`, `(` or `)` and any assignments, read
+    // with quotes and escapes taken off as the shell takes them, e.g.
+    // `"eval"` or `\.`; never a word inside a value, e.g. `X='open source'`)
     {
-        return true;
+        let mut quote = None;
+        let mut word = String::new();
+        let mut in_word = false;
+        let mut command_position = true;
+        let mut word_is_command = false;
+        let mut chars = code.chars().chain(std::iter::once(' '));
+        while let Some(c) = chars.next() {
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                } else if q == '"' && c == '\\' {
+                    word.extend(chars.next());
+                } else {
+                    word.push(c);
+                }
+                continue;
+            }
+            let separator = matches!(c, ';' | '&' | '|' | '(' | ')');
+            if c.is_whitespace() || separator {
+                if in_word {
+                    in_word = false;
+                    if word_is_command && matches!(word.as_str(), "." | "source" | "eval") {
+                        return true;
+                    }
+                    // (after an assignment, still a command's place)
+                    command_position = word_is_command
+                        && word.split_once('=').is_some_and(|(name, _)| is_name(name));
+                }
+                if separator {
+                    command_position = true;
+                }
+                continue;
+            }
+            if !in_word {
+                in_word = true;
+                word_is_command = command_position;
+                word.clear();
+            }
+            if c == '\\' {
+                word.extend(chars.next());
+            } else if c == '"' || c == '\'' {
+                quote = Some(c);
+            } else {
+                word.push(c);
+            }
+        }
     }
     // (a line of bare names, e.g. `export VAR` or `readonly VAR`)
     let words: Vec<&str> = code.split_whitespace().collect();
@@ -3066,6 +3112,9 @@ mod tests {
                     "true && . /etc/corevpn/site.env\n",
                     "X=1; . /etc/other\n",
                     "eval \"$EXTRA\"\n",
+                    "X=1 eval \"$EXTRA\"\n",
+                    "\"eval\" \"$EXTRA\"\n",
+                    "(. /etc/other)\n",
                     "X=$((COREVPN_CA_KEY=0))\n",
                     // (allowed only as written: another value's text too)
                     "COREVPN_EXTRA_ARGS=--opt=x,COREVPN_CA_KEY=y\n",
@@ -3084,6 +3133,9 @@ mod tests {
                 // (a bare name or a read sets nothing: as usual)
                 for text in [
                     "COREVPN_CA_KEY=/k\nunset OTHER\n",
+                    "COREVPN_CA_KEY=/k\nCOREVPN_ADMIN_PASSWORD='open source rocks'\n",
+                    "COREVPN_CA_KEY=/k\nCOREVPN_ADMIN_PASSWORD=\"eval me . now\"\n",
+                    "COREVPN_CA_KEY=/k\necho eval . source\n",
                     "COREVPN_CA_KEY=/k\n[ -n \"$COREVPN_CA_KEY\" ] || unset OTHER\n",
                     "COREVPN_CA_KEY=/k\nexport COREVPN_CA_KEY\n",
                     "COREVPN_CA_KEY=/k\nexport COREVPN_CA_KEY \n",
@@ -3270,6 +3322,18 @@ mod tests {
         bytes.extend_from_slice(b"COREVPN_CA_KEY=/k/\xe9\n");
         std::fs::write(&file, &bytes).unwrap();
         assert!(env_file_value(&file, "COREVPN_CA_KEY").is_err());
+    }
+
+    #[test]
+    fn a_refused_line_is_named_by_its_number_never_its_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("environment");
+        std::fs::write(&file, "A=1\nCOREVPN_CA_KEY='/k' \"s3cret\"\n").unwrap();
+        let e = env_file_value(&file, "COREVPN_CA_KEY")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("(line 2)"), "{e}");
+        assert!(!e.contains("s3cret"), "{e}");
     }
 
     #[test]
