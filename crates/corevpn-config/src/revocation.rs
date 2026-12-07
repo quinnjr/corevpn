@@ -152,17 +152,27 @@ impl RevocationList {
                         .unwrap_or(Path::new("."));
                     // (the directory's owner manages the list; in a sticky
                     // directory, where it may be anyone's, the list's owner
-                    // does, who alone can replace it there; with no list
-                    // yet, the lock stays its creator's)
-                    let owner = std::fs::metadata(dir).ok().and_then(|d| {
-                        if d.mode() & 0o1000 != 0 {
-                            std::fs::symlink_metadata(path)
-                                .ok()
-                                .filter(|l| l.file_type().is_file())
-                        } else {
-                            Some(d)
-                        }
-                    });
+                    // does, who alone can replace it there)
+                    let meta = std::fs::metadata(dir).ok();
+                    let sticky = meta.as_ref().is_some_and(|d| d.mode() & 0o1000 != 0);
+                    let list = std::fs::symlink_metadata(path)
+                        .ok()
+                        .filter(|l| l.file_type().is_file());
+                    // (in a sticky directory with no list yet, the first
+                    // writer owns both for good: root, e.g. `corevpn-server
+                    // revoke`, would shut the web UI out of them, so it
+                    // leaves the first list to the web UI's user)
+                    if sticky && list.is_none() && nix::unistd::geteuid().is_root() {
+                        drop(created);
+                        let _ = std::fs::remove_file(&lock_path);
+                        return Err(ConfigError::ValidationError(format!(
+                            "{} is in a sticky directory and does not exist yet: \
+                             whoever writes it first owns it there, so root does \
+                             not; revoke from the web UI (or as its user) first",
+                            path.display()
+                        )));
+                    }
+                    let owner = if sticky { list } else { meta };
                     if let Some(owner) = owner {
                         // Only root can give it away; otherwise it is ours
                         let _ = std::os::unix::fs::fchown(
@@ -425,6 +435,24 @@ fn in_process_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn root_writes_no_first_list_in_a_sticky_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let path = shared.join("revoked-clients.json");
+        let result = RevocationList::lock_within(&path, std::time::Duration::from_secs(1));
+        if nix::unistd::geteuid().is_root() {
+            assert!(result.is_err());
+            assert!(!path.with_extension("json.lock").exists());
+        } else {
+            assert!(result.is_ok(), "anyone else makes it, as its own");
+        }
+    }
 
     #[cfg(unix)]
     #[test]

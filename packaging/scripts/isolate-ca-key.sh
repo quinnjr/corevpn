@@ -322,6 +322,11 @@ set_env() {
         if [ -L "${f}" ]; then
             f="$(readlink -f "${f}")"
         fi
+        # (two names for one file, e.g. both services' conf.d linked to
+        # one: written once)
+        case "${nl}${written}" in
+            *"${nl}${f}${nl}"*) continue ;;
+        esac
         tmp="${f}.corevpn-tmp"
         # (through the environment: awk -v would interpret backslashes)
         # (under OpenRC only the lines the shell takes as assignments, as
@@ -631,7 +636,7 @@ ta_key_malformed() {
                 return out
             }
             # (as parse_static_key: any text around one BEGIN ... END block
-            # of whole hex bytes, 256 of them)
+            # of 512 hex digits, ASCII blanks between them skipped)
             function line(l,   k, b) {
                 l = trim(l)
                 if (l != "") { blank = 0 }
@@ -641,16 +646,16 @@ ta_key_malformed() {
                     return
                 }
                 if (l == END_HEX) { state = 2; return }
-                if ((length(l) / 2) % 2 != 0) { bad = 1; return }
                 for (k = 1; k <= length(l); k += 2) {
                     b = val(substr(l, k, 2))
+                    if ((b >= 9 && b <= 13) || b == 32) { continue }
                     if (!((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102))) {
                         bad = 1
                         return
                     }
+                    digits++
                 }
-                bytes += length(l) / 4
-                if (bytes > 256) { bad = 1 }
+                if (digits > 512) { bad = 1 }
             }
             BEGIN {
                 HEX = "0123456789abcdef"
@@ -658,7 +663,7 @@ ta_key_malformed() {
                 NWS = split("09 0a 0b 0c 0d 20 c285 c2a0 e19a80 e28080 e28081 e28082 e28083 e28084 e28085 e28086 e28087 e28088 e28089 e2808a e280a8 e280a9 e280af e2819f e38080", WS, " ")
                 BEGIN_HEX = to_hex("-----BEGIN OpenVPN Static key V1-----")
                 END_HEX = to_hex("-----END OpenVPN Static key V1-----")
-                state = 0; bytes = 0; blank = 1; bad = 0; cur = ""
+                state = 0; digits = 0; blank = 1; bad = 0; cur = ""
             }
             {
                 for (i = 1; i <= NF; i++) {
@@ -690,7 +695,7 @@ ta_key_malformed() {
                 if (cur != "") { line(cur) }
                 # (not UTF-8 text: the server starts without tls-auth)
                 if (notutf8 || need) { exit 1 }
-                exit (blank || (!bad && state == 2 && bytes == 256)) ? 1 : 0
+                exit (blank || (!bad && state == 2 && digits == 512)) ? 1 : 0
             }
         '
 }

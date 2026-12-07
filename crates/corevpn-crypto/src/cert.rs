@@ -575,8 +575,9 @@ pub fn format_static_key(key: &[u8; 256]) -> String {
     output
 }
 
-/// Parse OpenVPN static key format: exactly 256 bytes of hex, in whole
-/// bytes, between the BEGIN and END lines. Text before BEGIN and after END
+/// Parse OpenVPN static key format: exactly 256 bytes of hex (512 digits,
+/// blanks and line breaks between them skipped, as OpenVPN skips them)
+/// between the BEGIN and END lines. Text before BEGIN and after END
 /// is ignored, as OpenVPN ignores it: only the parsed bytes are returned,
 /// so nothing else in the file can reach a client config.
 pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
@@ -585,7 +586,9 @@ pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
     let invalid =
         |what: &str| CryptoError::InvalidPem(format!("Not an OpenVPN static key: {what}"));
     let mut key = [0u8; 256];
-    let mut offset = 0;
+    // (hex digits read so far: like OpenVPN, a byte may be split across
+    // lines or blanks, so digits are counted, not bytes per line)
+    let mut digits = 0usize;
     // 0: before BEGIN, 1: inside, 2: after END
     let mut state = 0;
 
@@ -604,18 +607,27 @@ pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
                     state = 2;
                     continue;
                 }
-                // (sliced by byte below: only ASCII hex, in whole bytes)
-                // (`from_str_radix` alone would take a sign, e.g. `+f`)
-                if !line.bytes().all(|b| b.is_ascii_hexdigit()) || line.len() % 2 != 0 {
-                    return Err(CryptoError::InvalidPem("Invalid hex in static key".into()));
-                }
-                for i in (0..line.len()).step_by(2) {
-                    if offset >= 256 {
+                // (hex digits, with ASCII blanks between them skipped, as
+                // OpenVPN skips them; anything else is not a static key)
+                for b in line.bytes() {
+                    if b.is_ascii_whitespace() || b == 0x0b {
+                        continue;
+                    }
+                    let nibble = match b {
+                        b'0'..=b'9' => b - b'0',
+                        b'a'..=b'f' => b - b'a' + 10,
+                        b'A'..=b'F' => b - b'A' + 10,
+                        _ => {
+                            return Err(CryptoError::InvalidPem(
+                                "Invalid hex in static key".into(),
+                            ));
+                        }
+                    };
+                    if digits >= 512 {
                         return Err(invalid("more than 256 bytes"));
                     }
-                    key[offset] = u8::from_str_radix(&line[i..i + 2], 16)
-                        .map_err(|_| CryptoError::InvalidPem("Invalid hex in static key".into()))?;
-                    offset += 1;
+                    key[digits / 2] = (key[digits / 2] << 4) | nibble;
+                    digits += 1;
                 }
             }
         }
@@ -627,10 +639,9 @@ pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
     if state != 2 {
         return Err(invalid("no END line"));
     }
-    if offset != 256 {
+    if digits != 512 {
         return Err(CryptoError::InvalidPem(format!(
-            "Static key wrong length: expected 256, got {}",
-            offset
+            "Static key wrong length: expected 512 hex digits, got {digits}"
         )));
     }
 
@@ -988,6 +999,31 @@ mod tests {
             .unwrap();
         let signed = text.replacen(hex_line, &format!("+f{}", &hex_line[2..]), 1);
         assert!(parse_static_key(&signed).is_err(), "a sign is no hex");
+        // (hex wrapped at an odd width, or with blanks between digits, as
+        // OpenVPN reads it)
+        let digits: String = text
+            .lines()
+            .filter(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect::<Vec<_>>()
+            .concat();
+        let wrapped: Vec<String> = digits
+            .as_bytes()
+            .chunks(31)
+            .map(|c| {
+                c.iter()
+                    .map(|&b| format!("{} ", b as char))
+                    .collect::<String>()
+            })
+            .collect();
+        let rewrapped = format!(
+            "-----BEGIN OpenVPN Static key V1-----\n{}\n-----END OpenVPN Static key V1-----\n",
+            wrapped.join("\n")
+        );
+        assert_eq!(
+            parse_static_key(&rewrapped).unwrap(),
+            parse_static_key(&text).unwrap(),
+            "hex across lines and blanks"
+        );
     }
 
     #[test]
