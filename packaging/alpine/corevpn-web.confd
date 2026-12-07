@@ -3,7 +3,6 @@
 # Configuration file path
 #COREVPN_CONFIG="/etc/corevpn/config.toml"
 
-#COREVPN_GROUP="corevpn"
 
 # Web UI listen address
 #COREVPN_WEB_LISTEN="127.0.0.1:8080"

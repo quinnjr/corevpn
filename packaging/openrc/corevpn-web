@@ -8,7 +8,7 @@ command="/usr/bin/corevpn-server"
 command_args="web --config ${COREVPN_CONFIG:-/etc/corevpn/config.toml} --listen ${COREVPN_WEB_LISTEN:-127.0.0.1:8080}"
 # Its own user, the only one that can read the CA private key (the
 # packages keep /var/lib/corevpn-ca and /var/lib/corevpn-revocation its)
-command_user="corevpn-web:${COREVPN_GROUP:-corevpn}"
+command_user="corevpn-web:corevpn"
 command_background=true
 
 # Its own directories, writable by its user
@@ -25,13 +25,16 @@ depend() {
 }
 
 start_pre() {
-    # The CA key's and revocation list's places, as systemd's units take
-    # them: from /etc/corevpn/environment, else this service's conf.d
+    # The CA key's and revocation list's places, as the server's script
+    # takes them: from the environment file beside the config it runs
+    # (/etc/corevpn/environment for the main one), else this service's
+    # conf.d
     # (an empty value there sets nothing, as the install tools read it)
+    env_file="$(dirname "${COREVPN_CONFIG:-/etc/corevpn/config.toml}")/environment"
     for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
         value="$(unset "${var}"
-        if [ -f /etc/corevpn/environment ]; then
-            . /etc/corevpn/environment
+        if [ -f "${env_file}" ]; then
+            . "${env_file}"
         fi
         eval "printf '%s' \"\${${var}:-}\"")"
         if [ -z "${value}" ]; then
@@ -48,13 +51,22 @@ start_pre() {
         ewarn "COREVPN_USER no longer applies to ${RC_SVCNAME}: it runs as ${command_user%%:*}"
         ewarn "the owner of the CA key in /var/lib/corevpn-ca"
     fi
+    if [ -n "${COREVPN_GROUP:-}" ]; then
+        ewarn "COREVPN_GROUP no longer applies to ${RC_SVCNAME}: it runs in group corevpn,"
+        ewarn "which ta.key is shared with"
+    fi
 
     checkpath -d -m 0750 -o ${command_user} /run/corevpn-web
     checkpath -d -m 0750 -o ${command_user} /var/log/corevpn-web
 
     # Check for admin password
+    # (the password from the config's environment file, else the main one,
+    # where systemd's unit reads it)
     if [ -z "${COREVPN_ADMIN_PASSWORD}" ]; then
-        if [ -f /etc/corevpn/environment ]; then
+        if [ -f "${env_file}" ]; then
+            . "${env_file}"
+        fi
+        if [ -z "${COREVPN_ADMIN_PASSWORD}" ] && [ -f /etc/corevpn/environment ]; then
             . /etc/corevpn/environment
         fi
         # (the CA key's and revocation list's places chosen above, which

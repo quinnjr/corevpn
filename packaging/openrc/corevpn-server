@@ -6,7 +6,9 @@ description="Secure OpenVPN-compatible VPN server"
 
 command="/usr/bin/corevpn-server"
 command_args="run --config ${COREVPN_CONFIG:-/etc/corevpn/config.toml}"
-command_user="${COREVPN_USER:-corevpn}:${COREVPN_GROUP:-corevpn}"
+# (group corevpn always: ta.key is shared with it, and the revocation
+# list's directory, the web UI's, is readable by it)
+command_user="${COREVPN_USER:-corevpn}:corevpn"
 command_background=true
 
 pidfile="/run/corevpn/corevpn-server.pid"
@@ -55,6 +57,11 @@ start_pre() {
             export "${var}=${value}"
         fi
     done
+
+    if [ -n "${COREVPN_GROUP:-}" ]; then
+        ewarn "COREVPN_GROUP no longer applies to ${RC_SVCNAME}: it runs in group corevpn,"
+        ewarn "which ta.key and the revocation list are shared with"
+    fi
 
     # Create necessary directories
     checkpath -d -m 0750 -o ${command_user} /run/corevpn

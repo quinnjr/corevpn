@@ -5,7 +5,6 @@
 
 # User and group to run as
 #COREVPN_USER="corevpn"
-#COREVPN_GROUP="corevpn"
 
 # Enable ghost mode (no connection logging)
 # Uncomment to enable - useful for privacy-focused deployments
