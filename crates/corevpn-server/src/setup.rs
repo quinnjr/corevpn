@@ -344,20 +344,9 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
             continue;
         };
         if let Some(own) = own {
-            // (shell syntax this reading cannot follow, e.g. `$VAR`: setup's
-            // own value, which the shell gave it from that file, counts;
-            // a backslash is refused above, as under OpenRC an expanding
-            // value is, so what is left there is a single-quoted literal,
-            // compared as a path)
-            if theirs.contains(['$', '`']) && !Path::new("/run/openrc").is_dir() {
-                eprintln!(
-                    "Note: {} sets {var} with shell syntax ({theirs}): using {} from \
-                     setup's environment; make sure the services get the same",
-                    file.display(),
-                    own.display()
-                );
-                continue;
-            }
+            // (compared as written, `$` and all: systemd's EnvironmentFile=
+            // expands nothing, so the units get exactly that; under OpenRC
+            // an expanding value is refused above)
             // (as the services resolve them: relative to the data directory)
             if corevpn_config::server::joined(&own, data_dir)
                 != corevpn_config::server::joined(Path::new(&theirs), data_dir)

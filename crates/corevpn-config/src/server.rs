@@ -274,10 +274,13 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
                     // which the shell reads as `/a/b`: kept as written, for
                     // the caller to refuse, never guessed)
                     // (likewise a double-quoted one the shell expands, e.g.
-                    // `"$BASE/ca.key"`)
-                    if tail.contains(['"', '\''])
-                        || (q == '"' && inner.contains(['$', '`', '\\']))
-                        || tail.contains(['$', '`', '\\'])
+                    // `"$BASE/ca.key"`, and any shell syntax joined, as for
+                    // an unquoted value, e.g. `"x";`, whose `;` ends it)
+                    if (q == '"' && inner.contains(['$', '`', '\\']))
+                        || tail.contains([
+                            '\\', ';', '&', '|', '<', '>', '(', ')', '$', '`', '"', '\'', '*', '?',
+                            '[',
+                        ])
                     {
                         value = Some(rest.to_string());
                         as_written = true;
@@ -2771,6 +2774,11 @@ mod tests {
             "COREVPN_CA_KEY=/x/*.key\n",
             "COREVPN_CA_KEY=/srv/ca\\ keys/ca.key\n",
             "COREVPN_CA_KEY=/x/ca.key;\n",
+            // (shell syntax joined to a quoted value, e.g. `;` ending it)
+            "COREVPN_CA_KEY=\"/x/ca.key\";\n",
+            "COREVPN_CA_KEY='/x/ca.key'&\n",
+            "COREVPN_CA_KEY=\"/x/ca\"*.key\n",
+            "COREVPN_CA_KEY='/x/ca.key'|cat\n",
         ] {
             let (value, as_written) = env_text_value_as_written(line, "COREVPN_CA_KEY", true);
             assert!(as_written, "{line}");

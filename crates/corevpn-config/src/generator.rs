@@ -593,12 +593,16 @@ fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
     // (the new text first, padded with blank lines to the old length, and
     // synced, before the file is cut to it: a write that fails, e.g. on a
     // full disk, never leaves it empty, as cutting it first would)
-    let old_len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
-    let mut padded = zeroize::Zeroizing::new(content.to_vec());
-    if padded.len() < old_len {
-        padded.resize(old_len, b'\n');
+    // (padded in bounded chunks: never a buffer the size of the old file)
+    let old_len = file.metadata()?.len();
+    file.write_all(content)?;
+    let mut left = old_len.saturating_sub(content.len() as u64);
+    let blank = [b'\n'; 8192];
+    while left > 0 {
+        let n = usize::try_from(left.min(blank.len() as u64)).unwrap_or(blank.len());
+        file.write_all(&blank[..n])?;
+        left -= n as u64;
     }
-    file.write_all(&padded)?;
     file.sync_all()?;
     file.set_len(content.len() as u64)?;
     file.sync_all()
@@ -1322,9 +1326,12 @@ mod tests {
     fn a_rewrite_in_place_leaves_exactly_the_new_text() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("client.ovpn");
+        // (one older text longer than a padding chunk too)
+        let long = "x".repeat(20_000);
         for (old, new) in [
             ("a much longer old config\n", "short\n"),
             ("old\n", "a longer new one\n"),
+            (long.as_str(), "short\n"),
         ] {
             std::fs::write(&path, old).unwrap();
             rewrite_in_place(&path, new.as_bytes(), 0o600).unwrap();
