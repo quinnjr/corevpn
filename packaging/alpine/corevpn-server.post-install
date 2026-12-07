@@ -46,7 +46,7 @@ Quick start:
 
 For ghost mode (zero logging), add --ghost flag or set:
   [logging]
-  connection_log_mode = "none"
+  connection_mode = "none"
 
 Documentation: https://quinnjr.github.io/corevpn/
 

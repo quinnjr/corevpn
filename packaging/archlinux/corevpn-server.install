@@ -41,7 +41,7 @@ post_install() {
     echo ""
     echo "For ghost mode (zero logging), add --ghost flag or set:"
     echo "  [logging]"
-    echo "  connection_log_mode = \"none\""
+    echo "  connection_mode = \"none\""
     echo ""
     echo "Documentation: https://quinnjr.github.io/corevpn/"
     echo ""
