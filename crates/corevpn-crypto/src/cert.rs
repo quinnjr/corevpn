@@ -691,7 +691,7 @@ pub fn check_ca_certificate(cert_pem: &str) -> Result<()> {
 /// Whether `a` and `b` are one name however their strings are encoded:
 /// the same attributes, by OID and decoded text (a PrintableString, an
 /// IA5String, a UTF8String or a BMPString), folded as OpenSSL compares
-/// names (case, and runs of blanks), RDN by RDN, each of as many
+/// names (ASCII case, and runs of ASCII blanks), RDN by RDN, each of as many
 /// attributes; any other value the same bytes
 fn same_name(a: &x509_cert::name::Name, b: &x509_cert::name::Name) -> bool {
     use x509_cert::der::{Tag, Tagged};
@@ -714,13 +714,14 @@ fn same_name(a: &x509_cert::name::Name, b: &x509_cert::name::Name) -> bool {
             _ => None,
         }
     };
-    // (folded as OpenSSL compares names: case, and blanks at the ends and
-    // repeated inside)
+    // (folded as OpenSSL compares names: ASCII case, and ASCII blanks at
+    // the ends and repeated inside; never other letters or spaces)
     let fold = |t: String| {
-        t.split_whitespace()
+        t.split(|c: char| c.is_ascii_whitespace())
+            .filter(|w| !w.is_empty())
             .collect::<Vec<_>>()
             .join(" ")
-            .to_lowercase()
+            .to_ascii_lowercase()
     };
     let text = |any: &x509_cert::der::Any| text(any).map(fold);
     let same = |x: &x509_cert::attr::AttributeTypeAndValue,
@@ -820,6 +821,15 @@ mod tests {
         assert!(same_name(
             &dn(&[(DnType::CommonName, "CoreVPN  CA ")]),
             &dn(&[(DnType::CommonName, "corevpn CA")])
+        ));
+        // (only ASCII: another letter's case, or a no-break space, never)
+        assert!(!same_name(
+            &dn(&[(DnType::CommonName, "\u{c4}rzte CA")]),
+            &dn(&[(DnType::CommonName, "\u{e4}rzte CA")])
+        ));
+        assert!(!same_name(
+            &dn(&[(DnType::CommonName, "a\u{a0}CA")]),
+            &dn(&[(DnType::CommonName, "a CA")])
         ));
         // (an RDN of one attribute twice, in two encodings: never one of
         // it once)
