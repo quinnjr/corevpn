@@ -267,6 +267,17 @@ fn only_the_shells_blanks_start_a_comment() {
         env_text_value("COREVPN_CA_KEY=/k/a #b\n", "COREVPN_CA_KEY", true).as_deref(),
         Some("/k/a")
     );
+    // (after a quoted value, or at its end, under either init system)
+    for openrc in [true, false] {
+        for text in [
+            "COREVPN_CA_KEY=\"/k/a\"\u{a0}#b\n",
+            "COREVPN_CA_KEY=/k/a\u{a0}\n",
+            "COREVPN_CA_KEY='/k/a'\u{2003}\n",
+        ] {
+            let (value, as_written) = env_text_value_as_written(text, "COREVPN_CA_KEY", openrc);
+            assert!(value.is_some() && as_written, "{text:?} {openrc}");
+        }
+    }
     // (nor does one start a word for a continued line's comment)
     assert_eq!(env_line_leaves_open("A=x\u{a0}#\\", None, true), Some('\\'));
 }
@@ -605,7 +616,9 @@ fn env_text_scan(text: &str, var: &str, openrc: bool) -> (Option<String>, bool, 
             }
             continue;
         }
-        let line = line.trim();
+        // (only the blanks the shell and systemd trim: another space, e.g.
+        // U+00A0, stays, part of the value)
+        let line = line.trim_matches([' ', '\t']);
         // (`export` and any blank, as a shell reads it)
         let line = line
             .strip_prefix("export")
@@ -623,6 +636,19 @@ fn env_text_scan(text: &str, var: &str, openrc: bool) -> (Option<String>, bool, 
         }) else {
             continue;
         };
+        // (another space than the shell's and systemd's blanks, e.g.
+        // U+00A0, is part of a word to both, which trimming or splitting
+        // here would not keep: kept as written, for the caller to refuse,
+        // wherever it is, quoted or not)
+        if rest
+            .chars()
+            .any(|c| c.is_whitespace() && !matches!(c, ' ' | '\t' | '\n' | '\r'))
+        {
+            value = Some(rest.trim_matches([' ', '\t', '\n', '\r']).to_string());
+            as_written = true;
+            at = Some(n + 1);
+            continue;
+        }
         // (under OpenRC a blank right after `=` ends an empty value, unless
         // a command follows: `VAR= cmd`, which may set VAR for cmd alone or,
         // e.g. `VAR= :`, for the shell too, is kept as written, for the

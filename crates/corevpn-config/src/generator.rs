@@ -607,18 +607,21 @@ fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
     // (the new text first, padded with blank lines to the old length, and
     // synced, before the file is cut to it: a write that fails, e.g. on a
     // full disk, never leaves it empty, as cutting it first would)
-    // (padded in bounded chunks: never a buffer the size of the old file)
-    let old_len = file.metadata()?.len();
     // (a write that fails partway, e.g. on a full disk, longer text or not
     // (copy-on-write filesystems need new blocks to overwrite), would leave
     // a mix of new and old: the old text is kept to put back, in a buffer
-    // wiped when dropped, as it may be a private key)
+    // wiped when dropped, as it may be a private key; padding is written
+    // in bounded chunks, never a second buffer)
+    // (with room for the file growing while read, e.g. appended to: the
+    // length padded to is what was read)
     let old = {
         use std::io::{Seek, SeekFrom};
-        let old = read_secret_bytes(file.try_clone()?, path, old_len)?;
+        let len = file.metadata()?.len();
+        let old = read_secret_bytes(file.try_clone()?, path, len.saturating_add(1 << 20))?;
         file.seek(SeekFrom::Start(0))?;
         old
     };
+    let old_len = old.len() as u64;
     let written = (|| -> std::io::Result<()> {
         #[cfg(test)]
         if FAIL_GROWING.get().is_some_and(|name| path.ends_with(name)) {
@@ -644,8 +647,10 @@ fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
 }
 
 /// Whether `path` is anywhere under `data_dir` (e.g. `keys/ca.key`): a
-/// CA key there never takes the directory's owner, the server's user
-fn in_data_dir(path: &Path, data_dir: &Path) -> bool {
+/// CA key there never takes the directory's owner, the server's user. By
+/// its names as written or resolved (links in its directory followed, its
+/// own name never), either way.
+pub fn in_data_dir(path: &Path, data_dir: &Path) -> bool {
     // (its directory resolved, `..` and links followed: never
     // `data/../elsewhere`; its own name never followed, so a link planted
     // at it, e.g. by the data directory's owner, is still in it)
@@ -694,15 +699,38 @@ fn lexical(path: &Path) -> std::path::PathBuf {
 fn check_key_dir_in_data_dir(key: &Path, data_dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
+        use crate::server::joined;
+        let Some(parent) = key.parent() else {
+            return Ok(());
+        };
+        // (the key's directory as written and resolved, below the data
+        // directory as written or resolved: a data directory that is a
+        // link, the key named through its target, is still checked)
+        let dirs = [lexical(parent), joined(parent, Path::new("."))];
+        let data_dirs = [lexical(data_dir), joined(data_dir, Path::new("."))];
+        for (dir, base) in dirs
+            .iter()
+            .flat_map(|dir| data_dirs.iter().map(move |base| (dir, base)))
+        {
+            if let Ok(below) = dir.strip_prefix(base) {
+                check_dirs_below(base, below, data_dir)?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (key, data_dir);
+    }
+    Ok(())
+}
+
+/// Refuses any of `below`'s directories, walked down from `base` (the data
+/// directory `data_dir`), that is a link or not the writer's
+#[cfg(unix)]
+fn check_dirs_below(base: &Path, below: &Path, data_dir: &Path) -> std::io::Result<()> {
+    {
         use std::os::unix::fs::MetadataExt;
-        let named_data_dir = lexical(data_dir);
-        let Some(dir) = key.parent().map(lexical) else {
-            return Ok(());
-        };
-        let Ok(below) = dir.strip_prefix(&named_data_dir) else {
-            return Ok(());
-        };
-        let mut at = named_data_dir.clone();
+        let mut at = base.to_path_buf();
         for component in below.components() {
             at.push(component);
             // (not there yet: made, the writer's, before the key is written)
@@ -722,10 +750,6 @@ fn check_key_dir_in_data_dir(key: &Path, data_dir: &Path) -> std::io::Result<()>
                 )));
             }
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (key, data_dir);
     }
     Ok(())
 }
@@ -1430,7 +1454,8 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// through a link), without changing it
 fn can_rewrite(path: &Path) -> bool {
     let mut options = std::fs::OpenOptions::new();
-    options.write(true);
+    // (read too, as rewrite_in_place opens it, to keep the old text)
+    options.read(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1460,6 +1485,22 @@ fn can_rewrite(path: &Path) -> bool {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_this_user_cannot_read_is_not_rewritten_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            // (root reads it whatever its mode)
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "old = 1\n").unwrap();
+        assert!(can_rewrite(&path));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        assert!(!can_rewrite(&path));
+    }
 
     #[test]
     fn a_rewrite_in_place_that_fails_partway_leaves_the_old_text() {
@@ -2154,6 +2195,14 @@ mod tests {
             assert!(check_key_dir_in_data_dir(&data.join("keys").join("ca.key"), &data).is_ok());
             assert!(check_key_dir_in_data_dir(&data.join("ca.key"), &data).is_ok());
             assert!(check_key_dir_in_data_dir(&mine.join("ca.key"), &data).is_ok());
+            // (a data directory that is a link, the key named through its
+            // target, a link in it leading out: refused too)
+            let linked_data = dir.path().join("data-link");
+            std::os::unix::fs::symlink(&data, &linked_data).unwrap();
+            assert!(
+                check_key_dir_in_data_dir(&data.join("linked").join("ca.key"), &linked_data)
+                    .is_err()
+            );
         }
     }
 

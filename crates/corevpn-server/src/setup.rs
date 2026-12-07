@@ -36,23 +36,12 @@ fn key_is_list(key: &Path, list: &Path) -> bool {
     corevpn_config::server::same_place(key, list) || corevpn_config::server::same_place(key, &lock)
 }
 
-/// Whether `key` is in `data_dir`, both resolved (a relative or linked
-/// spelling of either, or `..`, as the kernel opens them)
+/// Whether `key` is in `data_dir`, by any spelling (relative, linked, or
+/// `..`, as the kernel opens them), or by its names through a link in it
+/// that leads out (as the library keeps such a key from the directory's
+/// owner and refuses its directory)
 fn key_in_data_dir(key: &Path, data_dir: &Path) -> bool {
-    // (its directory resolved, never its own name: a link planted at it is
-    // still in the data directory)
-    use corevpn_config::server::joined;
-    let (Some(dir), Some(name)) = (key.parent(), key.file_name()) else {
-        return false;
-    };
-    let dir = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
-    joined(dir, Path::new("."))
-        .join(name)
-        .starts_with(joined(data_dir, Path::new(".")))
+    corevpn_config::generator::in_data_dir(key, data_dir)
 }
 
 /// Refuses a revocation list whose directory (other than the data
@@ -107,7 +96,7 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
         files.push(staged_config_of(config));
         files.push(config.parent().unwrap_or(config_dir).join("environment"));
         // (and every file its services read, a systemd drop-in's included)
-        for env in services_of(config)? {
+        for (_, env) in services_of(config)? {
             files.extend(env.files);
         }
     }
@@ -718,44 +707,51 @@ fn openrc_service_environment(
     Ok(None)
 }
 
-/// The environments of `config`'s services (its server's, then its web
-/// UI's where that differs), as their init system gives them; where none
-/// runs it here, the environment file beside it, as the packaged units
-/// read it
-fn services_of(config: &Path) -> Result<Vec<ServiceEnvironment>> {
-    let mut found: Vec<ServiceEnvironment> = Vec::new();
+/// The environments of `config`'s services, each with its role (its
+/// server's, then its web UI's where that differs), as their init system
+/// gives them; where none runs it here, the environment file beside it, as
+/// the packaged units read it
+fn services_of(config: &Path) -> Result<Vec<(Role, ServiceEnvironment)>> {
+    let mut found: Vec<(Role, ServiceEnvironment)> = Vec::new();
     for role in [Role::Server, Role::Web] {
         if let Some(env) = service_environment(config, role)? {
-            if !found.contains(&env) {
-                found.push(env);
+            if !found.iter().any(|(_, e)| *e == env) {
+                found.push((role, env));
             }
         }
     }
     if found.is_empty() {
-        found.push(ServiceEnvironment {
-            files: vec![
-                config
-                    .parent()
-                    .unwrap_or(Path::new("/"))
-                    .join("environment"),
-            ],
-            last_wins: false,
-            settings: Vec::new(),
-        });
+        found.push((
+            Role::Server,
+            ServiceEnvironment {
+                files: vec![
+                    config
+                        .parent()
+                        .unwrap_or(Path::new("/"))
+                        .join("environment"),
+                ],
+                last_wins: false,
+                settings: Vec::new(),
+            },
+        ));
     }
     Ok(found)
 }
 
-/// What `services` give `var`, each as (where from, value): an empty value
-/// (systemd's `VAR=`) is the config's place, as unset; one that cannot be
-/// read is an error, never guessed
+/// What `services` give `var`, each as (where from, value): the CA key
+/// only the web UI's, where it has its own environment (it alone issues
+/// certificates, as `client` takes it), the revocation list every
+/// service's. An empty value (systemd's `VAR=`) is the config's place, as
+/// unset; one that cannot be read is an error, never guessed.
 fn services_values(
-    services: &[ServiceEnvironment],
+    services: &[(Role, ServiceEnvironment)],
     var: &str,
 ) -> Result<Vec<Option<(String, String)>>> {
+    let web_only = var == "COREVPN_CA_KEY" && services.iter().any(|(role, _)| *role == Role::Web);
     services
         .iter()
-        .map(|env| match env.value(var)? {
+        .filter(|(role, _)| !web_only || *role == Role::Web)
+        .map(|(_, env)| match env.value(var)? {
             ServiceValue::Set { from, value } if !value.is_empty() => Ok(Some((from, value))),
             ServiceValue::Unreadable { file } => anyhow::bail!(
                 "Cannot tell what {} sets {var} to for the services: fix that (or \
@@ -947,7 +943,7 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
 fn new_pki_locations_with(
     config_dir: &Path,
     data_dir: &Path,
-    services: &[ServiceEnvironment],
+    services: &[(Role, ServiceEnvironment)],
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<PkiLocations> {
     let config_path = config_dir.join("config.toml");
@@ -1741,6 +1737,15 @@ mod tests {
             Path::new("/srv/ca/ca.key"),
             Path::new("data")
         ));
+        // (through a link in it leading out: still in it)
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            std::fs::create_dir(&data).unwrap();
+            std::os::unix::fs::symlink(dir.path(), data.join("out")).unwrap();
+            assert!(key_in_data_dir(&data.join("out/ca.key"), &data));
+        }
     }
 
     #[test]
@@ -2230,11 +2235,25 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         let key = ca_dir.join("ca.key").display().to_string();
-        let services = vec![ServiceEnvironment {
-            files: Vec::new(),
-            last_wins: true,
-            settings: vec![("COREVPN_CA_KEY".to_string(), key.clone())],
-        }];
+        // (on the web UI's unit alone: the server's sets nothing)
+        let services = vec![
+            (
+                Role::Server,
+                ServiceEnvironment {
+                    files: Vec::new(),
+                    last_wins: true,
+                    settings: Vec::new(),
+                },
+            ),
+            (
+                Role::Web,
+                ServiceEnvironment {
+                    files: Vec::new(),
+                    last_wins: true,
+                    settings: vec![("COREVPN_CA_KEY".to_string(), key.clone())],
+                },
+            ),
+        ];
         let none = |_: &str| None;
         let err = new_pki_locations_with(&config_dir, &data_dir, &services, &none)
             .unwrap_err()

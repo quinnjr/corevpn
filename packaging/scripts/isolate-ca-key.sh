@@ -2566,6 +2566,53 @@ isolate() {
     web_can_use "${new_key}" key
 }
 
+# unit_env_clear UNIT ENV_FILE: whether loaded systemd UNIT sets the CA
+# key or revocation list nowhere but ENV_FILE (never in an Environment=
+# setting, or another EnvironmentFile=, e.g. a drop-in's, which setup and
+# the tools follow but this helper does not); else it is named and nothing
+# is done, never a key or list moved where the service does not look
+unit_env_clear() {
+    if [ "$(systemctl show -p LoadState --value "$1" 2>/dev/null)" != loaded ]; then
+        return 0
+    fi
+    uec_settings="$(systemctl show -p Environment --value "$1" 2>/dev/null)"
+    for uec_var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
+        case " ${uec_settings}" in
+            *" ${uec_var}="* | *" \"${uec_var}="*)
+                warn "$1 sets ${uec_var} in an Environment= setting (e.g. a drop-in's)," \
+                     "which $0 does not follow: nothing was changed; set it in $2" \
+                     "instead and run $0 again"
+                return 1
+                ;;
+        esac
+    done
+    # (one file a line, e.g. `/etc/corevpn/environment (ignore_errors=yes)`;
+    # split at newlines only, never expanded)
+    uec_ifs="${IFS}"
+    IFS='
+'
+    set -f
+    for uec_line in $(systemctl show -p EnvironmentFiles --value "$1" 2>/dev/null); do
+        uec_file="${uec_line% (ignore_errors=*}"
+        if [ "${uec_file}" = "$2" ] || [ ! -f "${uec_file}" ]; then
+            continue
+        fi
+        for uec_var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
+            if grep -Eq "^[[:space:]]*(export[[:space:]]+)?${uec_var}[[:space:]]*=" \
+                "${uec_file}"; then
+                set +f
+                IFS="${uec_ifs}"
+                warn "$1 sets ${uec_var} in ${uec_file}, which $0 does not follow:" \
+                     "nothing was changed; set it in $2 instead and run $0 again"
+                return 1
+            fi
+        done
+    done
+    set +f
+    IFS="${uec_ifs}"
+    return 0
+}
+
 # Whether every environment file a CoreVPN service reads is one setup
 # reads as the services do: the one beside each config (its CA key and
 # revocation list kept as written, e.g. text after a closing quote, or
@@ -2634,6 +2681,24 @@ env_files_clear() {
     done
     set +f
     IFS="${efc_ifs}"
+    # (under systemd, nor anywhere else a unit reads, e.g. a drop-in's
+    # Environment=: see unit_env_clear)
+    if [ "${efc_status}" = 0 ] && [ -d /run/systemd/system ] && [ ! -d /run/openrc ]; then
+        for efc_config in /etc/corevpn/config.toml /etc/corevpn/*/config.toml; do
+            if [ ! -f "${efc_config}" ]; then
+                continue
+            fi
+            efc_env="$(dirname "${efc_config}")/environment"
+            if [ "${efc_config}" = /etc/corevpn/config.toml ]; then
+                unit_env_clear corevpn-server.service "${efc_env}" || efc_status=1
+                unit_env_clear corevpn-web.service "${efc_env}" || efc_status=1
+            else
+                efc_name="$(basename "$(dirname "${efc_config}")")"
+                unit_env_clear "corevpn-server@${efc_name}.service" "${efc_env}" \
+                    || efc_status=1
+            fi
+        done
+    fi
     return "${efc_status}"
 }
 
