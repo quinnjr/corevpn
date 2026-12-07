@@ -131,6 +131,22 @@ impl RevocationList {
         }
     }
 
+    /// In a sticky directory with no list yet, the first writer owns it for
+    /// good: root (e.g. `corevpn-server revoke`) would shut the web UI out
+    /// of it, so it leaves the first list to the web UI's user
+    #[cfg(unix)]
+    fn root_first_in_sticky(path: &Path, sticky: bool, no_list: bool) -> Result<()> {
+        if sticky && no_list && nix::unistd::geteuid().is_root() {
+            return Err(ConfigError::ValidationError(format!(
+                "{} is in a sticky directory and does not exist yet: whoever writes \
+                 it first owns it there, so root does not; revoke from the web UI \
+                 (or as its user) first",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
     fn lock_until(
         path: &Path,
         timeout: std::time::Duration,
@@ -158,19 +174,10 @@ impl RevocationList {
                     let list = std::fs::symlink_metadata(path)
                         .ok()
                         .filter(|l| l.file_type().is_file());
-                    // (in a sticky directory with no list yet, the first
-                    // writer owns both for good: root, e.g. `corevpn-server
-                    // revoke`, would shut the web UI out of them, so it
-                    // leaves the first list to the web UI's user)
-                    if sticky && list.is_none() && nix::unistd::geteuid().is_root() {
+                    if let Err(e) = Self::root_first_in_sticky(path, sticky, list.is_none()) {
                         drop(created);
                         let _ = std::fs::remove_file(&lock_path);
-                        return Err(ConfigError::ValidationError(format!(
-                            "{} is in a sticky directory and does not exist yet: \
-                             whoever writes it first owns it there, so root does \
-                             not; revoke from the web UI (or as its user) first",
-                            path.display()
-                        )));
+                        return Err(e);
                     }
                     let owner = if sticky { list } else { meta };
                     if let Some(owner) = owner {
@@ -185,6 +192,19 @@ impl RevocationList {
                 created
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // (a lock the web UI left, issuing, with no list beside it
+                // yet: root still writes no first list)
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let dir = lock_path
+                        .parent()
+                        .filter(|d| !d.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."));
+                    let sticky = std::fs::metadata(dir).is_ok_and(|d| d.mode() & 0o1000 != 0);
+                    let none = !std::fs::symlink_metadata(path).is_ok_and(|l| l.is_file());
+                    Self::root_first_in_sticky(path, sticky, none)?;
+                }
                 let mut options = std::fs::OpenOptions::new();
                 options.write(true);
                 // Never through a symlink: root (e.g. `corevpn-server revoke`)
@@ -450,8 +470,16 @@ mod tests {
         if nix::unistd::geteuid().is_root() {
             assert!(result.is_err());
             assert!(!path.with_extension("json.lock").exists());
+            // (also with a lock the web UI left, issuing, and no list)
+            std::fs::write(path.with_extension("json.lock"), "").unwrap();
+            assert!(RevocationList::lock_within(&path, std::time::Duration::from_secs(1)).is_err());
         } else {
             assert!(result.is_ok(), "anyone else makes it, as its own");
+            drop(result);
+            assert!(
+                RevocationList::lock_within(&path, std::time::Duration::from_secs(1)).is_ok(),
+                "and takes it again"
+            );
         }
     }
 
