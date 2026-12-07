@@ -152,6 +152,18 @@ impl RevocationList {
                 lock_path.display()
             )));
         }
+        // (one name only: root chmods and chowns it below, never another
+        // file a hard link planted at the lock's name leads to)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if lock.metadata()?.nlink() != 1 {
+                return Err(ConfigError::ValidationError(format!(
+                    "{} has other names (hard links): remove it, and it is made afresh",
+                    lock_path.display()
+                )));
+            }
+        }
         #[cfg(unix)]
         {
             // Group-shared, never world-accessible (also tightens a lock
@@ -174,7 +186,6 @@ impl RevocationList {
             // to another file planted here)
             use std::os::unix::fs::MetadataExt as _;
             if let (Ok(now), Ok(owner)) = (lock.metadata(), std::fs::metadata(dir))
-                && now.nlink() == 1
                 && (now.uid(), now.gid()) != (owner.uid(), owner.gid())
             {
                 let _ = std::os::unix::fs::fchown(&lock, Some(owner.uid()), Some(owner.gid()));
@@ -371,6 +382,17 @@ fn in_process_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_with_other_names_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        let other = dir.path().join("other");
+        std::fs::write(&other, "").unwrap();
+        std::fs::hard_link(&other, path.with_extension("json.lock")).unwrap();
+        assert!(RevocationList::update(&path, |list| list.revoke("alice")).is_err());
+    }
 
     #[test]
     fn a_repeated_name_counts_at_its_highest_generation() {

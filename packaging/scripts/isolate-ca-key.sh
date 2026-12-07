@@ -977,7 +977,7 @@ mark_restart() {
     mr_now="$(date -u +%s%6N 2>/dev/null)"
     case "${mr_now}" in
         # (a date without %N: to the second, compared as such below)
-        "" | *[!0-9]*) mr_now="$(date -u +%s)000000" ;;
+        "" | *[!0-9]*) mr_now="$(date -u +%s)" ;;
     esac
     printf '%s\n' "${mr_now}" > /run/corevpn-restart-mark 2>/dev/null || true
 }
@@ -1011,7 +1011,6 @@ restarted_since() {
         # the mark's own second counting as after it)
         rs_when="$(TZ=UTC systemctl show -p ActiveEnterTimestamp --value "$1" 2>/dev/null)"
         rs_at="$(TZ=UTC date -d "${rs_when}" +%s 2>/dev/null)"
-        rs_mark="${rs_mark%??????}"
     fi
     [ -n "${rs_when}" ] || return 1
     for rs_n in "${rs_mark}" "${rs_at}"; do
@@ -1019,8 +1018,17 @@ restarted_since() {
             "" | *[!0-9]*) return 1 ;;
         esac
     done
-    if [ "${#rs_at}" -lt 12 ]; then
-        [ "${rs_at}" -ge "${rs_mark}" ]
+    # (either only to the second: both compared in seconds; a start in the
+    # mark's own second may be before it, so it is restarted: a second
+    # restart costs less than a unit left running its old self)
+    if [ "${#rs_at}" -lt 12 ] || [ "${#rs_mark}" -lt 12 ]; then
+        if [ "${#rs_at}" -ge 12 ]; then
+            rs_at="${rs_at%??????}"
+        fi
+        if [ "${#rs_mark}" -ge 12 ]; then
+            rs_mark="${rs_mark%??????}"
+        fi
+        [ "${rs_at}" -gt "${rs_mark}" ]
     else
         [ "${rs_at}" -gt "${rs_mark}" ]
     fi
@@ -1638,8 +1646,12 @@ isolate() {
     # never chowned here: the server's user could have put a hard link to
     # any root file at that name)
     # (compared by uid: COREVPN_USER may be a name or a number)
+    # (never as root, for a server a drop-in runs as root: chgrp would
+    # follow whatever the name leads to by then; such a server shares its
+    # ta.key itself as it starts, through one descriptor)
     run_as="$(server_user_of "${config}")"
-    if [ -f "${data_dir}/ta.key" ] && [ ! -L "${data_dir}/ta.key" ] \
+    if [ "$(uid_of "${run_as}")" != 0 ] \
+        && [ -f "${data_dir}/ta.key" ] && [ ! -L "${data_dir}/ta.key" ] \
         && [ "$(stat -c %u "${data_dir}/ta.key")" = "$(uid_of "${run_as}")" ]; then
         as_user "${run_as}" 'chgrp "$1" "$0" && chmod g+r "$0"' \
             "${data_dir}/ta.key" "${GROUP}" \
