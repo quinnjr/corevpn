@@ -173,13 +173,21 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
 /// container image alike): `revoke` and `client` would act on files the
 /// servers never read. Setup writes it absolute.
 pub fn check_data_dir_is_clear(config: &corevpn_config::ServerConfig) -> Result<()> {
+    data_dir_clear_with(&config.server.data_dir, std::env::current_dir)
+}
+
+/// [`check_data_dir_is_clear`], with the current directory read by `cwd`
+fn data_dir_clear_with(
+    data_dir: &Path,
+    cwd: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<()> {
     // (an absolute one names one place from anywhere: the current
     // directory, which may be gone, is never read for it)
-    if config.server.data_dir.is_absolute() {
+    if data_dir.is_absolute() {
         return Ok(());
     }
-    let cwd = std::env::current_dir().context("Failed to read the current directory")?;
-    data_dir_clear_from(&config.server.data_dir, &cwd)
+    let cwd = cwd().context("Failed to read the current directory")?;
+    data_dir_clear_from(data_dir, &cwd)
 }
 
 fn data_dir_clear_from(data_dir: &Path, cwd: &Path) -> Result<()> {
@@ -2559,21 +2567,13 @@ mod tests {
 
     #[test]
     fn an_absolute_data_dir_never_reads_the_current_directory() {
-        // (one that is gone: an absolute data_dir goes on, a relative one
-        // is refused, as where it names cannot be told)
-        let dir = tempfile::tempdir().unwrap();
-        let gone = dir.path().join("gone");
-        std::fs::create_dir(&gone).unwrap();
-        std::env::set_current_dir(&gone).unwrap();
-        std::fs::remove_dir(&gone).unwrap();
-        let mut config = corevpn_config::ServerConfig::default_config("vpn.example.com");
-        config.server.data_dir = PathBuf::from("/var/lib/corevpn");
-        let absolute = check_data_dir_is_clear(&config);
-        config.server.data_dir = PathBuf::from("var/lib/corevpn");
-        let relative = check_data_dir_is_clear(&config);
-        std::env::set_current_dir(dir.path()).unwrap();
-        absolute.unwrap();
-        assert!(relative.is_err());
+        // (one that is gone, read never for an absolute data_dir, and for
+        // a relative one refused, as where it names cannot be told; never
+        // the process's own, which other tests share)
+        let gone = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        data_dir_clear_with(Path::new("/var/lib/corevpn"), gone).unwrap();
+        assert!(data_dir_clear_with(Path::new("var/lib/corevpn"), gone).is_err());
+        data_dir_clear_with(Path::new("var/lib/corevpn"), || Ok(PathBuf::from("/"))).unwrap();
     }
 
     #[test]

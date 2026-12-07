@@ -1202,7 +1202,13 @@ corevpn-web.service"
             && systemctl mask --runtime "${unit}" >/dev/null 2>&1; then
             printf '%s\n' "${unit}" >> "${HOLD}.masked"
             # (a unit file in /etc/systemd/system outranks the mask in /run)
-            if [ "$(systemctl show -p LoadState --value "${unit}" 2>/dev/null)" != masked ]; then
+            if [ "$(systemctl show -p LoadState --value "${unit}" 2>/dev/null)" != masked ] \
+                && [ "${unit}" = corevpn-web.service ] && [ -f "${ENV_REFUSED}" ]; then
+                warn "${unit} could not be kept from restarting (a copy of its unit" \
+                     "file in /etc/systemd/system outranks the mask in /run): the upgrade" \
+                     "may restart it as its new user, which can neither issue nor revoke" \
+                     "until the environment file refused above is fixed and $0 run again"
+            elif [ "$(systemctl show -p LoadState --value "${unit}" 2>/dev/null)" != masked ]; then
                 warn "${unit} could not be kept from restarting (a copy of its unit" \
                      "file in /etc/systemd/system outranks the mask): the upgrade" \
                      "may restart it, and it will not start until what was named above" \

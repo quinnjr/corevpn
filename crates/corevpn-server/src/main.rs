@@ -230,7 +230,12 @@ fn ca_certificate_problem(path: &std::path::Path, key: &std::path::Path) -> Opti
     let text = match corevpn_config::generator::read_regular_file(path, 1 << 20) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if std::fs::symlink_metadata(key).is_err() {
+            // (none: the CA key's check says so; one it cannot look at,
+            // e.g. in a directory this user cannot search, may well be
+            // there, so the missing certificate is said too)
+            if std::fs::symlink_metadata(key)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
                 return None;
             }
             return Some(format!(
@@ -672,6 +677,19 @@ mod tests {
         std::fs::write(&key, "k").unwrap();
         let said = problem(&path).unwrap();
         assert!(said.contains("No CA certificate"), "{said}");
+        // (a CA key that cannot be looked at: said too)
+        std::fs::remove_file(&key).unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unseen = super::ca_certificate_problem(&path, &blocked.join("ca.key"));
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // (root looks anyway: there it is missing)
+        if !nix::unistd::geteuid().is_root() {
+            assert!(unseen.is_some_and(|s| s.contains("No CA certificate")));
+        }
+        std::fs::write(&key, "k").unwrap();
         let ca = corevpn_crypto::CertificateAuthority::new("CA", "Org", 30).unwrap();
         std::fs::write(&path, ca.certificate_pem()).unwrap();
         assert_eq!(problem(&path), None);
