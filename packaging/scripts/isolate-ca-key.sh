@@ -1598,6 +1598,14 @@ restart_running() {
             rm -f /run/corevpn-restart-mark
         fi
     elif command -v rc-service >/dev/null 2>&1; then
+        # (a file the services source that setup and this helper refuse:
+        # nothing was checked or changed, so nothing is restarted, whatever
+        # the hold list says, e.g. one from an earlier run)
+        if ! openrc_files_clear; then
+            warn "no CoreVPN service was restarted: fix the files named above," \
+                 "run $0, then restart the services"
+            return 0
+        fi
         # (restarting the main server restarts the web UI, which needs it,
         # with it: never a second time)
         rr_main=""
@@ -2538,15 +2546,6 @@ isolate() {
 
 # (the service controls need neither root below: one failing to be made
 # must not keep a held server masked, or the web UI on its old unit)
-case "${1:-}" in
-    --restart-running) restart_running "${2:-}"; exit 0 ;;
-    --mark-restart) mark_restart; exit 0 ;;
-    --start-paused-web) start_paused_web; exit 0 ;;
-    --mask-held) mask_held; exit 0 ;;
-    --start-enabled) start_enabled; exit 0 ;;
-    --unmask-held) unmask_held; exit 0 ;;
-esac
-
 # Under OpenRC, whether every file the services source is in the plain
 # form setup reads (see env_value), giving the values it reads as the
 # services do: else each is named, by its line's number, never its text,
@@ -2580,7 +2579,27 @@ openrc_files_clear() {
     return "${ofc_status}"
 }
 
-openrc_files_clear || exit 1
+case "${1:-}" in
+    --restart-running) restart_running "${2:-}"; exit 0 ;;
+    --mark-restart) mark_restart; exit 0 ;;
+    --start-paused-web) start_paused_web; exit 0 ;;
+    --mask-held) mask_held; exit 0 ;;
+    --start-enabled) start_enabled; exit 0 ;;
+    --unmask-held) unmask_held; exit 0 ;;
+esac
+
+# (nothing is changed, and no server restarted after this, none having
+# been checked)
+if ! openrc_files_clear; then
+    rm -f "${HOLD}"
+    printf '%s\n' corevpn-server.service >> "${HOLD}"
+    for config in /etc/corevpn/*/config.toml; do
+        if [ -f "${config}" ]; then
+            unit_of "${config}" >> "${HOLD}"
+        fi
+    done
+    exit 1
+fi
 
 # The roots, in /var/lib (root's): created and owned by root's hand.
 # Everything inside them is done as the web UI's user.
