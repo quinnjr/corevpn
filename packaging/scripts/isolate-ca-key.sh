@@ -231,6 +231,11 @@ env_value() {
                     kept = 1
                     next
                 }
+                # (a quote not closed on its line: the value goes on past
+                # it; kept as written, as setup keeps it)
+                last = v
+                kept = 1
+                next
             }
             if (openrc == 1 && v !~ /^["\047]/) {
                 sub(/[ \t\r\f\v]+#.*$/, "", v)

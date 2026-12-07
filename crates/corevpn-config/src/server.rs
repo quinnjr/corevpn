@@ -301,6 +301,12 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
                 as_written = true;
                 continue;
             }
+            // (a quote not closed on its line: the value goes on past it,
+            // to the shell and systemd alike; kept as written, never read
+            // as a path starting with the quote)
+            value = Some(rest.to_string());
+            as_written = true;
+            continue;
         }
         // (under OpenRC the services source the file: a blank and `#` end
         // an unquoted value there)
@@ -2788,6 +2794,20 @@ mod tests {
             env_text_value_as_written("COREVPN_CA_KEY=/x/ca.key\n", "COREVPN_CA_KEY", true);
         assert!(!as_written);
         assert_eq!(value.as_deref(), Some("/x/ca.key"));
+    }
+
+    #[test]
+    fn a_quote_not_closed_on_its_line_is_refused_not_guessed() {
+        for openrc in [true, false] {
+            for text in [
+                "COREVPN_CA_KEY=\"/srv/ca/ca.key\n\"\n",
+                "COREVPN_CA_KEY='/srv/ca/ca.key\n",
+            ] {
+                let (value, as_written) = env_text_value_as_written(text, "COREVPN_CA_KEY", openrc);
+                assert!(as_written, "{text:?} (openrc: {openrc})");
+                assert!(value.is_some());
+            }
+        }
     }
 
     #[test]

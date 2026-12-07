@@ -146,8 +146,12 @@ start_pre() {
     # (the password from the config's environment file, else the main one,
     # where systemd's unit reads it)
     if [ -z "${COREVPN_ADMIN_PASSWORD}" ]; then
+        # (its password alone, read in a subshell: never its other
+        # settings, e.g. an `export` line, or a variable of this script)
         if [ -f "${env_file}" ]; then
-            . "${env_file}"
+            COREVPN_ADMIN_PASSWORD="$(unset COREVPN_ADMIN_PASSWORD
+                . "${env_file}"
+                printf '%s' "${COREVPN_ADMIN_PASSWORD:-}")"
         fi
         # (a copy's fallback to the main file: its password alone, never
         # the main config's other settings)
