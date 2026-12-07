@@ -1227,10 +1227,16 @@ restart_running() {
         # old_processes there)
         for rr_prog in corevpn-server corevpn-web; do
             if [ -f "/run/corevpn/${rr_prog}.pid" ] && [ ! -L "/run/corevpn/${rr_prog}.pid" ] \
-                && [ "$(stat -c %u "/run/corevpn/${rr_prog}.pid" 2>/dev/null)" = 0 ]; then
+                && [ "$(stat -c %u "/run/corevpn/${rr_prog}.pid" 2>/dev/null)" = 0 ] \
+                && [ ! -e "/run/corevpn-old-${rr_prog}" ]; then
                 : > "/run/corevpn-old-${rr_prog}"
             fi
         done
+        # (a held one left running, as an older script started it, names
+        # its process in its new pidfile: never taken for another service's)
+        if [ -f "${HOLD}" ] && grep -qxF corevpn-server.service "${HOLD}"; then
+            rc-service corevpn-server claim >/dev/null 2>&1 9>&- || true
+        fi
         if ! { [ -f "${HOLD}" ] && grep -qxF corevpn-server.service "${HOLD}"; } \
             && rc-service corevpn-server status >/dev/null 2>&1 9>&-; then
             if rc-service corevpn-server restart >/dev/null 2>&1 9>&-; then
@@ -1289,6 +1295,7 @@ restart_running() {
                     ;;
             esac
             if [ -f "${HOLD}" ] && grep -qxF "$(unit_of "${conf}")" "${HOLD}"; then
+                rc-service "${svc}" claim >/dev/null 2>&1 9>&- || true
                 continue
             fi
             if rc-service "${svc}" status >/dev/null 2>&1 9>&-; then

@@ -1737,21 +1737,39 @@ impl ServerConfig {
         // run; once one was read, none is an error below)
         let key = self.client_ta_key_now()?;
         let mut seen = ta_keys_seen().lock().unwrap_or_else(|e| e.into_inner());
-        if key.is_some() {
-            // (a key that appeared after this process found none: a VPN
-            // server started meanwhile runs without it until restarted, and
-            // its clients' configs would carry it; said once, as this cannot
-            // tell whether the server was restarted since)
-            if seen.remove(&Self::none_seen(&path)) {
-                tracing::warn!(
-                    "{} appeared after the web UI found no tls-auth key: configs \
-                     now carry it, so restart a VPN server started without it",
-                    path.display()
-                );
+        if let Some(key) = &key {
+            use sha2::Digest as _;
+            let digest: [u8; 32] = sha2::Sha256::digest(key.as_bytes()).into();
+            match seen.get(&path) {
+                // (another key than the one read earlier, e.g. setup run
+                // again: the running server still uses the one it started
+                // with, so its clients could not connect with this one)
+                Some(Some(earlier)) if *earlier != digest => {
+                    return Err(std::io::Error::other(format!(
+                        "{} holds another tls-auth key than it did earlier: the running \
+                         VPN server still uses the key it started with, so no config is \
+                         issued with this one. Restart the VPN server and then the web UI",
+                        path.display()
+                    )));
+                }
+                // (a key that appeared after this process found none: a VPN
+                // server started meanwhile runs without it until restarted,
+                // and its clients' configs would carry it; said once, as
+                // this cannot tell whether the server was restarted since)
+                Some(None) => {
+                    tracing::warn!(
+                        "{} appeared after the web UI found no tls-auth key: configs \
+                         now carry it, so restart a VPN server started without it",
+                        path.display()
+                    );
+                }
+                _ => {}
             }
-            seen.insert(path);
-        } else if self.security.tls_auth && !seen.contains(&path) {
-            seen.insert(Self::none_seen(&path));
+            seen.insert(path, Some(digest));
+        } else if self.security.tls_auth && !seen.contains_key(&path) {
+            seen.insert(path, None);
+        } else if self.security.tls_auth && matches!(seen.get(&path), Some(None)) {
+            // (still none, as found first)
         } else if self.security.tls_auth {
             return Err(std::io::Error::other(format!(
                 "{} was a tls-auth key earlier and is none now: the running VPN \
@@ -1762,14 +1780,6 @@ impl ServerConfig {
             )));
         }
         Ok(key)
-    }
-
-    /// The key `ta_keys_seen` holds for a tls-auth key file found missing
-    /// or unusable (never a file name: a NUL cannot be in one)
-    fn none_seen(path: &Path) -> PathBuf {
-        let mut name = path.as_os_str().to_os_string();
-        name.push("\0none");
-        PathBuf::from(name)
     }
 
     fn client_ta_key_now(&self) -> std::io::Result<Option<String>> {
@@ -2178,10 +2188,12 @@ impl ServerConfig {
     }
 }
 
-/// The tls-auth key files `client_ta_key` has read a key from
-fn ta_keys_seen() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
-        std::sync::OnceLock::new();
+/// The tls-auth key files `client_ta_key` has read: the SHA-256 of the key
+/// read from each, or `None` for one found with no key first
+type TaKeysSeen = std::collections::HashMap<PathBuf, Option<[u8; 32]>>;
+
+fn ta_keys_seen() -> &'static std::sync::Mutex<TaKeysSeen> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<TaKeysSeen>> = std::sync::OnceLock::new();
     SEEN.get_or_init(Default::default)
 }
 
@@ -2732,12 +2744,28 @@ mod tests {
         assert!(config.client_ta_key().unwrap().is_none());
         let key =
             corevpn_crypto::cert::format_static_key(&corevpn_crypto::cert::generate_static_key());
-        let none = ServerConfig::none_seen(&config.ta_key_path());
-        assert!(ta_keys_seen().lock().unwrap().contains(&none));
-        std::fs::write(config.ta_key_path(), key).unwrap();
+        let seen = |config: &ServerConfig| {
+            ta_keys_seen()
+                .lock()
+                .unwrap()
+                .get(&config.ta_key_path())
+                .copied()
+        };
+        assert_eq!(seen(&config), Some(None));
+        std::fs::write(config.ta_key_path(), &key).unwrap();
         // (appeared since: issued with it, and said once)
         assert!(config.client_ta_key().unwrap().is_some());
-        assert!(!ta_keys_seen().lock().unwrap().contains(&none));
+        assert!(matches!(seen(&config), Some(Some(_))));
+        assert!(
+            config.client_ta_key().unwrap().is_some(),
+            "the same key again"
+        );
+        // (another key since: the server still uses the first)
+        let other =
+            corevpn_crypto::cert::format_static_key(&corevpn_crypto::cert::generate_static_key());
+        std::fs::write(config.ta_key_path(), other).unwrap();
+        assert!(config.client_ta_key().is_err());
+        std::fs::write(config.ta_key_path(), &key).unwrap();
         // (gone, or emptied, since: the server still uses it)
         std::fs::write(config.ta_key_path(), "").unwrap();
         assert!(config.client_ta_key().is_err());

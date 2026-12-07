@@ -4,6 +4,11 @@
 name="CoreVPN Server"
 description="Secure OpenVPN-compatible VPN server"
 
+# (claim: names the running process in this service's own pidfile, as
+# after an upgrade from older scripts, whose one shared pidfile could not)
+extra_started_commands="claim"
+description_claim="Record the running process in this service's own pidfile"
+
 command="/usr/bin/corevpn-server"
 command_args="run --config ${COREVPN_CONFIG:-/etc/corevpn/config.toml}"
 # (group corevpn always: ta.key is shared with it, and the revocation
@@ -165,7 +170,7 @@ old_processes() {
     opr_legacy="/run/corevpn/${RC_SVCNAME%%.*}.pid"
     opr_note="/run/corevpn-old-${RC_SVCNAME%%.*}"
     if [ -f "${opr_legacy}" ] && [ ! -L "${opr_legacy}" ] \
-        && [ "$(stat -c %u "${opr_legacy}" 2>/dev/null)" = 0 ]; then
+        && [ "$(stat -c %u "${opr_legacy}" 2>/dev/null)" = 0 ] && [ ! -e "${opr_note}" ]; then
         : > "${opr_note}"
     fi
     if [ ! -f "${opr_note}" ]; then
@@ -175,6 +180,12 @@ old_processes() {
 '
     opr_kind="${command}${opr_nl}${command_args%% *}"
     opr_ns="$(readlink /proc/self/ns/pid 2>/dev/null)"
+    # (a process started after the note, the upgrade's, is no older
+    # script's, e.g. one run by hand: when each started, in seconds since
+    # the epoch, from boot time and clock ticks)
+    opr_noted="$(stat -c %Y "${opr_note}" 2>/dev/null)"
+    opr_boot="$(awk '$1 == "btime" { print $2 }' /proc/stat 2>/dev/null)"
+    opr_hz="$(getconf CLK_TCK 2>/dev/null)"
     opr_claimed=" "
     for opr_file in /run/corevpn-server*.pid /run/corevpn-web*.pid; do
         opr_claimed="${opr_claimed}$(read_pid "${opr_file}") "
@@ -189,6 +200,11 @@ old_processes() {
         case "${opr_claimed}" in
             *" ${opr_pid} "*) continue ;;
         esac
+        opr_at="$(started_at "${opr_pid}")"
+        if [ -n "${opr_at}" ] && [ -n "${opr_noted}" ] && [ -n "${opr_boot}" ] \
+            && [ -n "${opr_hz}" ] && [ $((opr_boot + opr_at / opr_hz)) -gt "${opr_noted}" ]; then
+            continue
+        fi
         case "$({ tr '\0' '\n' < "/proc/${opr_pid}/cmdline"; } 2>/dev/null)" in
             "${opr_kind}" | "${opr_kind}${opr_nl}"*) opr_loose="${opr_loose} ${opr_pid}" ;;
         esac
@@ -291,6 +307,15 @@ own_pidfile() {
 # saved at the start, which a pre-upgrade start shared between instances,
 # nor, with none, by the program's name, which every instance and web UI
 # shares)
+# The running process, found as stop finds it, named in this service's own
+# pidfile
+claim() {
+    ebegin "Recording ${name}'s process"
+    own_pidfile
+    [ $? -eq 0 ]
+    eend $?
+}
+
 stop() {
     # (a supervised one, through its supervisor, which would respawn it)
     if [ -n "${supervisor:-}" ]; then
