@@ -42,7 +42,9 @@ package() {
 
 server() {
 	pkgdesc="CoreVPN Server"
-	depends="$pkgname openssl iproute2 iptables"
+	# (setpriv: isolate-ca-key checks the server's access as OpenRC runs
+	# it, as its user in group corevpn, which BusyBox su cannot)
+	depends="$pkgname openssl iproute2 iptables setpriv"
 
 	# Install server binary
 	install -Dm755 "$builddir"/target/release/corevpn-server "$subpkgdir"/usr/bin/corevpn-server

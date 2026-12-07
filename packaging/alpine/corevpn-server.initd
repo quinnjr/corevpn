@@ -360,6 +360,14 @@ own_pidfile() {
     # line)
     op_ns="$(readlink /proc/self/ns/pid 2>/dev/null)"
     upgrade_times
+    # (never one another service's pidfile names, e.g. an instance on the
+    # same command line that claimed it: that service's, never this one's)
+    op_claimed=" "
+    for op_file in /run/corevpn-server*.pid /run/corevpn-web*.pid; do
+        if [ "${op_file}" != "${pidfile}" ]; then
+            op_claimed="${op_claimed}$(read_pid "${op_file}") "
+        fi
+    done
     op_found=""
     for op_cmdline in /proc/[0-9]*/cmdline; do
         op_pid="${op_cmdline#/proc/}"
@@ -367,6 +375,9 @@ own_pidfile() {
         if [ "$(readlink "/proc/${op_pid}/ns/pid" 2>/dev/null)" != "${op_ns}" ]; then
             continue
         fi
+        case "${op_claimed}" in
+            *" ${op_pid} "*) continue ;;
+        esac
         # (only one an older script may have started: one started since
         # has its own pidfile, checked above, never a process run by hand)
         op_have="$(op_args "${op_pid}")"

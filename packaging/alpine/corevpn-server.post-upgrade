@@ -9,7 +9,9 @@ chmod 750 /var/lib/corevpn
 # Keep the CA private key where only the web UI's user can open it, out of
 # the VPN server's reach, for the main config and each instance (moves a
 # key from an older install; idempotent)
-/usr/lib/corevpn/isolate-ca-key || true
+# (a web UI it pauses under an older init script is started by
+# corevpn-server-openrc's post-upgrade, upgraded with this package)
+COREVPN_WEB_OPENRC_NEXT=1 /usr/lib/corevpn/isolate-ca-key || true
 
 # (corevpn-server-openrc's post-upgrade restarts running services, once
 # their new init scripts are in place; without it, e.g. in a container or

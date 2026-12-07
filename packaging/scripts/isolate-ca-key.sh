@@ -1077,14 +1077,25 @@ resume_web() {
             if [ -z "${rw_svcs}" ]; then
                 rw_svcs=corevpn-web
             fi
+            # (left to corevpn-server-openrc's upgrade only where one
+            # follows, as on Alpine, which says so with
+            # COREVPN_WEB_OPENRC_NEXT=1; elsewhere, e.g. Devuan with a script
+            # an older install.sh put there, nothing would start it: the
+            # admin is told how)
             if grep -q "^command_user=\"${WEB_USER}:" /etc/init.d/corevpn-web 2>/dev/null \
                 || ! printf '%s\n' "${web_paused}" > "${WEB_PAUSED_MARK}" 2>/dev/null; then
                 for rw_svc in ${rw_svcs}; do
                     rc-service "${rw_svc}" start >/dev/null 2>&1 9>&- || true
                 done
-            else
+            elif [ "${COREVPN_WEB_OPENRC_NEXT:-}" = 1 ]; then
                 warn "the web UI stays stopped until its new init script is" \
                      "installed (corevpn-server-openrc), which starts it"
+            else
+                warn "the web UI (${rw_svcs}) is stopped: /etc/init.d/corevpn-web" \
+                     "is an older script, which runs it as a user that cannot read" \
+                     "the moved CA key. Install the new one (packaging/openrc/" \
+                     "corevpn-web, e.g. with install.sh), then run" \
+                     "'/usr/lib/corevpn/isolate-ca-key --start-paused-web'"
             fi
             ;;
     esac
@@ -1158,15 +1169,18 @@ note_upgrade() {
     done
 }
 
-# unit_do ACTION UNIT: systemctl ACTION UNIT, unless the local policy
-# (Debian's policy-rc.d, as deb-systemd-invoke and invoke-rc.d ask it)
-# forbids that action now, e.g. while an image is built
+# unit_do ACTION UNIT: systemctl ACTION UNIT, only if the local policy
+# (Debian's policy-rc.d, asked with the unit's full name as
+# deb-systemd-invoke asks it) allows that action now: done on 0, 104 and
+# 105, as invoke-rc.d does; refused on anything else, e.g. 101 while an
+# image is built, 106 or an error
 unit_do() {
     if [ -x /usr/sbin/policy-rc.d ]; then
-        /usr/sbin/policy-rc.d "${2%.service}" "$1" >/dev/null 2>&1
-        if [ $? -eq 101 ]; then
-            return 1
-        fi
+        /usr/sbin/policy-rc.d "$2" "$1" >/dev/null 2>&1
+        case $? in
+            0 | 104 | 105) ;;
+            *) return 1 ;;
+        esac
     fi
     systemctl "$1" "$2"
 }
@@ -2003,7 +2017,7 @@ isolate() {
     if [ "$(uid_of "${run_as}")" != 0 ] \
         && [ -f "${data_dir}/ta.key" ] && [ ! -L "${data_dir}/ta.key" ] \
         && [ "$(stat -c %u "${data_dir}/ta.key")" = "$(uid_of "${run_as}")" ]; then
-        as_user "${run_as}" 'chgrp "$1" "$0" && chmod g+r "$0"' \
+        as_server "${run_as}" 'chgrp "$1" "$0" && chmod g+r "$0"' \
             "${data_dir}/ta.key" "${GROUP}" \
             || warn "could not make ${data_dir}/ta.key readable by the ${GROUP} group"
     fi
