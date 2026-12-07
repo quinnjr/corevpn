@@ -108,6 +108,19 @@ impl CertificateAuthority {
             ));
         }
 
+        // (a self-signed CA only: client configs carry just this one
+        // certificate, so an intermediate's would hold no root to verify
+        // the server's chain up to; refused rather than issuing configs
+        // that cannot connect)
+        if parsed.tbs_certificate.issuer != parsed.tbs_certificate.subject {
+            return Err(CryptoError::CertificateError(
+                "the CA certificate is not self-signed (an intermediate CA?): CoreVPN \
+                 issues from a root CA only, whose certificate is the whole chain \
+                 client configs carry"
+                    .into(),
+            ));
+        }
+
         let issuer = Issuer::from_ca_cert_pem(cert_pem, key).map_err(cert_err)?;
 
         // (only the one certificate checked against the key, re-encoded:
@@ -115,8 +128,8 @@ impl CertificateAuthority {
         // writer of ca.crt appended, which client configs would trust. A
         // chain to a root, e.g. for an intermediate CA, is not carried
         // either: ca.crt is the VPN server's to write, so nothing in it but
-        // the certificate the key proves can be trusted; CoreVPN's own CAs
-        // are self-signed)
+        // the certificate the key proves can be trusted; only a
+        // self-signed CA is taken, above)
         // (with LF line endings, as the rest of a client config)
         let cert_pem = pem::encode_config(
             &pem::Pem::new("CERTIFICATE", der.contents()),
@@ -651,6 +664,32 @@ pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_intermediate_ca_is_refused() {
+        let root = CertificateAuthority::new("Root CA", "CoreVPN", 365).unwrap();
+        let key = KeyPair::generate_for(ISSUANCE_ALGORITHM).unwrap();
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        let mut dn = DistinguishedName::new();
+        dn.push(DnType::CommonName, "Intermediate CA");
+        params.distinguished_name = dn;
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let now = SystemTime::now();
+        params.not_before = (now - CLOCK_SKEW_MARGIN).into();
+        params.not_after = (now + days(30)).into();
+        let cert = params.signed_by(&key, &root.issuer).unwrap();
+        let chain = format!("{}{}", cert.pem(), root.certificate_pem());
+        let refused = CertificateAuthority::from_pem(&chain, &key.serialize_pem());
+        assert!(
+            refused
+                .err()
+                .is_some_and(|e| e.to_string().contains("not self-signed"))
+        );
+    }
 
     #[test]
     fn a_ca_file_carries_only_its_own_certificate() {

@@ -107,7 +107,18 @@ impl RevocationList {
     fn lock_within(path: &Path, timeout: std::time::Duration) -> Result<std::fs::File> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let lock = Self::lock_until(path, timeout, deadline)?;
+            // (none: the lock was removed while it was opened, e.g. a stale
+            // one the upgrade cleared; opened again, as one replaced below)
+            let Some(lock) = Self::lock_until(path, timeout, deadline)? else {
+                if std::time::Instant::now() >= deadline {
+                    return Err(ConfigError::ValidationError(format!(
+                        "{} kept changing while it was opened (waited {:?})",
+                        path.with_extension("json.lock").display(),
+                        timeout
+                    )));
+                }
+                continue;
+            };
             // (still the file at the lock's name: one removed or replaced
             // while this waited, e.g. a stale lock the upgrade cleared,
             // would let another process lock the new one at once)
@@ -151,7 +162,7 @@ impl RevocationList {
         path: &Path,
         timeout: std::time::Duration,
         deadline: std::time::Instant,
-    ) -> Result<std::fs::File> {
+    ) -> Result<Option<std::fs::File>> {
         let lock_path = path.with_extension("json.lock");
         let lock = match std::fs::OpenOptions::new()
             .write(true)
@@ -216,7 +227,12 @@ impl RevocationList {
                     use std::os::unix::fs::OpenOptionsExt as _;
                     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
                 }
-                options.open(&lock_path)?
+                match options.open(&lock_path) {
+                    Ok(lock) => lock,
+                    // (removed since create_new found it)
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(e.into()),
+                }
             }
             Err(e) => return Err(e.into()),
         };
@@ -231,7 +247,12 @@ impl RevocationList {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
-            if lock.metadata()?.nlink() != 1 {
+            // (none: removed since it was opened)
+            let links = lock.metadata()?.nlink();
+            if links == 0 {
+                return Ok(None);
+            }
+            if links != 1 {
                 return Err(ConfigError::ValidationError(format!(
                     "{} has other names (hard links): remove it, and it is made afresh",
                     lock_path.display()
@@ -273,7 +294,7 @@ impl RevocationList {
         // every config download and revocation forever
         loop {
             match fs4::FileExt::try_lock(&lock) {
-                Ok(()) => return Ok(lock),
+                Ok(()) => return Ok(Some(lock)),
                 Err(fs4::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }

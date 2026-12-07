@@ -189,47 +189,11 @@ async fn create_client(
     };
     let email = sanitize_email(&form.email);
 
-    use corevpn_config::generator::ConfigGenerator;
-    use corevpn_crypto::CertificateAuthority;
-
-    // Load CA
-    let ca_cert =
-        match corevpn_config::generator::read_regular_file(&state.config.ca_cert_path(), 1 << 20) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!("Failed to read CA cert: {}", e);
-                return error_response(500, "Failed to read CA certificate");
-            }
-        };
-    let ca_key =
-        match corevpn_config::generator::read_secret_file(&state.config.ca_key_path(), 1 << 20) {
-            Ok(k) => k,
-            Err(e) => {
-                tracing::error!("Failed to read CA key: {}", e);
-                return error_response(500, "Failed to read CA key");
-            }
-        };
-
-    let ca = match CertificateAuthority::from_pem(&ca_cert, &ca_key) {
-        Ok(ca) => ca,
-        Err(e) => {
-            tracing::error!("Failed to load CA: {}", e);
-            return error_response(500, "Failed to load CA");
-        }
+    // Load the CA and tls-auth key
+    let generator = match load_generator(&state).await {
+        Ok(g) => g,
+        Err(response) => return *response,
     };
-
-    // Load tls-auth key
-    let ta_key = match state.config.client_ta_key() {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::error!("Failed to read tls-auth key: {}", e);
-            return error_response(500, "Failed to read tls-auth key");
-        }
-    };
-
-    // Generate config
-    let config = (*state.config).clone();
-    let generator = ConfigGenerator::new(config, ca, ta_key);
 
     let (user, mail) = (name.clone(), email.clone());
     let generated =
@@ -264,45 +228,12 @@ async fn download_client_config(
     };
 
     use axum::http::header;
-    use corevpn_config::generator::ConfigGenerator;
-    use corevpn_crypto::CertificateAuthority;
 
-    // Load CA
-    let ca_cert =
-        match corevpn_config::generator::read_regular_file(&state.config.ca_cert_path(), 1 << 20) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!("Failed to read CA cert: {}", e);
-                return error_response(500, "Failed to read CA certificate");
-            }
-        };
-    let ca_key =
-        match corevpn_config::generator::read_secret_file(&state.config.ca_key_path(), 1 << 20) {
-            Ok(k) => k,
-            Err(e) => {
-                tracing::error!("Failed to read CA key: {}", e);
-                return error_response(500, "Failed to read CA key");
-            }
-        };
-
-    let ca = match CertificateAuthority::from_pem(&ca_cert, &ca_key) {
-        Ok(ca) => ca,
-        Err(e) => {
-            tracing::error!("Failed to load CA: {}", e);
-            return error_response(500, "Failed to load CA");
-        }
+    // Load the CA and tls-auth key
+    let generator = match load_generator(&state).await {
+        Ok(g) => g,
+        Err(response) => return *response,
     };
-
-    let ta_key = match state.config.client_ta_key() {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::error!("Failed to read tls-auth key: {}", e);
-            return error_response(500, "Failed to read tls-auth key");
-        }
-    };
-
-    let config = (*state.config).clone();
-    let generator = ConfigGenerator::new(config, ca, ta_key);
 
     let user = id.clone();
     let generated =
@@ -412,45 +343,12 @@ async fn download_client_config_mobile(
     };
 
     use axum::http::header;
-    use corevpn_config::generator::ConfigGenerator;
-    use corevpn_crypto::CertificateAuthority;
 
-    // Load CA
-    let ca_cert =
-        match corevpn_config::generator::read_regular_file(&state.config.ca_cert_path(), 1 << 20) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!("Failed to read CA cert: {}", e);
-                return error_response(500, "Failed to read CA certificate");
-            }
-        };
-    let ca_key =
-        match corevpn_config::generator::read_secret_file(&state.config.ca_key_path(), 1 << 20) {
-            Ok(k) => k,
-            Err(e) => {
-                tracing::error!("Failed to read CA key: {}", e);
-                return error_response(500, "Failed to read CA key");
-            }
-        };
-
-    let ca = match CertificateAuthority::from_pem(&ca_cert, &ca_key) {
-        Ok(ca) => ca,
-        Err(e) => {
-            tracing::error!("Failed to load CA: {}", e);
-            return error_response(500, "Failed to load CA");
-        }
+    // Load the CA and tls-auth key
+    let generator = match load_generator(&state).await {
+        Ok(g) => g,
+        Err(response) => return *response,
     };
-
-    let ta_key = match state.config.client_ta_key() {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::error!("Failed to read tls-auth key: {}", e);
-            return error_response(500, "Failed to read tls-auth key");
-        }
-    };
-
-    let config = (*state.config).clone();
-    let generator = ConfigGenerator::new(config, ca, ta_key);
 
     // Generate mobile-optimized config
     let user = id.clone();
@@ -502,8 +400,6 @@ async fn quick_generate_download(
     }
 
     use axum::http::header;
-    use corevpn_config::generator::ConfigGenerator;
-    use corevpn_crypto::CertificateAuthority;
 
     // Validate the name (used exactly as the certificate's Common Name)
     let Some(name) = client_name_param(&form.name) else {
@@ -513,42 +409,11 @@ async fn quick_generate_download(
         );
     };
 
-    // Load CA
-    let ca_cert =
-        match corevpn_config::generator::read_regular_file(&state.config.ca_cert_path(), 1 << 20) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!("Failed to read CA cert: {}", e);
-                return error_response(500, "Failed to read CA certificate");
-            }
-        };
-    let ca_key =
-        match corevpn_config::generator::read_secret_file(&state.config.ca_key_path(), 1 << 20) {
-            Ok(k) => k,
-            Err(e) => {
-                tracing::error!("Failed to read CA key: {}", e);
-                return error_response(500, "Failed to read CA key");
-            }
-        };
-
-    let ca = match CertificateAuthority::from_pem(&ca_cert, &ca_key) {
-        Ok(ca) => ca,
-        Err(e) => {
-            tracing::error!("Failed to load CA: {}", e);
-            return error_response(500, "Failed to load CA");
-        }
+    // Load the CA and tls-auth key
+    let generator = match load_generator(&state).await {
+        Ok(g) => g,
+        Err(response) => return *response,
     };
-
-    let ta_key = match state.config.client_ta_key() {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::error!("Failed to read tls-auth key: {}", e);
-            return error_response(500, "Failed to read tls-auth key");
-        }
-    };
-
-    let config = (*state.config).clone();
-    let generator = ConfigGenerator::new(config, ca, ta_key);
 
     // Generate config (mobile or standard)
     let (user, mobile) = (name.clone(), form.mobile);
@@ -784,6 +649,41 @@ fn sanitize_filename_for_download(filename: &str) -> String {
 
 /// Run blocking work (file locks, fsync, key generation) on the blocking
 /// thread pool instead of an async worker
+/// The CA, its key and the tls-auth key, read off the async runtime (a
+/// slow read, e.g. of a stalled NFS mount, never holds up other requests),
+/// as a config generator
+async fn load_generator(
+    state: &WebUiState,
+) -> Result<corevpn_config::generator::ConfigGenerator, Box<Response>> {
+    use corevpn_config::generator::{ConfigGenerator, read_regular_file, read_secret_file};
+    let config = state.config.clone();
+    let loaded =
+        tokio::task::spawn_blocking(move || -> Result<ConfigGenerator, (&'static str, String)> {
+            let ca_cert = read_regular_file(&config.ca_cert_path(), 1 << 20)
+                .map_err(|e| ("Failed to read CA certificate", e.to_string()))?;
+            let ca_key = read_secret_file(&config.ca_key_path(), 1 << 20)
+                .map_err(|e| ("Failed to read CA key", e.to_string()))?;
+            let ca = corevpn_crypto::CertificateAuthority::from_pem(&ca_cert, &ca_key)
+                .map_err(|e| ("Failed to load CA", e.to_string()))?;
+            let ta_key = config
+                .client_ta_key()
+                .map_err(|e| ("Failed to read tls-auth key", e.to_string()))?;
+            Ok(ConfigGenerator::new((*config).clone(), ca, ta_key))
+        })
+        .await;
+    match loaded {
+        Ok(Ok(generator)) => Ok(generator),
+        Ok(Err((what, e))) => {
+            tracing::error!("{what}: {e}");
+            Err(Box::new(error_response(500, what)))
+        }
+        Err(e) => {
+            tracing::error!("Failed to load CA: task failed: {e}");
+            Err(Box::new(error_response(500, "Failed to load CA")))
+        }
+    }
+}
+
 async fn blocking<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
     f: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> Result<T, String> {
