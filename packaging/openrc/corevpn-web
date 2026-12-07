@@ -43,20 +43,36 @@ depend() {
 # root, is root's alone (as is its directory): one another user can write
 # would let that user run commands as root
 env_file_safe() {
-    # (the file a link leads to, and its directory: whoever can write that
-    # can replace it)
+    # (the file a link leads to, every directory above it, and every
+    # directory above the name itself: whoever can write one can replace
+    # the file, or the link, between this check and its use)
     ef_file="$(readlink -f "$1" 2>/dev/null)" || return 1
-    for ef_path in "${ef_file}" "${ef_file%/*}"; do
-        ef_stat="$(stat -L -c '%u %a' "${ef_path}" 2>/dev/null)" || return 1
-        ef_mode="${ef_stat#* }"
-        ef_mode="00${ef_mode}"
-        ef_mode="${ef_mode#"${ef_mode%???}"}"
-        case "${ef_stat%% *}:${ef_mode}" in
-            0:?[0145][0145]) ;;
-            *) return 1 ;;
-        esac
+    root_alone "${ef_file}" && dir_safe "${ef_file%/*}" && dir_safe "${1%/*}"
+}
+
+# root_alone PATH: whether PATH (through links) is root's, and neither its
+# group nor others can write it
+root_alone() {
+    ra_stat="$(stat -L -c '%u %a' "$1" 2>/dev/null)" || return 1
+    ra_mode="${ra_stat#* }"
+    ra_mode="00${ra_mode}"
+    ra_mode="${ra_mode#"${ra_mode%???}"}"
+    case "${ra_stat%% *}:${ra_mode}" in
+        0:?[0145][0145]) return 0 ;;
+    esac
+    return 1
+}
+
+# dir_safe DIR: whether DIR and every directory above it are root's alone
+dir_safe() {
+    ds_dir="$(readlink -f "${1:-/}" 2>/dev/null)" || return 1
+    while :; do
+        root_alone "${ds_dir:-/}" || return 1
+        if [ -z "${ds_dir}" ] || [ "${ds_dir}" = / ]; then
+            return 0
+        fi
+        ds_dir="${ds_dir%/*}"
     done
-    return 0
 }
 
 start_pre() {
@@ -67,11 +83,18 @@ start_pre() {
     # copy too, but its places are the main config's)
     # (an empty value there sets nothing, as the install tools read it)
     env_file="$(dirname "${COREVPN_CONFIG:-/etc/corevpn/config.toml}")/environment"
-    if [ -e "${env_file}" ] && ! env_file_safe "${env_file}"; then
-        eerror "${env_file} (or its directory) is not root's alone: this script runs"
-        eerror "it as root, so another user could; make both root's, not group-"
-        eerror "or world-writable"
-        return 1
+    # (one in a directory another user can write, e.g. an instance's in
+    # its own user's: refused if there, never read if not, as that user
+    # could put one there after this check)
+    if [ -e "${env_file}" ] || [ -L "${env_file}" ]; then
+        if ! env_file_safe "${env_file}"; then
+            eerror "${env_file} (or a directory above it) is not root's alone: this"
+            eerror "script runs it as root, so another user could; make them root's,"
+            eerror "not group- or world-writable"
+            return 1
+        fi
+    elif ! dir_safe "${env_file%/*}"; then
+        env_file=/nonexistent/corevpn-environment
     fi
     for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
         value="$(unset "${var}"
@@ -208,7 +231,9 @@ upgrade_times() {
     bu_noted="" bu_hz=""
     if [ -n "${bu_note}" ]; then
         bu_noted="$(head -c 32 "${bu_note}" 2>/dev/null)"
+        # (Linux's usual rate where getconf cannot tell)
         bu_hz="$(getconf CLK_TCK 2>/dev/null)"
+        bu_hz="${bu_hz:-100}"
     fi
 }
 
@@ -219,6 +244,15 @@ before_upgrade() {
     if [ -z "${bu_note}" ]; then
         return 1
     fi
+    # (one an older script started runs the program the upgrade replaced,
+    # "(deleted)" now; one running the installed program, e.g. run by hand
+    # since, is no older script's, whenever the note was made)
+    bu_exe="$(readlink "/proc/$1/exe" 2>/dev/null)"
+    case "${bu_exe}" in
+        "") ;;
+        *" (deleted)") return 0 ;;
+        *) return 1 ;;
+    esac
     bu_at="$(started_at "$1")"
     # (both in seconds since boot, to the hundredth or the clock tick:
     # one started after the note, e.g. restarted just after the upgrade

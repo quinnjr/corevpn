@@ -1388,10 +1388,20 @@ restart_running() {
             rc-service --ifstarted "${script##*/}" restart >/dev/null 2>&1 9>&- || true
         done
         for rr_web in ${rr_webs}; do
-            if ! rc_running "${rr_web}" \
-                && ! rc-service "${rr_web}" start >/dev/null 2>&1 9>&-; then
-                warn "${rr_web} was running and is stopped now (a VPN server it needs" \
-                     "could not be restarted): start it once that server runs"
+            if rc_running "${rr_web}"; then
+                continue
+            fi
+            # (the server it needs: its instance's, else the main one)
+            rr_needs="corevpn-server${rr_web#corevpn-web}"
+            if [ ! -e "/etc/init.d/${rr_needs}" ]; then
+                rr_needs=corevpn-server
+            fi
+            if ! rc_running "${rr_needs}"; then
+                warn "${rr_web} was running and is stopped now: ${rr_needs}, which it" \
+                     "needs, could not be restarted; start it once that server runs"
+            elif ! rc-service "${rr_web}" start >/dev/null 2>&1 9>&-; then
+                warn "${rr_web} was running and is stopped now, and does not start:" \
+                     "run \`rc-service ${rr_web} start\` to see why"
             fi
         done
     fi
