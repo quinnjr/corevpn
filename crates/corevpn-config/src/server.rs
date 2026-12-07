@@ -230,9 +230,7 @@ fn env_line_leaves_open(line: &str, open: Option<char>, openrc: bool) -> Option<
         if t.starts_with(['#', ';']) {
             return None;
         }
-        let Some((_, value)) = line.split_once('=') else {
-            return None;
-        };
+        let (_, value) = line.split_once('=')?;
         let value = value.trim_start();
         chars = value.chars().peekable();
         if let Some(q) = value.chars().next().filter(|c| *c == '"' || *c == '\'') {
