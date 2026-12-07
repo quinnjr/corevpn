@@ -420,8 +420,10 @@ struct ServiceEnvironment {
     /// first that sets a variable counts (OpenRC: the environment file
     /// over the service's conf.d file over the server's)
     last_wins: bool,
-    /// systemd's `Environment=` settings, which the files override
-    settings: Vec<(String, String)>,
+    /// systemd's `Environment=` settings, which the files override; `None`
+    /// for a value printed with an escape setup cannot decode as systemd
+    /// gave it (e.g. `\t`, `\x41`)
+    settings: Vec<(String, Option<String>)>,
 }
 
 impl ServiceEnvironment {
@@ -471,6 +473,12 @@ impl ServiceEnvironment {
             return Ok(found);
         }
         if let Some((_, value)) = self.settings.iter().rev().find(|(name, _)| name == var) {
+            let Some(value) = value else {
+                anyhow::bail!(
+                    "The unit's Environment= sets {var} with an escape (e.g. `\\t`) \
+                     this cannot read as systemd gives it: write the plain path there"
+                );
+            };
             return Ok(ServiceValue::Set {
                 from: "the unit's Environment=".to_string(),
                 value: value.clone(),
@@ -482,19 +490,27 @@ impl ServiceEnvironment {
 
 /// The `Environment=` settings as `systemctl show -p Environment --value`
 /// prints them: blank-separated, one with blanks or quotes double-quoted
-/// with backslash escapes
-fn parse_systemd_environment(line: &str) -> Vec<(String, String)> {
+/// with backslash escapes. An escape of a quote, backslash, `$`, a
+/// backquote or a blank is that character; any other (systemd's C escapes,
+/// e.g. `\t` or `\x41`, for a control character) leaves the value `None`,
+/// never misread.
+fn parse_systemd_environment(line: &str) -> Vec<(String, Option<String>)> {
     let mut entries = Vec::new();
     let mut entry = String::new();
+    let mut unclear = false;
     let mut in_entry = false;
     let mut quoted = false;
     let mut chars = line.chars();
+    let escaped = |entry: &mut String, unclear: &mut bool, next: Option<char>| match next {
+        Some(c @ ('"' | '\'' | '\\' | '$' | '`' | ' ')) => entry.push(c),
+        _ => *unclear = true,
+    };
     while let Some(c) = chars.next() {
         if quoted {
             if c == '"' {
                 quoted = false;
             } else if c == '\\' {
-                entry.extend(chars.next());
+                escaped(&mut entry, &mut unclear, chars.next());
             } else {
                 entry.push(c);
             }
@@ -502,7 +518,7 @@ fn parse_systemd_environment(line: &str) -> Vec<(String, String)> {
         }
         if c == ' ' || c == '\t' || c == '\n' {
             if in_entry {
-                entries.push(std::mem::take(&mut entry));
+                entries.push((std::mem::take(&mut entry), std::mem::take(&mut unclear)));
                 in_entry = false;
             }
             continue;
@@ -511,19 +527,19 @@ fn parse_systemd_environment(line: &str) -> Vec<(String, String)> {
         if c == '"' {
             quoted = true;
         } else if c == '\\' {
-            entry.extend(chars.next());
+            escaped(&mut entry, &mut unclear, chars.next());
         } else {
             entry.push(c);
         }
     }
     if in_entry {
-        entries.push(entry);
+        entries.push((entry, unclear));
     }
     entries
         .into_iter()
-        .filter_map(|e| {
+        .filter_map(|(e, unclear)| {
             e.split_once('=')
-                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .map(|(n, v)| (n.to_string(), (!unclear).then(|| v.to_string())))
         })
         .collect()
 }
@@ -640,12 +656,13 @@ fn openrc_service_environment(
 ) -> Result<Option<ServiceEnvironment>> {
     use corevpn_config::server::{env_file_value, same_place};
     let main_config = etc.join("config.toml");
+    // (the reading error kept, its kind telling what to do about it)
     let named = |file: &Path| {
         env_file_value(file, "COREVPN_CONFIG").map_err(|e| {
-            anyhow::anyhow!(
-                "Cannot tell which config {} gives its service: {e}",
+            anyhow::Error::new(e).context(format!(
+                "Cannot tell which config {} gives its service",
                 file.display()
-            )
+            ))
         })
     };
     // (the environment file beside the config a service is given, as it
@@ -779,29 +796,75 @@ pub(crate) fn follow_service_environment(
 ) -> Result<()> {
     let own = ServerConfig::load_as_written(config_path)
         .with_context(|| format!("Failed to load config from {:?}", config_path))?;
+    let server = service_environment(config_path, Role::Server);
+    let web = service_environment(config_path, Role::Web);
     // (which service runs it, unclear, e.g. a conf.d file that sources
-    // another, as the services run fine: said, never a stop, so a client
-    // can still be revoked; this shell's and the config's places are used)
-    let environment = |role| match service_environment(config_path, role) {
-        Ok(env) => env,
-        Err(e) => {
-            eprintln!(
-                "Warning: {e:#}: cannot tell what the services get, so this uses this \
-                 shell's environment and the config; make that file plain \
-                 `NAME=value` lines (as /usr/lib/corevpn/isolate-ca-key requires)"
-            );
-            None
-        }
-    };
-    let server = environment(Role::Server);
-    let web = environment(Role::Web);
+    // another, which the services run fine: told once, with what to do)
+    let problem = [&server, &web]
+        .into_iter()
+        .find_map(|r| r.as_ref().err())
+        .map(environment_problem);
+    let (server, web) = (server.ok().flatten(), web.ok().flatten());
+    if let Some(problem) = &problem {
+        eprintln!("Warning: {problem}");
+    }
     follow_service_environment_vars_with(
         config,
         &own,
-        &|var| roles_value(server.as_ref(), web.as_ref(), var),
+        &|var| {
+            guarded_value(
+                problem.is_some(),
+                std::env::var_os(var).is_some_and(|v| !v.is_empty()),
+                var,
+                || roles_value(server.as_ref(), web.as_ref(), var),
+            )
+        },
         &|var| std::env::var_os(var),
         vars,
     )
+}
+
+/// What the services get for `var` (by `value`), unless which service runs
+/// the config is unclear (`problem`): then never the config's place taken
+/// for the services' (e.g. a revocation the servers never read), but this
+/// shell's, if it sets one (`shell_sets`), else refused
+fn guarded_value(
+    problem: bool,
+    shell_sets: bool,
+    var: &str,
+    value: impl FnOnce() -> Result<ServiceValue>,
+) -> Result<ServiceValue> {
+    if !problem {
+        return value();
+    }
+    if shell_sets {
+        return Ok(ServiceValue::Unknown);
+    }
+    anyhow::bail!(
+        "Cannot tell where the services get {var}: set {var} here to the place \
+         they use, or fix what is said above"
+    )
+}
+
+/// What `e`, an error telling which service runs a config, means to the
+/// user, with what to do about it by its kind: a file setup cannot read as
+/// the services do, or one this user cannot read
+fn environment_problem(e: &anyhow::Error) -> String {
+    let kind = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<std::io::Error>())
+        .map(std::io::Error::kind);
+    let advice = match kind {
+        Some(std::io::ErrorKind::InvalidData) => {
+            ": make that file plain `NAME=value` lines (as \
+             /usr/lib/corevpn/isolate-ca-key requires)"
+        }
+        Some(std::io::ErrorKind::PermissionDenied) => {
+            ": run this as a user that can read it (e.g. root)"
+        }
+        _ => "",
+    };
+    format!("{e:#}{advice}")
 }
 
 /// What a config's services get for `var`: the CA key as the web UI gets
@@ -2171,7 +2234,7 @@ mod tests {
         let env = |last_wins, settings: Vec<(String, String)>| ServiceEnvironment {
             files: vec![a.clone(), b.clone()],
             last_wins,
-            settings,
+            settings: settings.into_iter().map(|(n, v)| (n, Some(v))).collect(),
         };
         let value = |e: &ServiceEnvironment, var: &str| match e.value(var).unwrap() {
             ServiceValue::Set { value, .. } => Some(value),
@@ -2253,7 +2316,7 @@ mod tests {
             last_wins: true,
             settings: settings
                 .iter()
-                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .map(|(n, v)| (n.to_string(), Some(v.to_string())))
                 .collect(),
         };
         let server = env(&[("COREVPN_REVOCATION_LIST", "/l.json")]);
@@ -2320,7 +2383,7 @@ mod tests {
                 ServiceEnvironment {
                     files: Vec::new(),
                     last_wins: true,
-                    settings: vec![("COREVPN_CA_KEY".to_string(), key.clone())],
+                    settings: vec![("COREVPN_CA_KEY".to_string(), Some(key.clone()))],
                 },
             ),
         ];
@@ -2346,6 +2409,38 @@ mod tests {
         )
         .unwrap();
         assert!(new_pki_locations_with(&config_dir, &data_dir, &services, &same).is_err());
+    }
+
+    #[test]
+    fn an_unclear_service_environment_never_takes_the_configs_place() {
+        let set = || {
+            Ok(ServiceValue::Set {
+                from: "f".to_string(),
+                value: "/l.json".to_string(),
+            })
+        };
+        assert!(matches!(
+            guarded_value(false, false, "COREVPN_REVOCATION_LIST", set),
+            Ok(ServiceValue::Set { .. })
+        ));
+        assert_eq!(
+            guarded_value(true, true, "COREVPN_REVOCATION_LIST", set).unwrap(),
+            ServiceValue::Unknown
+        );
+        assert!(guarded_value(true, false, "COREVPN_REVOCATION_LIST", set).is_err());
+        // (advice by the error's kind)
+        let problem = |kind| {
+            environment_problem(
+                &anyhow::Error::new(std::io::Error::new(kind, "x")).context("Cannot tell"),
+            )
+        };
+        assert!(problem(std::io::ErrorKind::InvalidData).contains("NAME=value"));
+        assert!(problem(std::io::ErrorKind::PermissionDenied).contains("root"));
+        let other = problem(std::io::ErrorKind::Other);
+        assert!(
+            !other.contains("NAME=value") && !other.contains("root"),
+            "{other}"
+        );
     }
 
     #[test]
@@ -2478,12 +2573,33 @@ mod tests {
         assert_eq!(
             parse_systemd_environment("A=1 \"COREVPN_CA_KEY=/srv/a b/ca.key\" C=x\\\"y\n"),
             vec![
-                ("A".to_string(), "1".to_string()),
-                ("COREVPN_CA_KEY".to_string(), "/srv/a b/ca.key".to_string()),
-                ("C".to_string(), "x\"y".to_string()),
+                ("A".to_string(), Some("1".to_string())),
+                (
+                    "COREVPN_CA_KEY".to_string(),
+                    Some("/srv/a b/ca.key".to_string())
+                ),
+                ("C".to_string(), Some("x\"y".to_string())),
             ]
         );
         assert!(parse_systemd_environment("\n").is_empty());
+        // (a C escape, e.g. a tab: never read as the letter after it)
+        assert_eq!(
+            parse_systemd_environment("\"COREVPN_CA_KEY=/srv/ca\\tkeys/ca.key\" B=\\x41"),
+            vec![
+                ("COREVPN_CA_KEY".to_string(), None),
+                ("B".to_string(), None),
+            ]
+        );
+        let env = ServiceEnvironment {
+            files: Vec::new(),
+            last_wins: true,
+            settings: parse_systemd_environment("\"COREVPN_CA_KEY=/srv/ca\\tkeys/ca.key\""),
+        };
+        assert!(env.value("COREVPN_CA_KEY").is_err());
+        assert_eq!(
+            env.value("COREVPN_REVOCATION_LIST").unwrap(),
+            ServiceValue::Unset
+        );
     }
 
     #[test]

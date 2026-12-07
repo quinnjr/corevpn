@@ -607,7 +607,7 @@ env_overrides() {
     esac
     # (resolved as the services do: relative to the data directory)
     case "${value}" in
-        /*) env_path="$(norm "${value}")" ;;
+        /*) env_path="$(abs_path "${value}")" ;;
         ../* | */../* | */.. | ..) env_path="$(beside "$2" "${value}")" ;;
         *) env_path="$(norm "$2/${value}")" ;;
     esac
@@ -2880,7 +2880,7 @@ for config in /etc/corevpn/*/config.toml; do
                 # (resolved as everywhere else: `..` from the real
                 # directory, and a linked spelling as the main one)
                 case "${v}" in
-                    /*) v="$(norm "${v}")" ;;
+                    /*) v="$(abs_path "${v}")" ;;
                     ../* | */../* | */.. | ..) v="$(beside "${data_dir}" "${v}")" ;;
                     *) v="$(norm "${data_dir}/${v}")" ;;
                 esac
