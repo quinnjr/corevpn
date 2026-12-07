@@ -147,18 +147,20 @@ impl RevocationList {
         }
     }
 
-    /// In a sticky directory with no list yet, the first writer owns it for
-    /// good: root (e.g. `corevpn-server revoke`) would shut the web UI out
-    /// of it, so it leaves the first list to the web UI's user
+    /// In a directory others share (see [`shared_dir`]) with no list yet,
+    /// the first writer owns it (and its lock) for good: root (e.g.
+    /// `corevpn-server revoke`) would shut the web UI out of it, so it
+    /// leaves the first list to the web UI's user
     #[cfg(unix)]
     fn root_first_in_sticky(path: &Path, sticky: bool, no_list: bool) -> Result<()> {
         if sticky && no_list && nix::unistd::geteuid().is_root() {
             return Err(ConfigError::ValidationError(format!(
-                "{} is in a sticky directory and does not exist yet: whoever writes \
-                 it (or its lock) first owns it there, so root does not; issue or \
-                 revoke once from the web UI (or as its user, with \
-                 COREVPN_REVOCATION_LIST set to the list the services use if \
-                 their environment file cannot be read) first",
+                "{} is in a directory others share (sticky, or root's and writable \
+                 by all) and does not exist yet: whoever writes it (or its lock) \
+                 first owns it there, so root does not; issue or revoke once from \
+                 the web UI (or as its user, with COREVPN_REVOCATION_LIST set to \
+                 the list the services use if their environment file cannot be \
+                 read) first",
                 path.display()
             )));
         }
@@ -190,11 +192,11 @@ impl RevocationList {
                         .parent()
                         .filter(|d| !d.as_os_str().is_empty())
                         .unwrap_or(Path::new("."));
-                    // (the directory's owner manages the list; in a sticky
-                    // directory, where it may be anyone's, the list's owner
-                    // does, who alone can replace it there)
+                    // (the directory's owner manages the list; in one
+                    // others share (see shared_dir), where it may be
+                    // anyone's, the list's owner does)
                     let meta = std::fs::metadata(dir).ok();
-                    let sticky = meta.as_ref().is_some_and(|d| d.mode() & 0o1000 != 0);
+                    let sticky = meta.as_ref().is_some_and(|d| shared_dir(d.mode(), d.uid()));
                     let list = std::fs::symlink_metadata(path)
                         .ok()
                         .filter(|l| l.file_type().is_file());
@@ -225,7 +227,8 @@ impl RevocationList {
                         .parent()
                         .filter(|d| !d.as_os_str().is_empty())
                         .unwrap_or(Path::new("."));
-                    let sticky = std::fs::metadata(dir).is_ok_and(|d| d.mode() & 0o1000 != 0);
+                    let sticky =
+                        std::fs::metadata(dir).is_ok_and(|d| shared_dir(d.mode(), d.uid()));
                     let none = !std::fs::symlink_metadata(path).is_ok_and(|l| l.is_file());
                     Self::root_first_in_sticky(path, sticky, none)?;
                 }
@@ -470,8 +473,8 @@ fn share_like_existing(file: &std::fs::File, path: &Path) -> std::io::Result<()>
             }
         })
         .and_then(|d| std::fs::metadata(d).ok());
-    let sticky = dir.as_ref().is_some_and(|d| d.mode() & 0o1000 != 0);
-    // (a new list in a sticky directory stays its creator's)
+    let sticky = dir.as_ref().is_some_and(|d| shared_dir(d.mode(), d.uid()));
+    // (a new list in a directory others share stays its creator's)
     let owner = if sticky { existing } else { dir.or(existing) };
     if let Some(owner) = owner {
         // Only root can give a file away; for anyone else this is a no-op
@@ -490,6 +493,16 @@ fn in_process_lock() -> std::sync::MutexGuard<'static, ()> {
     // A panic while holding it leaves no state behind to protect
     LOCK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether a directory with `mode`, owned by `uid`, is one others share,
+/// where a file root makes would shut them out: sticky (only a file's
+/// owner may replace it), or root's and writable by all (another user
+/// writes it only through those bits, and opens no file of root's). There
+/// a lock or list takes the list's owner, never the directory's.
+#[cfg(unix)]
+fn shared_dir(mode: u32, uid: u32) -> bool {
+    mode & 0o1000 != 0 || (uid == 0 && mode & 0o002 != 0)
 }
 
 /// Whether a revocation lock owned by `lock` (uid, gid) goes to its
@@ -517,6 +530,19 @@ mod tests {
         assert!(!lock_takes_dir_owner((998, 998), (997, 997), 0o1770));
         // (a root-owned shared directory: kept, never root's)
         assert!(!lock_takes_dir_owner((1000, 1000), (0, 0), 0o777));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_others_write_through_its_world_bits_is_shared() {
+        use super::shared_dir;
+        assert!(shared_dir(0o1777, 997));
+        assert!(shared_dir(0o777, 0));
+        // (root's, the web UI's group writing it: a lock of its own group
+        // still opens)
+        assert!(!shared_dir(0o770, 0));
+        assert!(!shared_dir(0o777, 997));
+        assert!(!shared_dir(0o755, 0));
     }
 
     use super::*;

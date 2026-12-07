@@ -685,6 +685,9 @@ fn openrc_service_environment(
     };
     // (the web UI's: the environment file beside the config its conf.d
     // gives it, then that conf.d)
+    // (one that cannot be told: never the server's taken for the web UI's
+    // where the server runs the config, the CA key being the web UI's)
+    let mut web_unclear: Option<anyhow::Error> = None;
     if role == Role::Web {
         let web_confd = confd.join("corevpn-web");
         match named(&web_confd) {
@@ -698,7 +701,7 @@ fn openrc_service_environment(
                     }));
                 }
             }
-            Err(e) => note(e),
+            Err(e) => web_unclear = Some(e),
         }
     }
     let server_confd = confd.join("corevpn-server");
@@ -713,6 +716,9 @@ fn openrc_service_environment(
     };
     if let Some(main_runs) = &server_runs {
         if same_place(main_runs, config_path) {
+            if let Some(e) = web_unclear {
+                return Err(e);
+            }
             return Ok(Some(ServiceEnvironment {
                 files: vec![beside(main_runs), server_confd],
                 last_wins: false,
@@ -748,7 +754,7 @@ fn openrc_service_environment(
             }));
         }
     }
-    match unclear {
+    match web_unclear.or(unclear) {
         Some(e) => Err(e),
         None => Ok(None),
     }
@@ -2615,6 +2621,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(files(&site2), Some(vec![etc.join("site2/environment")]));
+        // (the web UI's conf.d that cannot be read as its script does: the
+        // main config's web UI refused, never given the server's; an
+        // instance's still its own)
+        std::fs::write(
+            confd.join("corevpn-web"),
+            "COREVPN_CONFIG=\"/srv/w\"/config.toml\n",
+        )
+        .unwrap();
+        assert!(
+            openrc_service_environment(&cm.join("config.toml"), Role::Web, &etc, &confd, &initd)
+                .is_err()
+        );
+        assert_eq!(
+            openrc_service_environment(&site2, Role::Web, &etc, &confd, &initd)
+                .unwrap()
+                .map(|e| e.files),
+            Some(vec![etc.join("site2/environment")])
+        );
+        std::fs::remove_file(confd.join("corevpn-web")).unwrap();
         // (the server's COREVPN_CONFIG that cannot be read as the services
         // do: the main config refused, as it may run it; an instance its
         // own conf.d names is still its own)

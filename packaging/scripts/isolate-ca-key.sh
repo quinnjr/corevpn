@@ -238,7 +238,9 @@ env_value() {
                     continue
                 }
                 if (openrc == 1 && c == "#" && ws) { return "" }
-                ws = (c ~ /[ \t\r\f\v]/)
+                # (the shell blanks alone: another, e.g. a form feed, is
+                # part of a word, as setup reads it)
+                ws = (c ~ /[ \t]/)
             }
             return open
         }
@@ -483,7 +485,10 @@ env_value() {
                 next
             }
             if (openrc == 1 && v !~ /^["\047]/) {
-                sub(/[ \t\r\f\v]+#.*$/, "", v)
+                # (a comment after a space or tab alone, as the shell and
+                # setup read it: after a form feed, it is part of the value,
+                # refused below as a blank in it)
+                sub(/[ \t]+#.*$/, "", v)
                 # (an escape or other shell syntax, which the shell reads
                 # otherwise, as setup refuses it: kept as written)
                 if (v ~ /[\\;&|<>()$`"\047*?[]/ || v ~ /^~/) { last = v; kept = 1; at = NR; next }
