@@ -243,13 +243,23 @@ fn openrc_server_user(
     if same_place(&runs(server_config.clone()), config) {
         return Ok(server_user);
     }
+    let mut unclear = None;
     for script in std::fs::read_dir(initd).into_iter().flatten().flatten() {
         let name = script.file_name().to_string_lossy().into_owned();
         if !name.starts_with("corevpn-server.") {
             continue;
         }
         let own = confd.join(&name);
-        let own_config = read(&own, "COREVPN_CONFIG")?;
+        // (one whose conf.d is unclear: noted and skipped, as
+        // openrc_service_environment skips it; said only if no service is
+        // found running `config`)
+        let own_config = match read(&own, "COREVPN_CONFIG") {
+            Ok(value) => value,
+            Err(e) => {
+                unclear.get_or_insert(e);
+                continue;
+            }
+        };
         let config_runs = runs(if own_config.is_some() {
             own_config
         } else {
@@ -263,7 +273,10 @@ fn openrc_server_user(
             });
         }
     }
-    Ok(None)
+    match unclear {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
 }
 
 /// Gives `dir`, a data directory setup just made, to the VPN server's user
@@ -2558,6 +2571,18 @@ mod tests {
         // (inheriting it: the server's)
         std::fs::write(confd.join("corevpn-server.office"), "COREVPN_CONFIG=\n").unwrap();
         assert_eq!(user(&main).as_deref(), Some("a"));
+        // (another instance's unclear conf.d: skipped, office still found)
+        std::fs::write(initd.join("corevpn-server.lab"), "").unwrap();
+        std::fs::write(
+            confd.join("corevpn-server.lab"),
+            "COREVPN_CONFIG=\"/srv/a\"/config.toml\n",
+        )
+        .unwrap();
+        assert_eq!(user(&main).as_deref(), Some("a"));
+        // (and said when nothing else runs the config: it may be lab's)
+        let other = etc.join("other.toml");
+        std::fs::write(&other, "").unwrap();
+        assert!(openrc_server_user(&other, &etc, &confd, &initd).is_err());
     }
 
     #[test]
