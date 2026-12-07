@@ -251,69 +251,78 @@ env_value() {
                 next
             }
         }
-        # (under OpenRC, a line that may set this variable other than as a
-        # plain assignment opening it, e.g. `A=1 VAR=/x`, `X=1;VAR=/x`,
-        # `: ${VAR:=/x}`, or one sourcing another file: kept as written, as
-        # setup keeps it; never text inside another value, e.g. X="a VAR=b")
+        # (under OpenRC, as setup reads it, by what it allows: this variable
+        # only as a plain assignment opening the line, as a read ($VAR,
+        # ${VAR}) or on a line of bare names after export or readonly; any
+        # other mention, quoted or not, and any `.`, `source` or `eval`,
+        # which may set anything, is kept as written. A comment is not read)
         openrc == 1 {
             w = $0
             sub(/^[ \t\r\f\v]+/, "", w)
-            sub(/^export[ \t\r\f\v]+/, "", w)
-            beside = (w ~ /^(\.|source)([ \t\r\f\v]|$)/)
-            # (as setup reads it: an assignment of it as another word, one
-            # in an expansion, e.g. `${VAR:=x}`, even in double quotes, or
-            # a mention with a command that may set or clear it: `eval`,
-            # `unset`, `read`, `getopts`; never text inside another value,
-            # a bare name, e.g. `export VAR`, or a read, e.g. `$VAR`)
+            sub(/[ \t\r\f\v]+$/, "", w)
+            exported = (w ~ /^export[ \t\r\f\v]/)
+            if (exported) { sub(/^export[ \t\r\f\v]+/, "", w) }
             q = ""
             ws = 1
-            prev = ""
-            lv = length(var)
-            word = ""
-            invalue = 0
-            mentioned = 0
-            setter = 0
-            for (k = 1; k <= length(w) && !beside; k++) {
+            code = w
+            for (k = 1; k <= length(w); k++) {
                 c = substr(w, k, 1)
-                if (prev !~ /^[A-Za-z0-9_]$/ && substr(w, k, lv) == var \
-                    && substr(w, k + lv, 1) !~ /^[A-Za-z0-9_]$/) {
-                    mentioned = 1
-                    nx = substr(w, k + lv, 2)
-                    if (prev == "{" && q != "\047" \
-                        && (nx == ":=" || substr(nx, 1, 1) == "=")) { beside = 1 }
-                    if (q == "" && !invalue && k > 1 && substr(nx, 1, 1) == "=") { beside = 1 }
-                }
                 if (q != "") {
                     if (c == q) {
                         q = ""
                     } else if (q == "\"" && c == "\\") {
                         k++
                     }
-                    word = word c
-                    prev = c
+                    ws = 0
                     continue
                 }
-                if (c == "#" && ws) { break }
-                if (c ~ /[ \t\r\f\v;&|]/) {
-                    if (word ~ /^(eval|unset|read|getopts)$/) { setter = 1 }
-                    word = ""
-                    invalue = 0
-                    ws = 1
-                    prev = c
-                    continue
+                if (c == "#" && ws) {
+                    code = substr(w, 1, k - 1)
+                    break
                 }
-                if (c == "=" && !invalue && word ~ /^[A-Za-z_][A-Za-z0-9_]*$/) { invalue = 1 }
-                word = word c
                 if (c == "\\") {
                     k++
                 } else if (c == "\"" || c == "\047") {
                     q = c
                 }
-                ws = 0
-                prev = c
+                ws = (c ~ /[ \t\r\f\v;&|()]/)
             }
-            if (word ~ /^(eval|unset|read|getopts)$/) { setter = 1 }
-            if (mentioned && setter) { beside = 1 }
+            beside = 0
+            n = split(code, words, /[ \t\r\f\v;&|()]+/)
+            for (k = 1; k <= n; k++) {
+                u = words[k]
+                gsub(/["\047\\]/, "", u)
+                if (u == "." || u == "source" || u == "eval") { beside = 1 }
+            }
+            n = split(code, words, /[ \t\r\f\v]+/)
+            first = 0
+            if (words[1] == "readonly") {
+                first = 2
+            } else if (exported) {
+                first = 1
+            }
+            bare = (first > 0 && n >= first)
+            for (k = first; bare && k <= n; k++) {
+                if (words[k] !~ /^[A-Za-z_][A-Za-z0-9_]*$/) { bare = 0 }
+            }
+            if (!beside && !bare) {
+                lv = length(var)
+                off = 0
+                while ((p = index(substr(code, off + 1), var)) > 0) {
+                    s0 = off + p
+                    off = s0 + lv - 1
+                    b = ""
+                    if (s0 > 1) { b = substr(code, s0 - 1, 1) }
+                    a = substr(code, s0 + lv, 1)
+                    if (b ~ /^[A-Za-z0-9_]$/ || a ~ /^[A-Za-z0-9_]$/) { continue }
+                    plain = (s0 == 1 && a == "=")
+                    rd = (b == "$" || (b == "{" && s0 > 2 && substr(code, s0 - 2, 1) == "$" && a == "}"))
+                    if (!plain && !rd) {
+                        beside = 1
+                        break
+                    }
+                }
+            }
             if (beside) {
                 last = w
                 sub(/[ \t\r\f\v]+$/, "", last)
@@ -1072,12 +1081,19 @@ clear_stale_rev_files() {
             *) rev_lock="${rev_file}.lock" ;;
         esac
         as_user "${WEB_USER}" '
-            if [ -e "$1" ]; then
-                exec 8<"$1" || exit 1
-            else
-                (umask 077 && : >>"$1") || exit 1
-                exec 8<"$1" || exit 1
+            # (a lock only as a regular file, never through a link or at a
+            # FIFO, which would hang the open: a new one made with
+            # noclobber, so a name put there meanwhile is never followed)
+            if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+                exit 1
             fi
+            if [ ! -e "$1" ]; then
+                (umask 077 && set -C && : >"$1") 2>/dev/null || [ -f "$1" ] || exit 1
+            fi
+            if [ -L "$1" ] || [ ! -f "$1" ]; then
+                exit 1
+            fi
+            exec 8<"$1" || exit 1
             flock -n 8 || exit 1
             case "$0" in
                 *.json.lock) rm -f -- "$0" ;;

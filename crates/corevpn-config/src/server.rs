@@ -227,84 +227,102 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
     env_text_value_as_written(text, var, openrc).0
 }
 
-/// Whether `line` (blanks and `export` stripped), as the shell reads it,
+/// Whether `line` (blanks stripped), as the shell reads it,
 /// may set (or clear) `var` other than as a plain `var=` assignment
-/// opening it: it sources another file (`.` or `source`); assigns `var`
-/// as another word, e.g. `A=1 VAR=x` or `X=1;VAR=x`; assigns it in an
-/// expansion, e.g. `${VAR:=x}`, even in double quotes; or names it with
-/// a command that may set it, `eval`, `unset`, `read` or `getopts`, even
-/// quoted. Never text inside another value, e.g. `X="a VAR=b"` or
-/// `X=a,VAR=b`, a bare name, e.g. `export VAR`, or a read, e.g. `$VAR`.
+/// opening it. Read by what it allows, never by guessing what the shell
+/// may do otherwise: `var` may appear only as that assignment, as a read
+/// (`$VAR`, `${VAR}`), or on a line of bare names after `export` or
+/// `readonly` (`export VAR`, `readonly VAR`); any other mention, quoted or not (e.g. `unset VAR`,
+/// `for VAR in`, `X="a VAR=b"`, `$((VAR=1))`), and any `.`, `source` or
+/// `eval` command, which may set anything, is unclear. A comment is not
+/// read.
 fn mentions_otherwise(line: &str, var: &str) -> bool {
-    let first = line.split_whitespace().next().unwrap_or_default();
-    if first == "." || first == "source" {
-        return true;
-    }
+    // (`export` taken off for the assignment it may open; kept to tell a
+    // line of bare names)
+    let (exported, line) = match line
+        .strip_prefix("export")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+    {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, line),
+    };
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let is_name =
         |w: &str| w.chars().next().is_some_and(|c| !c.is_ascii_digit()) && w.chars().all(ident);
-    let setters = ["eval", "unset", "read", "getopts"];
-    let mut quote = None;
-    let mut word_start = true;
-    let mut prev = None;
-    // (the word so far, and whether it is an assignment's value by now)
-    let mut word = String::new();
-    let mut in_value = false;
-    let mut mentioned = false;
-    let mut setter = false;
-    let mut chars = line.char_indices();
-    while let Some((at, c)) = chars.next() {
-        if !prev.is_some_and(ident) {
-            if let Some(after) = line[at..].strip_prefix(var) {
-                if !after.chars().next().is_some_and(ident) {
-                    mentioned = true;
-                    if prev == Some('{')
-                        && quote != Some('\'')
-                        && (after.starts_with(":=") || after.starts_with('='))
-                    {
-                        return true;
-                    }
-                    if quote.is_none() && !in_value && at > 0 && after.starts_with('=') {
-                        return true;
-                    }
+    let code = {
+        // (up to a comment: `#` starting a word outside quotes)
+        let mut quote = None;
+        let mut end = line.len();
+        let mut word_start = true;
+        let mut chars = line.char_indices();
+        while let Some((at, c)) = chars.next() {
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                } else if q == '"' && c == '\\' {
+                    chars.next();
                 }
+                word_start = false;
+                continue;
             }
-        }
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            } else if q == '"' && c == '\\' {
+            if c == '#' && word_start {
+                end = at;
+                break;
+            }
+            if c == '\\' {
                 chars.next();
+            } else if c == '"' || c == '\'' {
+                quote = Some(c);
             }
-            word.push(c);
-            prev = Some(c);
-            continue;
+            word_start = c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')');
         }
-        if c == '#' && word_start {
-            break;
-        }
-        if c.is_whitespace() || matches!(c, ';' | '&' | '|') {
-            setter |= setters.contains(&word.as_str());
-            word.clear();
-            in_value = false;
-            word_start = true;
-            prev = Some(c);
-            continue;
-        }
-        if c == '=' && !in_value && is_name(&word) {
-            in_value = true;
-        }
-        word.push(c);
-        if c == '\\' {
-            chars.next();
-        } else if c == '"' || c == '\'' {
-            quote = Some(c);
-        }
-        word_start = false;
-        prev = Some(c);
+        &line[..end]
+    };
+    // (a command that may set anything: as any word, quotes and escapes
+    // taken off as the shell takes them, e.g. `"eval"` or `\.`)
+    let unquoted = |w: &str| {
+        w.chars()
+            .filter(|c| !matches!(c, '"' | '\'' | '\\'))
+            .collect::<String>()
+    };
+    if code
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+        .any(|w| matches!(unquoted(w).as_str(), "." | "source" | "eval"))
+    {
+        return true;
     }
-    setter |= setters.contains(&word.as_str());
-    mentioned && setter
+    // (a line of bare names, e.g. `export VAR` or `readonly VAR`)
+    let words: Vec<&str> = code.split_whitespace().collect();
+    let names = match words.strip_prefix(&["readonly"]) {
+        Some(names) => Some(names),
+        None if exported => Some(&words[..]),
+        None => None,
+    };
+    if names.is_some_and(|names| !names.is_empty() && names.iter().all(|w| is_name(w))) {
+        return false;
+    }
+    let bytes = code.as_bytes();
+    let mut at = 0;
+    while let Some(found) = code[at..].find(var) {
+        let start = at + found;
+        let end = start + var.len();
+        at = end;
+        let before = code[..start].chars().next_back();
+        let after = &code[end..];
+        if before.is_some_and(ident) || after.chars().next().is_some_and(ident) {
+            continue;
+        }
+        let plain = start == 0 && after.starts_with('=');
+        let read = before == Some('$')
+            || (before == Some('{')
+                && start >= 2
+                && bytes[start - 2] == b'$'
+                && after.starts_with('}'));
+        if !plain && !read {
+            return true;
+        }
+    }
+    false
 }
 
 /// What an environment file's `line` leaves open for the next, given what
@@ -402,16 +420,16 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
             continue;
         }
         let line = line.trim();
+        // (under OpenRC, a line that may set this variable other than as a
+        // plain assignment opening it (see mentions_otherwise): kept as
+        // written, for the caller to refuse, never guessed)
+        let unclear = openrc && mentions_otherwise(line, var);
         // (`export` and any blank, as a shell reads it)
         let line = line
             .strip_prefix("export")
             .filter(|rest| rest.starts_with(char::is_whitespace))
             .map_or(line, str::trim_start);
-        // (under OpenRC, a line that may set this variable other than as a
-        // plain assignment opening it, e.g. `A=1 VAR=/x`, `X=1;VAR=/x`,
-        // `: ${VAR:=/x}`, or one sourcing another file: kept as written,
-        // for the caller to refuse, never guessed)
-        if openrc && mentions_otherwise(line, var) {
+        if unclear {
             value = Some(line.to_string());
             as_written = true;
             continue;
@@ -2744,10 +2762,9 @@ mod tests {
             env_text_value("COREVPN_CA_KEY= # set later\n", "COREVPN_CA_KEY", true),
             None
         );
-        assert_eq!(
-            env_text_value("COREVPN_CA_KEY = /x\n", "COREVPN_CA_KEY", true),
-            None
-        );
+        // (a command named so, which sets nothing: no plain assignment,
+        // so kept as written under OpenRC, never guessed)
+        assert!(env_text_value_as_written("COREVPN_CA_KEY = /x\n", "COREVPN_CA_KEY", true).1);
         assert_eq!(
             env_text_value("COREVPN_CA_KEY = /x\n", "COREVPN_CA_KEY", false).as_deref(),
             Some("/x")
@@ -3042,6 +3059,19 @@ mod tests {
                     "unset COREVPN_CA_KEY\n",
                     "read COREVPN_CA_KEY\n",
                     "true; unset COREVPN_CA_KEY\n",
+                    "\"unset\" COREVPN_CA_KEY\n",
+                    "\\unset COREVPN_CA_KEY\n",
+                    "for COREVPN_CA_KEY in /x; do :; done\n",
+                    "export -n COREVPN_CA_KEY\n",
+                    "true && . /etc/corevpn/site.env\n",
+                    "X=1; . /etc/other\n",
+                    "eval \"$EXTRA\"\n",
+                    "X=$((COREVPN_CA_KEY=0))\n",
+                    // (allowed only as written: another value's text too)
+                    "COREVPN_EXTRA_ARGS=--opt=x,COREVPN_CA_KEY=y\n",
+                    "OTHER=a#COREVPN_CA_KEY=b\n",
+                    "X='${COREVPN_CA_KEY:=/x}'\n",
+                    "COREVPN_EXTRA_ARGS=\"--note COREVPN_CA_KEY=/x\"\n",
                 ] {
                     let (value, as_written) = env_text_value_as_written(
                         &format!("COREVPN_CA_KEY=/k\n{text}"),
@@ -3051,13 +3081,10 @@ mod tests {
                     assert!(as_written, "{text:?}");
                     assert!(value.is_some());
                 }
-                // (a bare name or a read sets nothing; another value's text
-                // is no assignment: as usual)
+                // (a bare name or a read sets nothing: as usual)
                 for text in [
-                    "COREVPN_CA_KEY=/k\nCOREVPN_EXTRA_ARGS=--opt=x,COREVPN_CA_KEY=y\n",
-                    "COREVPN_CA_KEY=/k\nOTHER=a#COREVPN_CA_KEY=b\n",
-                    "COREVPN_CA_KEY=/k\nX='${COREVPN_CA_KEY:=/x}'\n",
                     "COREVPN_CA_KEY=/k\nunset OTHER\n",
+                    "COREVPN_CA_KEY=/k\n[ -n \"$COREVPN_CA_KEY\" ] || unset OTHER\n",
                     "COREVPN_CA_KEY=/k\nexport COREVPN_CA_KEY\n",
                     "COREVPN_CA_KEY=/k\nexport COREVPN_CA_KEY \n",
                     "COREVPN_CA_KEY=/k\nreadonly COREVPN_CA_KEY\n",
@@ -3070,10 +3097,10 @@ mod tests {
                         "{text:?}"
                     );
                 }
-                // (a mention in a comment, or inside another value: as usual)
+                // (a mention in a comment: as usual)
                 assert_eq!(
                     env_text_value_as_written(
-                        "COREVPN_CA_KEY=/k\n# COREVPN_CA_KEY=/c\nX=1 # Y COREVPN_CA_KEY=/c\nCOREVPN_EXTRA_ARGS=\"--note COREVPN_CA_KEY=/x\"\nY='a COREVPN_CA_KEY=/y'\n",
+                        "COREVPN_CA_KEY=/k\n# COREVPN_CA_KEY=/c\nX=1 # Y COREVPN_CA_KEY=/c\n# eval . source\n",
                         "COREVPN_CA_KEY",
                         openrc
                     ),
