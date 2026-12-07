@@ -167,6 +167,8 @@ echo ""
 if [ -f /run/corevpn-restart-mark ]; then
     %{_prefix}/lib/corevpn/isolate-ca-key --restart-running --since-mark || true
 fi
+# (a web UI %post paused, also when the mark could not be written)
+%{_prefix}/lib/corevpn/isolate-ca-key --start-paused-web || true
 
 %postun server
 # (no restart here: %posttrans restarts running services, except a server

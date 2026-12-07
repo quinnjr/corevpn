@@ -1124,10 +1124,11 @@ impl ServerConfig {
         use std::io::Write;
         let text = self.to_toml()?;
         // (the old text first, written back if the rewrite fails, e.g. on a
-        // full disk: never a config cut short)
+        // full disk; never truncated before the new text is written, so a
+        // process killed between the two leaves text, never an empty file)
         let old = zeroize::Zeroizing::new(std::fs::read(&path)?);
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).truncate(true);
+        options.write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -1136,12 +1137,12 @@ impl ServerConfig {
         let mut file = options.open(&path)?;
         let rewritten = file
             .write_all(text.as_bytes())
+            .and_then(|()| file.set_len(text.len() as u64))
             .and_then(|()| file.sync_all());
         if let Err(e) = rewritten {
-            let restored = file
-                .set_len(0)
-                .and_then(|()| std::io::Seek::rewind(&mut file))
+            let restored = std::io::Seek::rewind(&mut file)
                 .and_then(|()| file.write_all(&old))
+                .and_then(|()| file.set_len(old.len() as u64))
                 .and_then(|()| file.sync_all());
             if let Err(r) = restored {
                 return Err(std::io::Error::other(format!(

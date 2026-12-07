@@ -811,24 +811,36 @@ clear_stale_rev_files() {
     # web UI's user's own and renamed over it. Done as that user, which owns
     # these directories (nothing there is done as root: a name it swaps for a
     # link leads only to its own files); also in an instance's directory)
-    for rev_file in "${REV_ROOT}"/*.json.lock "${REV_ROOT}"/*.json \
-        "${REV_ROOT}"/*/*.json.lock "${REV_ROOT}"/*/*.json; do
+    # (each under its lock, taken without waiting: one held, e.g. by a
+    # `corevpn-server revoke` running now or a web UI started otherwise, is
+    # left as it is, and said; the lists first, their locks after)
+    for rev_file in "${REV_ROOT}"/*.json "${REV_ROOT}"/*/*.json \
+        "${REV_ROOT}"/*.json.lock "${REV_ROOT}"/*/*.json.lock; do
         if [ ! -f "${rev_file}" ] || [ -L "${rev_file}" ] \
             || [ "$(stat -c %U "${rev_file}" 2>/dev/null)" = "${WEB_USER}" ]; then
             continue
         fi
+        if ! command -v flock >/dev/null 2>&1; then
+            warn "${rev_file} is not ${WEB_USER}'s, and flock is missing to take its" \
+                 "lock: give it to ${WEB_USER} yourself (a lock may simply be removed)"
+            continue
+        fi
         case "${rev_file}" in
-            *.json.lock)
-                as_user "${WEB_USER}" 'rm -f -- "$0"' "${rev_file}" \
-                    || warn "could not remove ${rev_file}: remove it yourself"
-                ;;
-            *)
-                as_user "${WEB_USER}" 'umask 022; t="$0.corevpn-tmp"; rm -f -- "$t" \
-                    && cp -- "$0" "$t" && mv -f -- "$t" "$0"' "${rev_file}" \
-                    || warn "could not give ${rev_file} to ${WEB_USER}: copy it as that" \
-                            "user over itself"
-                ;;
+            *.json.lock) rev_lock="${rev_file}" ;;
+            *) rev_lock="${rev_file}.lock" ;;
         esac
+        as_user "${WEB_USER}" '
+            if [ -e "$1" ]; then
+                exec 8<"$1" || exit 1
+                flock -n 8 || exit 1
+            fi
+            case "$0" in
+                *.json.lock) rm -f -- "$0" ;;
+                *) umask 022; t="$0.corevpn-tmp"; rm -f -- "$t" \
+                    && cp -- "$0" "$t" && mv -f -- "$t" "$0" ;;
+            esac' "${rev_file}" "${rev_lock}" \
+            || warn "${rev_file} is not ${WEB_USER}'s, and could not be made so now" \
+                    "(its lock is held, or unreadable): give it to ${WEB_USER} yourself"
     done
 }
 
@@ -1907,6 +1919,7 @@ isolate() {
 case "${1:-}" in
     --restart-running) restart_running "${2:-}"; exit 0 ;;
     --mark-restart) mark_restart; exit 0 ;;
+    --start-paused-web) start_paused_web; exit 0 ;;
     --mask-held) mask_held; exit 0 ;;
     --start-enabled) start_enabled; exit 0 ;;
     --unmask-held) unmask_held; exit 0 ;;

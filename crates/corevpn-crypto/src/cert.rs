@@ -112,7 +112,11 @@ impl CertificateAuthority {
 
         // (only the one certificate checked against the key, re-encoded:
         // never other blocks or text the file holds, e.g. another CA a
-        // writer of ca.crt appended, which client configs would trust)
+        // writer of ca.crt appended, which client configs would trust. A
+        // chain to a root, e.g. for an intermediate CA, is not carried
+        // either: ca.crt is the VPN server's to write, so nothing in it but
+        // the certificate the key proves can be trusted; CoreVPN's own CAs
+        // are self-signed)
         // (with LF line endings, as the rest of a client config)
         let cert_pem = pem::encode_config(
             &pem::Pem::new("CERTIFICATE", der.contents()),
