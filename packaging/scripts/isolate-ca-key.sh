@@ -179,14 +179,20 @@ env_value() {
         function open_after(s, open,    i, n, c, t, ws, cont) {
             # (a trailing backslash only carries its line on: to systemd,
             # more of the same unquoted value, where only a backslash counts)
+            # ("#": a systemd comment ending in a backslash, which systemd
+            # before v254 carries on to the next line, and later ones do
+            # not: that line is read fresh, but unclear)
             cont = (open == "\\")
-            if (cont) { open = "" }
+            if (cont || open == "#") { open = "" }
             n = length(s)
             i = 1
             if (openrc != 1 && open == "" && !cont) {
                 t = s
                 sub(/^[ \t\r\f\v]+/, "", t)
-                if (t ~ /^[#;]/) { return "" }
+                if (t ~ /^[#;]/) {
+                    if (s ~ /(^|[^\\])(\\\\)*\\$/) { return "#" }
+                    return ""
+                }
                 i = index(s, "=")
                 if (i == 0) { return "" }
                 i++
@@ -242,6 +248,32 @@ env_value() {
                     sub(/[ \t\r\f\v]+$/, "", last)
                     kept = 1
                 }
+                next
+            }
+        }
+        # (under OpenRC, a line setting this variable beside another
+        # assignment, e.g. `A=1 VAR=/x` or `VAR=/x B=2`, both of which the
+        # shell sets: kept as written, as setup keeps it)
+        openrc == 1 {
+            w = $0
+            sub(/^[ \t\r\f\v]+/, "", w)
+            sub(/^export[ \t\r\f\v]+/, "", w)
+            n = split(w, words, /[ \t\r\f\v]+/)
+            m = 0
+            for (k = 1; k <= n; k++) {
+                if (words[k] ~ /^#/) { break }
+                m = k
+            }
+            beside = 0
+            for (k = 2; k <= m; k++) {
+                if (index(words[k], var "=") == 1) { beside = 1 }
+            }
+            if (m > 1 && index(words[1], var "=") == 1 \
+                && words[2] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { beside = 1 }
+            if (beside) {
+                last = w
+                sub(/[ \t\r\f\v]+$/, "", last)
+                kept = 1
                 next
             }
         }

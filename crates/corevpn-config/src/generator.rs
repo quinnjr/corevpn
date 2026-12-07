@@ -421,6 +421,19 @@ fn owner_of(like: &Path, dir: &Path, root_yields: bool) -> Option<std::fs::Metad
             }
         }
     }
+    // (nor an old file's owner, when that is the directory's own, e.g. a
+    // CA key an older setup gave the server's user)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !root_yields {
+            if let (Some(f), Some(d)) = (&file, &dir) {
+                if f.uid() != 0 && f.uid() == d.uid() {
+                    return None;
+                }
+            }
+        }
+    }
     file.or_else(|| dir.filter(|_| root_yields))
 }
 
@@ -608,9 +621,11 @@ fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
 /// Whether `path` is anywhere under `data_dir` (e.g. `keys/ca.key`): a
 /// CA key there never takes the directory's owner, the server's user
 fn in_data_dir(path: &Path, data_dir: &Path) -> bool {
-    path.ancestors()
-        .skip(1)
-        .any(|dir| crate::server::same_place(dir, data_dir))
+    // (resolved, `..` and links followed: never `data/../elsewhere`)
+    use crate::server::joined;
+    let path = joined(path, Path::new("."));
+    let data_dir = joined(data_dir, Path::new("."));
+    path != data_dir && path.starts_with(&data_dir)
 }
 
 /// Writes `count` newlines to `file`, in bounded chunks: never a buffer
@@ -1983,6 +1998,12 @@ mod tests {
         assert!(in_data_dir(&data.join("keys").join("ca.key"), &data));
         assert!(!in_data_dir(&dir.path().join("ca.key"), &data));
         assert!(!in_data_dir(&data, &data));
+        // (out of it through `..`)
+        assert!(!in_data_dir(&data.join("..").join("ca.key"), &data));
+        assert!(!in_data_dir(
+            &data.join("keys").join("..").join("..").join("k"),
+            &data
+        ));
     }
 
     #[cfg(unix)]
@@ -2012,10 +2033,16 @@ mod tests {
         // (a new CA key in the server's data directory: never the
         // directory's owner, the server's user, but the writer's)
         assert!(owner_of(&dir.path().join("new.key"), dir.path(), false).is_none());
-        assert_eq!(
-            ino(owner_of(&key, dir.path(), false)),
-            ino(std::fs::metadata(&key).ok())
-        );
+        // (nor an old key's owner, when that is the directory's own; any
+        // other's it keeps, e.g. root's)
+        let mine =
+            std::fs::metadata(&key).unwrap().uid() == std::fs::metadata(dir.path()).unwrap().uid();
+        let kept = owner_of(&key, dir.path(), false);
+        if mine && !nix::unistd::geteuid().is_root() {
+            assert!(kept.is_none());
+        } else {
+            assert_eq!(ino(kept), ino(std::fs::metadata(&key).ok()));
+        }
     }
 
     #[cfg(unix)]

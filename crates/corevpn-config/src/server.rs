@@ -216,6 +216,27 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
     env_text_value_as_written(text, var, openrc).0
 }
 
+/// Whether `line`, as the shell reads it, may set `var` beside another
+/// word: `var=` after the first word (up to a comment), or first and
+/// followed by another assignment
+fn sets_beside_another(line: &str, var: &str) -> bool {
+    let words: Vec<&str> = line
+        .split_whitespace()
+        .take_while(|w| !w.starts_with('#'))
+        .collect();
+    let sets = |w: &str, name: &str| w.strip_prefix(name).is_some_and(|r| r.starts_with('='));
+    let assigns = |w: &str| {
+        w.split_once('=').is_some_and(|(name, _)| {
+            name.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    words.iter().skip(1).any(|w| sets(w, var))
+        || (words.len() > 1 && sets(words[0], var) && assigns(words[1]))
+}
+
 /// What an environment file's `line` leaves open for the next, given what
 /// the lines before it left open (`open`): a quote (`'` or `"`), a
 /// trailing backslash (`\\`), or nothing. Under OpenRC as the shell reads
@@ -224,13 +245,17 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
 fn env_line_leaves_open(line: &str, open: Option<char>, openrc: bool) -> Option<char> {
     // (a trailing backslash only carries its line on: to systemd, more of
     // the same unquoted value, where only a backslash counts)
+    // (`#`: a systemd comment ending in a backslash, which systemd before
+    // v254 carries on to the next line, and later ones do not: that line
+    // is read fresh, but unclear)
     let continued = open == Some('\\');
-    let mut open = open.filter(|c| *c != '\\');
+    let mut open = open.filter(|c| *c != '\\' && *c != '#');
     let mut chars = line.chars().peekable();
     if !openrc && open.is_none() && !continued {
         let t = line.trim_start();
         if t.starts_with(['#', ';']) {
-            return None;
+            let ending = line.chars().rev().take_while(|c| *c == '\\').count();
+            return (ending % 2 == 1).then_some('#');
         }
         let (_, value) = line.split_once('=')?;
         let value = value.trim_start();
@@ -312,6 +337,15 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
             .strip_prefix("export")
             .filter(|rest| rest.starts_with(char::is_whitespace))
             .map_or(line, str::trim_start);
+        // (under OpenRC, a line setting this variable beside another
+        // assignment, e.g. `A=1 VAR=/x` or `VAR=/x B=2`, both of which the
+        // shell sets: kept as written, for the caller to refuse, never
+        // guessed)
+        if openrc && sets_beside_another(line, var) {
+            value = Some(line.to_string());
+            as_written = true;
+            continue;
+        }
         // (blanks around `=` too, as systemd reads the file; under OpenRC,
         // where the shell reads it, `VAR =` is no assignment, and a blank
         // right after `=` ends an empty value)
@@ -2899,6 +2933,38 @@ mod tests {
                 let (value, as_written) = env_text_value_as_written(text, "COREVPN_CA_KEY", openrc);
                 assert!(as_written, "{text:?} (openrc: {openrc})");
                 assert!(value.is_some());
+            }
+            // (more than one assignment on a line, under OpenRC)
+            if openrc {
+                for text in [
+                    "COREVPN_REVOCATION_LIST=/r/list.json COREVPN_CA_KEY=/x\n",
+                    "COREVPN_CA_KEY=/x COREVPN_REVOCATION_LIST=/r/list.json\n",
+                    "export A=1 COREVPN_CA_KEY=/x\n",
+                ] {
+                    let (value, as_written) =
+                        env_text_value_as_written(text, "COREVPN_CA_KEY", openrc);
+                    assert!(as_written, "{text:?}");
+                    assert!(value.is_some());
+                }
+                // (a command after it, or a mention in a comment: as usual)
+                assert_eq!(
+                    env_text_value_as_written(
+                        "COREVPN_CA_KEY=/k\nCOREVPN_CA_KEY=/x cmd\n# COREVPN_CA_KEY=/c\nX=1 # Y COREVPN_CA_KEY=/c\n",
+                        "COREVPN_CA_KEY",
+                        openrc
+                    ),
+                    (Some("/k".to_string()), false)
+                );
+            } else {
+                // (a comment ending in a backslash: older systemd carries it
+                // on to the next line, newer does not)
+                let text = "# moved the key \\\nCOREVPN_CA_KEY=/x\n";
+                assert!(env_text_value_as_written(text, "COREVPN_CA_KEY", openrc).1);
+                let text = "# a path \\\\\nCOREVPN_CA_KEY=/k\n";
+                assert_eq!(
+                    env_text_value_as_written(text, "COREVPN_CA_KEY", openrc),
+                    (Some("/k".to_string()), false)
+                );
             }
             // (closed, or a comment's quote: read as usual)
             for text in [

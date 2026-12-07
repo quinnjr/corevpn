@@ -554,13 +554,17 @@ fn new_pki_locations_with(
             );
         }
     }
-    // (a key in the data directory, e.g. a relative one, is the VPN
-    // server's user's: allowed, but it can then issue certificates)
+    // (a key in the data directory, e.g. a relative one: written root's
+    // when setup runs as root, never the data directory's owner's; as the
+    // server's user, that user's, within the server's reach)
     if key_in_data_dir(&key_path, data_dir) {
         eprintln!(
-            "Note: the CA key {} is in the data directory, within the VPN server's \
-             reach. To keep it out, set COREVPN_CA_KEY to a place only the issuing \
-             user can read (e.g. /var/lib/corevpn-ca/ca.key, which the packages use).",
+            "Note: the CA key {} is in the data directory. Written by root, it stays \
+             root's (mode 0600), so only a web UI run as root can issue from it; \
+             written by the VPN server's user, the server can issue certificates. \
+             Set COREVPN_CA_KEY to a place only the issuing user can read instead \
+             (e.g. /var/lib/corevpn-ca/ca.key, owned by the web UI's user, as the \
+             packages do).",
             key_path.display()
         );
     }
