@@ -1188,6 +1188,17 @@ impl ServerConfig {
     /// old one's owner) rewrites it in place, which keeps its owner, group
     /// and mode, unless that would leave a secret readable by all.
     pub fn save(&self, path: &Path) -> Result<()> {
+        // (a link to nothing yet, e.g. one configuration management owns:
+        // refused, never replaced by a file of its own, the target left
+        // unwritten)
+        if path.is_symlink() && !path.exists() {
+            return Err(crate::ConfigError::ValidationError(format!(
+                "{} is a link to {}, which does not exist: create it first (or \
+                 remove the link), then save again",
+                path.display(),
+                std::fs::read_link(path).unwrap_or_default().display()
+            )));
+        }
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         // (a name of its own: another save at the same time never removes
         // or renames it)
@@ -2655,6 +2666,18 @@ mod tests {
             env_text_value_as_written("COREVPN_CA_KEY='$BASE/ca.key'\n", "COREVPN_CA_KEY", true);
         assert!(!as_written);
         assert_eq!(value.as_deref(), Some("$BASE/ca.key"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_through_a_link_to_nothing_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(dir.path().join("managed.toml"), &link).unwrap();
+        let config = ServerConfig::default_config("vpn.example.com");
+        assert!(config.save(&link).is_err());
+        assert!(link.is_symlink());
+        assert!(!dir.path().join("managed.toml").exists());
     }
 
     #[test]

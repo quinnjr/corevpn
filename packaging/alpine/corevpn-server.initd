@@ -154,6 +154,45 @@ read_pid() {
     fi
 }
 
+# old_processes: while the pidfile older scripts shared remains (root's,
+# as start-stop-daemon wrote it: never one the service user put there),
+# the processes on this host running this program's subcommand that no
+# service's pidfile names, one of which may be this service's, started
+# before the upgrade; once there are none, that pidfile is removed
+old_processes() {
+    opr_legacy="/run/corevpn/${RC_SVCNAME%%.*}.pid"
+    if [ ! -f "${opr_legacy}" ] || [ -L "${opr_legacy}" ] \
+        || [ "$(stat -c %u "${opr_legacy}" 2>/dev/null)" != 0 ]; then
+        return 0
+    fi
+    opr_nl='
+'
+    opr_kind="${command}${opr_nl}${command_args%% *}"
+    opr_ns="$(readlink /proc/self/ns/pid 2>/dev/null)"
+    opr_claimed=" "
+    for opr_file in /run/corevpn-server*.pid /run/corevpn-web*.pid; do
+        opr_claimed="${opr_claimed}$(read_pid "${opr_file}") "
+    done
+    opr_loose=""
+    for opr_cmdline in /proc/[0-9]*/cmdline; do
+        opr_pid="${opr_cmdline#/proc/}"
+        opr_pid="${opr_pid%/cmdline}"
+        if [ "$(readlink "/proc/${opr_pid}/ns/pid" 2>/dev/null)" != "${opr_ns}" ]; then
+            continue
+        fi
+        case "${opr_claimed}" in
+            *" ${opr_pid} "*) continue ;;
+        esac
+        case "$({ tr '\0' '\n' < "/proc/${opr_pid}/cmdline"; } 2>/dev/null)" in
+            "${opr_kind}" | "${opr_kind}${opr_nl}"*) opr_loose="${opr_loose} ${opr_pid}" ;;
+        esac
+    done
+    if [ -z "${opr_loose}" ]; then
+        rm -f "${opr_legacy}"
+    fi
+    printf '%s' "${opr_loose# }"
+}
+
 own_pidfile() {
     # (its words, as this script runs it)
     # shellcheck disable=SC2086
@@ -229,34 +268,13 @@ own_pidfile() {
         # last: told only by being one no service's pidfile names, so
         # refused while any such runs this program's subcommand, never
         # taken for "not running" and left alongside a new one)
-        op_legacy="/run/corevpn/${RC_SVCNAME%%.*}.pid"
-        if [ -f "${op_legacy}" ]; then
-            op_kind="${command}${op_nl}${command_args%% *}"
-            op_claimed=" "
-            for op_file in /run/corevpn-server*.pid /run/corevpn-web*.pid; do
-                op_claimed="${op_claimed}$(read_pid "${op_file}") "
-            done
-            op_loose=""
-            for op_cmdline in /proc/[0-9]*/cmdline; do
-                op_pid="${op_cmdline#/proc/}"
-                op_pid="${op_pid%/cmdline}"
-                if [ "$(readlink "/proc/${op_pid}/ns/pid" 2>/dev/null)" != "${op_ns}" ]; then
-                    continue
-                fi
-                case "${op_claimed}" in
-                    *" ${op_pid} "*) continue ;;
-                esac
-                case "$(op_args "${op_pid}")" in
-                    "${op_kind}" | "${op_kind}${op_nl}"*) op_loose="${op_loose} ${op_pid}" ;;
-                esac
-            done
-            if [ -n "${op_loose}" ]; then
-                eerror "${RC_SVCNAME}: process(es)${op_loose} run ${command} ${command_args%% *}," \
-                    "started before the upgrade (no service's pidfile names them): one may" \
-                    "be this service's. Stop it yourself if so; once none is, remove" \
-                    "${op_legacy}"
-                return 2
-            fi
+        op_loose="$(old_processes)"
+        if [ -n "${op_loose}" ]; then
+            eerror "${RC_SVCNAME}: process(es) ${op_loose} run ${command} ${command_args%% *}," \
+                "started before the upgrade (no service's pidfile names them): one may" \
+                "be this service's. Stop it yourself if so; once none is, remove" \
+                "/run/corevpn/${RC_SVCNAME%%.*}.pid"
+            return 2
         fi
         return 1
     fi
@@ -306,6 +324,8 @@ started_at() {
 # (its pidfile is this script's own, naming the process it started: see
 # own_pidfile)
 start_post() {
+    # (the pidfile older scripts shared, gone once nothing it may name runs)
+    old_processes >/dev/null
     sp_pid="$(read_pid "${pidfile}")"
     sp_at="$(started_at "${sp_pid}")"
     if [ -n "${sp_at}" ]; then

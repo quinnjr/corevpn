@@ -74,10 +74,21 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
             }
         }
     }
+    // (OpenRC sources each, as root: the main services' and every
+    // instance's or web UI copy's, corevpn-server.NAME and corevpn-web.NAME)
     let mut files = vec![
         PathBuf::from("/etc/conf.d/corevpn-server"),
         PathBuf::from("/etc/conf.d/corevpn-web"),
     ];
+    if let Ok(entries) = std::fs::read_dir("/etc/conf.d") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("corevpn-server.") || name.starts_with("corevpn-web.") {
+                files.push(entry.path());
+            }
+        }
+    }
     for config in &configs {
         files.push(config.clone());
         files.push(staged_config_of(config));

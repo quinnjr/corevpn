@@ -1246,6 +1246,16 @@ restart_running() {
             if [ -z "${conf}" ]; then
                 conf=/etc/corevpn/config.toml
             fi
+            # (an instance running the main config itself, as the main
+            # server does: never restarted as if it were the main one)
+            if [ "$(norm "${conf}")" = /etc/corevpn/config.toml ]; then
+                if rc-service "${svc}" status >/dev/null 2>&1 9>&-; then
+                    warn "${svc} runs the main config, /etc/corevpn/config.toml, as" \
+                         "corevpn-server does: it was not restarted; give it a config of" \
+                         "its own (COREVPN_CONFIG in /etc/conf.d/${svc}), then restart it"
+                fi
+                continue
+            fi
             # (only a config this helper checks, and moved the key and list
             # of: the main one or /etc/corevpn/NAME/config.toml; another
             # may not start again, e.g. with a ta.key it cannot read)
