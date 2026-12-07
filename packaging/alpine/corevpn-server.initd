@@ -11,6 +11,13 @@ description_claim="Record the running process in this service's own pidfile"
 
 command="/usr/bin/corevpn-server"
 command_args="run --config ${COREVPN_CONFIG:-/etc/corevpn/config.toml}"
+# (conf.d's ghost mode and extra arguments)
+if [ "${COREVPN_GHOST_MODE:-}" = yes ]; then
+    command_args="${command_args} --ghost"
+fi
+if [ -n "${COREVPN_EXTRA_ARGS:-}" ]; then
+    command_args="${command_args} ${COREVPN_EXTRA_ARGS}"
+fi
 # (group corevpn always: ta.key is shared with it, and the revocation
 # list's directory, the web UI's, is readable by it)
 command_user="${COREVPN_USER:-corevpn}:corevpn"

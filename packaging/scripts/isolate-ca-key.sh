@@ -934,11 +934,14 @@ pause_web() {
         # upgrade, keeps one pidfile for every copy, and stops whichever
         # process it names: with more than one running, none is stopped
         # through it, and the admin is told)
+        # (the processes older scripts started, noted first: stopped here
+        # through the new scripts, which tell them by the note)
+        note_upgrade
         if ! grep -q '^own_pidfile()' /etc/init.d/corevpn-web 2>/dev/null; then
             pw_running=0
             for pw_script in /etc/init.d/corevpn-web /etc/init.d/corevpn-web.*; do
                 if [ -e "${pw_script}" ] \
-                    && rc-service "${pw_script##*/}" status >/dev/null 2>&1; then
+                    && rc_running "${pw_script##*/}"; then
                     pw_running=$((pw_running + 1))
                 fi
             done
@@ -957,7 +960,7 @@ pause_web() {
                 continue
             fi
             pw_svc="${pw_script##*/}"
-            if rc-service "${pw_svc}" status >/dev/null 2>&1 \
+            if rc_running "${pw_svc}" \
                 && rc-service "${pw_svc}" stop >/dev/null 2>&1; then
                 web_paused="${web_paused:-openrc} ${pw_svc}"
             fi
@@ -1124,6 +1127,46 @@ unhold() {
     fi
 }
 
+# note_upgrade: under OpenRC, notes in root's /run, for each program run
+# by older scripts, that their processes may run: the new scripts then
+# tell those (see old_processes there). Only when older scripts ran it: no
+# service of it has a pidfile of its own, which this release's scripts,
+# or a supervisor, always write, while its processes run; their shared
+# pidfile itself may be gone, e.g. removed by one instance stopping while
+# others ran. The new scripts drop the note once no process it may name
+# runs.
+note_upgrade() {
+    for nu_prog in corevpn-server corevpn-web; do
+        # (its subcommand: the server's `run`, the web UI's `web`)
+        nu_sub=run
+        if [ "${nu_prog}" = corevpn-web ]; then
+            nu_sub=web
+        fi
+        nu_own=""
+        for nu_file in "/run/${nu_prog}.pid" "/run/${nu_prog}".*.pid; do
+            if [ -e "${nu_file}" ]; then
+                nu_own=1
+            fi
+        done
+        # (the program wherever installed, e.g. install.sh's /usr/local)
+        if [ -z "${nu_own}" ] && [ ! -e "/run/corevpn-old-${nu_prog}" ] \
+            && pgrep -f "(^|/)corevpn-server ${nu_sub}( |$)" >/dev/null 2>&1; then
+            : > "/run/corevpn-old-${nu_prog}"
+        fi
+    done
+}
+
+# rc_running SERVICE: whether OpenRC's SERVICE runs: started, or "crashed",
+# as one an older script started shows once the pidfile it shared is gone
+# (its process is found by the new script's stop)
+rc_running() {
+    rc-service "$1" status >/dev/null 2>&1 9>&-
+    case $? in
+        0 | 32) return 0 ;;
+    esac
+    return 1
+}
+
 # restart_running: restarts the running VPN servers (except held ones) and
 # web UI, with the units or init scripts an upgrade just installed
 # mark_restart: notes when an upgrade began (wall-clock microseconds, UTC,
@@ -1226,39 +1269,14 @@ restart_running() {
         # (restarting the main server restarts the web UI, which needs it,
         # with it: never a second time)
         rr_main=""
-        # (the pidfiles the older scripts shared, while they remain, noted
-        # in root's /run, where the service user cannot remove the note:
-        # the new scripts then tell the processes those started, see
-        # old_processes there)
-        # (only when older scripts ran it: no service of it has a pidfile
-        # of its own, which this release's scripts, or a supervisor, always
-        # write, while its processes run; their shared pidfile itself may
-        # be gone, e.g. removed by one instance stopping while others ran.
-        # The new scripts drop the note once no process it may name runs)
-        for rr_prog in corevpn-server corevpn-web; do
-            # (its subcommand: the server's `run`, the web UI's `web`)
-            rr_sub=run
-            if [ "${rr_prog}" = corevpn-web ]; then
-                rr_sub=web
-            fi
-            rr_own=""
-            for rr_file in "/run/${rr_prog}.pid" "/run/${rr_prog}".*.pid; do
-                if [ -e "${rr_file}" ]; then
-                    rr_own=1
-                fi
-            done
-            if [ -z "${rr_own}" ] && [ ! -e "/run/corevpn-old-${rr_prog}" ] \
-                && pgrep -f "^/usr/bin/corevpn-server ${rr_sub}( |$)" >/dev/null 2>&1; then
-                : > "/run/corevpn-old-${rr_prog}"
-            fi
-        done
+        note_upgrade
         # (a held one left running, as an older script started it, names
         # its process in its new pidfile: never taken for another service's)
         if [ -f "${HOLD}" ] && grep -qxF corevpn-server.service "${HOLD}"; then
             rc-service corevpn-server claim >/dev/null 2>&1 9>&- || true
         fi
         if ! { [ -f "${HOLD}" ] && grep -qxF corevpn-server.service "${HOLD}"; } \
-            && rc-service corevpn-server status >/dev/null 2>&1 9>&-; then
+            && rc_running corevpn-server; then
             if rc-service corevpn-server restart >/dev/null 2>&1 9>&-; then
                 rr_main=1
             else
@@ -1291,7 +1309,7 @@ restart_running() {
             # (an instance running the main config itself, as the main
             # server does: never restarted as if it were the main one)
             if [ "$(norm "${conf}")" = /etc/corevpn/config.toml ]; then
-                if rc-service "${svc}" status >/dev/null 2>&1 9>&-; then
+                if rc_running "${svc}"; then
                     warn "${svc} runs the main config, /etc/corevpn/config.toml, as" \
                          "corevpn-server does: it was not restarted; give it a config of" \
                          "its own (COREVPN_CONFIG in /etc/conf.d/${svc}), then restart it"
@@ -1304,7 +1322,7 @@ restart_running() {
             case "${conf}" in
                 /etc/corevpn/config.toml | /etc/corevpn/*/config.toml) ;;
                 *)
-                    if rc-service "${svc}" status >/dev/null 2>&1 9>&-; then
+                    if rc_running "${svc}"; then
                         warn "${svc} runs ${conf}, which this helper does not handle" \
                              "(only /etc/corevpn/config.toml and /etc/corevpn/NAME/config.toml):" \
                              "its CA key was not moved out of its reach, and it was not" \
@@ -1318,7 +1336,7 @@ restart_running() {
                 rc-service "${svc}" claim >/dev/null 2>&1 9>&- || true
                 continue
             fi
-            if rc-service "${svc}" status >/dev/null 2>&1 9>&-; then
+            if rc_running "${svc}"; then
                 if rc-service "${svc}" restart >/dev/null 2>&1 9>&-; then
                     rr_instances="${rr_instances:-} ${svc}"
                 else
