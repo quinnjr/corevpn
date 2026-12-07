@@ -667,6 +667,19 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     // (beside the file a linked config leads to, which it replaces; with
     // the old one's owner and mode, e.g. the packages' root:corevpn 0640,
     // never root's umask: it may hold the OAuth client secret)
+    // (a link to nothing yet, e.g. one configuration management owns:
+    // refused, as ServerConfig::save refuses it, never replaced by a file
+    // of its own with the target left unwritten)
+    if config_path.is_symlink() && !config_path.exists() {
+        anyhow::bail!(
+            "{} is a link to {}, which does not exist: create it first (or remove \
+             the link), then run setup again",
+            config_path.display(),
+            std::fs::read_link(&config_path)
+                .unwrap_or_default()
+                .display()
+        );
+    }
     let staged_config = staged_config_of(&config_path);
     let config_path = std::fs::canonicalize(&config_path).unwrap_or(config_path);
     // (one mounted on its own is rewritten in place: refused now, if that

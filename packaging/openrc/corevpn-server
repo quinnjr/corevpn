@@ -310,10 +310,20 @@ own_pidfile() {
 # The running process, found as stop finds it, named in this service's own
 # pidfile
 claim() {
+    # (a supervised one's pidfile is its supervisor's, never the server's)
+    if [ -n "${supervisor:-}" ]; then
+        return 0
+    fi
     ebegin "Recording ${name}'s process"
     own_pidfile
-    [ $? -eq 0 ]
-    eend $?
+    if [ $? -ne 0 ]; then
+        eend 1
+        return 1
+    fi
+    # (and as start_post records one it started: trusted after conf.d
+    # changes while it runs)
+    start_post
+    eend 0
 }
 
 stop() {
