@@ -234,141 +234,165 @@ env_value() {
             }
             return open
         }
+        # (under OpenRC, whether logical line s (the lines a quote or a
+        # backslash carries on joined by a newline) is outside the plain
+        # form, as setup reads it, by what it allows: a blank line or a
+        # comment; words each a NAME=value assignment; or export or
+        # readonly and words each a name or such an assignment. Anything
+        # else is a command, which may set anything, as is any ; & | ( ) <
+        # > or backquote outside quotes and $(...). Within that form var
+        # may appear only as the name of the assignment opening the line
+        # (after export), else only as a read ($VAR, ${VAR}))
+        function unclear(s,    i, n, c, q, depth, w, inw, nw, words, k, st, bare, eq, name, val, off, p, s0, b0, a0, rd, lv) {
+            n = length(s)
+            q = ""
+            depth = 0
+            w = ""
+            inw = 0
+            nw = 0
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (q != "") {
+                    w = w c
+                    if (c == q) {
+                        q = ""
+                    } else if (q == "\"" && c == "\\") {
+                        i++
+                        w = w substr(s, i, 1)
+                    }
+                    continue
+                }
+                if (c == "\\") {
+                    i++
+                    if (substr(s, i, 1) != "\n") {
+                        inw = 1
+                        w = w c substr(s, i, 1)
+                    }
+                    continue
+                }
+                if (c == "\"" || c == "\047") {
+                    inw = 1
+                    q = c
+                    w = w c
+                    continue
+                }
+                if (depth > 0) {
+                    w = w c
+                    if (c == "(") {
+                        depth++
+                    } else if (c == ")") {
+                        depth--
+                    }
+                    continue
+                }
+                if (c == "$" && substr(s, i + 1, 1) == "(") {
+                    inw = 1
+                    w = w "$("
+                    i++
+                    depth = 1
+                    continue
+                }
+                if (c == "#" && !inw) { break }
+                if (c ~ /[ \t\r\f\v\n]/) {
+                    if (inw) {
+                        words[++nw] = w
+                        w = ""
+                        inw = 0
+                    }
+                    continue
+                }
+                if (c ~ /[;&|()<>`]/) { return 1 }
+                inw = 1
+                w = w c
+            }
+            if (q != "" || depth > 0) { return 1 }
+            if (inw) { words[++nw] = w }
+            if (nw == 0) { return 0 }
+            st = 1
+            bare = 0
+            if (words[1] == "export" || words[1] == "readonly") {
+                st = 2
+                bare = 1
+            }
+            for (k = st; k <= nw; k++) {
+                if (words[k] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { continue }
+                if (bare && words[k] ~ /^[A-Za-z_][A-Za-z0-9_]*$/) { continue }
+                return 1
+            }
+            lv = length(var)
+            for (k = 1; k <= nw; k++) {
+                eq = index(words[k], "=")
+                if (eq > 0) {
+                    name = substr(words[k], 1, eq - 1)
+                    val = substr(words[k], eq + 1)
+                } else {
+                    name = words[k]
+                    val = ""
+                }
+                if (name == var && eq > 0) {
+                    # (only as the assignment opening the line, never one
+                    # after readonly)
+                    if (k != st || words[1] == "readonly") { return 1 }
+                    continue
+                }
+                off = 0
+                while ((p = index(substr(val, off + 1), var)) > 0) {
+                    s0 = off + p
+                    off = s0 + lv - 1
+                    b0 = ""
+                    if (s0 > 1) { b0 = substr(val, s0 - 1, 1) }
+                    a0 = substr(val, s0 + lv, 1)
+                    if (b0 ~ /^[A-Za-z0-9_]$/ || a0 ~ /^[A-Za-z0-9_]$/) { continue }
+                    rd = (b0 == "$" || (b0 == "{" && s0 > 2 && substr(val, s0 - 2, 1) == "$" && a0 == "}"))
+                    if (!rd) { return 1 }
+                }
+            }
+            return 0
+        }
         { sub(/\r$/, "") }
-        # (a line another value carries on is part of it, never an
-        # assignment: one that looks like this one is kept as written, as
-        # setup keeps it)
         {
             was = state
             state = open_after($0, state)
-            if (was != "") {
-                if ($0 ~ ("^[ \t\r\f\v]*(export[ \t\r\f\v]+)?" var "[ \t\r\f\v]*=")) {
-                    last = $0
-                    sub(/^[ \t\r\f\v]+/, "", last)
-                    sub(/[ \t\r\f\v]+$/, "", last)
-                    kept = 1
-                }
-                next
-            }
         }
-        # (under OpenRC, as setup reads it, by what it allows: this variable
-        # only as a plain assignment opening the line, as a read ($VAR,
-        # ${VAR}) or on a line of bare names after export or readonly; any
-        # other mention, quoted or not, and any `.`, `source` or `eval`,
-        # which may set anything, is kept as written. A comment is not read)
-        openrc == 1 {
-            w = $0
-            sub(/^[ \t\r\f\v]+/, "", w)
-            sub(/[ \t\r\f\v]+$/, "", w)
-            exported = (w ~ /^export[ \t\r\f\v]/)
-            if (exported) { sub(/^export[ \t\r\f\v]+/, "", w) }
-            q = ""
-            ws = 1
-            code = w
-            for (k = 1; k <= length(w); k++) {
-                c = substr(w, k, 1)
-                if (q != "") {
-                    if (c == q) {
-                        q = ""
-                    } else if (q == "\"" && c == "\\") {
-                        k++
-                    }
-                    ws = 0
-                    continue
-                }
-                if (c == "#" && ws) {
-                    code = substr(w, 1, k - 1)
-                    break
-                }
-                if (c == "\\") {
-                    k++
-                } else if (c == "\"" || c == "\047") {
-                    q = c
-                }
-                ws = (c ~ /[ \t\r\f\v;&|()]/)
-            }
-            # (a command that may set anything: a word in command position,
-            # at the start or after ; & | ( ) and any assignments, quotes
-            # and escapes taken off; never a word inside a value)
-            beside = 0
-            q = ""
-            u = ""
-            inw = 0
-            cpos = 1
-            wcmd = 0
-            cw = code " "
-            for (k = 1; k <= length(cw) && !beside; k++) {
-                c = substr(cw, k, 1)
-                if (q != "") {
-                    if (c == q) {
-                        q = ""
-                    } else if (q == "\"" && c == "\\") {
-                        k++
-                        u = u substr(cw, k, 1)
-                    } else {
-                        u = u c
-                    }
-                    continue
-                }
-                sep = (c ~ /[;&|()]/)
-                if (c ~ /[ \t\r\f\v]/ || sep) {
-                    if (inw) {
-                        inw = 0
-                        if (wcmd && (u == "." || u == "source" || u == "eval")) { beside = 1 }
-                        cpos = (wcmd && u ~ /^[A-Za-z_][A-Za-z0-9_]*=/)
-                    }
-                    if (sep) { cpos = 1 }
-                    continue
-                }
-                if (!inw) {
-                    inw = 1
-                    wcmd = cpos
-                    u = ""
-                }
-                if (c == "\\") {
-                    k++
-                    u = u substr(cw, k, 1)
-                } else if (c == "\"" || c == "\047") {
-                    q = c
-                } else {
-                    u = u c
-                }
-            }
-            n = split(code, words, /[ \t\r\f\v]+/)
-            first = 0
-            if (words[1] == "readonly") {
-                first = 2
-            } else if (exported) {
-                first = 1
-            }
-            bare = (first > 0 && n >= first)
-            for (k = first; bare && k <= n; k++) {
-                if (words[k] !~ /^[A-Za-z_][A-Za-z0-9_]*$/) { bare = 0 }
-            }
-            if (!beside && !bare) {
-                lv = length(var)
-                off = 0
-                while ((p = index(substr(code, off + 1), var)) > 0) {
-                    s0 = off + p
-                    off = s0 + lv - 1
-                    b = ""
-                    if (s0 > 1) { b = substr(code, s0 - 1, 1) }
-                    a = substr(code, s0 + lv, 1)
-                    if (b ~ /^[A-Za-z0-9_]$/ || a ~ /^[A-Za-z0-9_]$/) { continue }
-                    plain = (s0 == 1 && a == "=")
-                    rd = (b == "$" || (b == "{" && s0 > 2 && substr(code, s0 - 2, 1) == "$" && a == "}"))
-                    if (!plain && !rd) {
-                        beside = 1
-                        break
-                    }
-                }
-            }
-            if (beside) {
-                last = w
+        # (outside OpenRC, a line another value carries on is part of it,
+        # never an assignment: one that looks like this one is kept as
+        # written, as setup keeps it)
+        openrc != 1 && was != "" {
+            if ($0 ~ ("^[ \t\r\f\v]*(export[ \t\r\f\v]+)?" var "[ \t\r\f\v]*=")) {
+                last = $0
+                sub(/^[ \t\r\f\v]+/, "", last)
                 sub(/[ \t\r\f\v]+$/, "", last)
                 kept = 1
-                next
+                at = NR
             }
+            next
+        }
+        # (under OpenRC, each logical line as the shell reads it, the lines
+        # a quote or a backslash carries on joined: the first one outside
+        # the plain form (unclear) makes the whole file so, whatever
+        # follows it, as setup reads it; a value carried over several lines
+        # is plain only if it is another variable value)
+        openrc == 1 {
+            if (was == "") {
+                logical = $0
+                lstart = NR
+            } else {
+                logical = logical "\n" $0
+            }
+            if (state != "") { next }
+            if (!bad) {
+                t = logical
+                sub(/^[ \t\r\f\v]+/, "", t)
+                sub(/^export[ \t\r\f\v]+/, "", t)
+                if (unclear(logical) || (lstart != NR && index(t, var "=") == 1)) {
+                    bad = 1
+                    badat = lstart
+                    badline = logical
+                    sub(/^[ \t\r\f\v]+/, "", badline)
+                    sub(/[ \t\r\f\v]+$/, "", badline)
+                }
+            }
+            if (lstart != NR) { next }
         }
         $0 ~ ("^[ \t\r\f\v]*(export[ \t\r\f\v]+)?" var "[ \t\r\f\v]*=") {
             v = $0
@@ -384,11 +408,11 @@ env_value() {
                 if (w ~ /^[ \t\r\f\v]/) {
                     if (w ~ /^[ \t\r\f\v]*(#.*)?$/) {
                         last = ""
-                        kept = 0
+                        kept = 0; at = NR
                     } else {
                         last = w
                         sub(/^[ \t\r\f\v]+/, "", last)
-                        kept = 1
+                        kept = 1; at = NR
                     }
                     next
                 }
@@ -417,54 +441,67 @@ env_value() {
                         # (a command after it, which may take VAR for
                         # itself alone or, e.g. `:`, leave it set: kept as
                         # written, as setup keeps it)
-                        if (more != "" && more !~ /^#/) { last = v; kept = 1; next }
+                        if (more != "" && more !~ /^#/) { last = v; kept = 1; at = NR; next }
                         # (another quote in the text joined, as setup
                         # refuses it: kept as written)
                         # (or a double-quoted one the shell expands, or any
                         # shell syntax joined, e.g. `"x";`, as setup refuses
                         # them too)
                         if ((q == "\"" && substr(v, 2, end - 1) ~ /[$`\\]/) \
-                            || tail ~ /[\\;&|<>()$`"\047*?[]/) { last = v; kept = 1; next }
+                            || tail ~ /[\\;&|<>()$`"\047*?[]/) { last = v; kept = 1; at = NR; next }
                         last = substr(v, 2, end - 1) tail
-                        kept = 0
+                        kept = 0; at = NR
                         next
                     }
                     if (after ~ /^[ \t\r\f\v]*$/) {
                         last = substr(v, 2, end - 1)
-                        kept = 0
+                        kept = 0; at = NR
                         next
                     }
                     # (other text after the quote: kept as written, quotes
                     # and all, as setup keeps it)
                     last = v
-                    kept = 1
+                    kept = 1; at = NR
                     next
                 }
                 # (a quote not closed on its line: the value goes on past
                 # it; kept as written, as setup keeps it)
                 last = v
-                kept = 1
+                kept = 1; at = NR
                 next
             }
             if (openrc == 1 && v !~ /^["\047]/) {
                 sub(/[ \t\r\f\v]+#.*$/, "", v)
                 # (an escape or other shell syntax, which the shell reads
                 # otherwise, as setup refuses it: kept as written)
-                if (v ~ /[\\;&|<>()$`"\047*?[]/ || v ~ /^~/) { last = v; kept = 1; next }
+                if (v ~ /[\\;&|<>()$`"\047*?[]/ || v ~ /^~/) { last = v; kept = 1; at = NR; next }
                 # (`VAR=x cmd`, which may set VAR for cmd alone or, e.g.
                 # with `:`, for the shell too: kept as written, as setup
                 # keeps it)
-                if (v ~ /[ \t\r\f\v]/) { last = v; kept = 1; next }
+                if (v ~ /[ \t\r\f\v]/) { last = v; kept = 1; at = NR; next }
             }
             last = v
-            kept = 0
+            kept = 0; at = NR
         }
-        # (with MARK, a value kept as written is told by a leading \001)
+        # (with MARK, a value kept as written is told by a leading \001,
+        # the number of its line and another \001)
         # (outside OpenRC systemd reads a backslash as an escape, which
         # this does not follow: kept as written, as setup refuses it)
+        # (under OpenRC, a quote or a backslash left open at the end, which
+        # the shell fails on: unclear)
         END {
             if (openrc != 1 && index(last, "\\") > 0) { kept = 1 }
-            if (last != "") { print ((mark != "" && kept) ? "\001" : "") last }
+            if (openrc == 1 && state != "" && !bad) {
+                bad = 1
+                badat = lstart
+                badline = logical
+            }
+            if (bad) {
+                last = badline
+                kept = 1
+                at = badat
+            }
+            if (last != "") { print ((mark != "" && kept) ? "\001" at "\001" : "") last }
         }
     ' mark="${3:-}" "$1"
 }
@@ -483,22 +520,38 @@ env_overrides() {
     env_files="${file}"
     value="$(env_value "${file}" "$3" mark)"
     as_written=""
+    aw_line=""
+    soh="$(printf '\001')"
+    # (one kept as written: \001, its line number, \001, the value)
     case "${value}" in
-        "$(printf '\001')"*) as_written=1 value="${value#?}" ;;
+        "${soh}"*) as_written=1 value="${value#?}" aw_line="${value%%"${soh}"*}" \
+            value="${value#*"${soh}"}" ;;
     esac
     if [ -z "${value}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
         server_value="$(env_value /etc/conf.d/corevpn-server "$3" mark)"
         web_value="$(env_value /etc/conf.d/corevpn-web "$3" mark)"
+        file=/etc/conf.d/corevpn-server
+        # (one kept as written, in either file: refused below, naming it)
+        case "${server_value}" in
+            "${soh}"*) web_value="${server_value}" ;;
+            *)
+                case "${web_value}" in
+                    "${soh}"*) server_value="${web_value}"
+                        file=/etc/conf.d/corevpn-web ;;
+                esac
+                ;;
+        esac
         if [ "${server_value}" != "${web_value}" ]; then
             warn "/etc/conf.d/corevpn-server and /etc/conf.d/corevpn-web give the" \
                  "server and the web UI different $3 values: make them the same (or" \
                  "set it in ${file}) and run $0 again"
             return 3
         fi
-        value="${server_value}" file=/etc/conf.d/corevpn-server
-        # (one setup refuses, as the environment file's above)
+        value="${server_value}"
+        # (one setup refuses, as the environment file above)
         case "${value}" in
-            "$(printf '\001')"*) as_written=1 value="${value#?}" ;;
+            "${soh}"*) as_written=1 value="${value#?}" aw_line="${value%%"${soh}"*}" \
+                value="${value#*"${soh}"}" ;;
         esac
         env_files="/etc/conf.d/corevpn-server
 /etc/conf.d/corevpn-web"
@@ -508,12 +561,12 @@ env_overrides() {
     # as setup refuses it)
     if [ -n "${as_written}" ]; then
         # (by its number, never its text, which may hold a secret)
-        aw_line="$(grep -nF -- "${value}" "${file}" 2>/dev/null | head -n 1 | cut -d: -f1)"
         warn "${file}${aw_line:+ (line ${aw_line})} may set $3 in a way the services" \
              "read otherwise (text after a closing quote; shell syntax their shell" \
-             "expands; or, under OpenRC, another mention of $3, or a \`.\`," \
-             "\`source\` or \`eval\` command): write the plain path, quoted as a" \
-             "whole if at all, on a line of its own, and run $0 again"
+             "expands; or, under OpenRC, a line other than plain NAME=value" \
+             "assignments, e.g. a command, or another mention of $3): write the" \
+             "plain path, quoted as a whole if at all, on a line of its own, and" \
+             "run $0 again"
         return 3
     fi
     # (systemd may ignore an `export` line: which value the units get is
@@ -1137,7 +1190,13 @@ clear_stale_rev_files() {
             if [ -L "$1" ] || [ ! -f "$1" ]; then
                 exit 1
             fi
-            exec 8<"$1" || exit 1
+            # (opened read and write: never blocking, even on a FIFO put
+            # there since, and lockable over NFS, as the server opens it;
+            # then what was opened checked, never what the name is now)
+            exec 8<>"$1" || exit 1
+            if [ -L "$1" ] || [ ! -f /dev/fd/8 ] || [ ! /dev/fd/8 -ef "$1" ]; then
+                exit 1
+            fi
             flock -n 8 || exit 1
             case "$0" in
                 *.json.lock) rm -f -- "$0" ;;

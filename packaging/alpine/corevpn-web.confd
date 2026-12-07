@@ -13,5 +13,6 @@
 
 # Or, kept out of this file, set COREVPN_ADMIN_PASSWORD in
 # /etc/corevpn/environment (mode 0600, owned by root), which the init
-# script reads. Do not source another file here (`. file`): setup and the
-# upgrade helper cannot tell what it sets, and refuse to go on.
+# script reads. Keep only plain NAME=value lines here: setup and the
+# upgrade helper cannot tell what a command (e.g. `. file`) sets, and
+# refuse to go on.

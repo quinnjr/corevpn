@@ -6,7 +6,10 @@
 # systemd would take as written. Keep it owned by root, mode 0600. They
 # take only COREVPN_CA_KEY, COREVPN_REVOCATION_LIST and (the web UI)
 # COREVPN_ADMIN_PASSWORD from it; other settings for the services, e.g.
-# RUST_LOG, go in /etc/conf.d/corevpn-server or corevpn-web there.
+# RUST_LOG, go in /etc/conf.d/corevpn-server or corevpn-web there. Write
+# only plain NAME=value lines (and comments) there and here: setup and the
+# upgrade cannot tell what a command (e.g. `. file` or `if`) sets, and
+# refuse to go on.
 
 # REQUIRED: Admin password for web UI
 # Generate a strong password and set it here

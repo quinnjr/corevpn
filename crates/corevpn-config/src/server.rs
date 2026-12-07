@@ -139,24 +139,22 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
             ),
         ));
     }
-    let (value, as_written) = env_text_value_as_written(&text, var, openrc);
+    let (value, as_written, at) = env_text_scan(&text, var, openrc);
     // (a quoted value followed by other text, kept as written: systemd reads
     // it otherwise, so the caller is told, never left to guess)
-    if let (true, Some(value)) = (as_written, &value) {
+    if as_written && value.is_some() {
         // (by its number, never its text, which may hold a secret)
-        let line = text
-            .lines()
-            .position(|l| l.contains(value.as_str()))
-            .map_or_else(String::new, |n| format!(" (line {})", n + 1));
+        let line = at.map_or_else(String::new, |n| format!(" (line {n})"));
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
                 "{}{line} may set {var} in a way the services read otherwise than \
                  setup can (text after a closing quote; shell syntax their shell \
                  expands or reads, e.g. `$`, a backslash or `;`; or, under OpenRC, \
-                 another mention of {var}, or a `.`, `source` or `eval` command): \
-                 write the plain path, quoted as a whole if at all, with nothing \
-                 the shell expands, on a line of its own",
+                 a line other than plain `NAME=value` assignments, e.g. a command, \
+                 or another mention of {var}): write the plain path, quoted as a \
+                 whole if at all, with nothing the shell expands, on a line of \
+                 its own",
                 file.display()
             ),
         ));
@@ -234,138 +232,145 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
     env_text_value_as_written(text, var, openrc).0
 }
 
-/// Whether `line` (blanks stripped), as the shell reads it,
-/// may set (or clear) `var` other than as a plain `var=` assignment
-/// opening it. Read by what it allows, never by guessing what the shell
-/// may do otherwise: `var` may appear only as that assignment, as a read
-/// (`$VAR`, `${VAR}`), or on a line of bare names after `export` or
-/// `readonly` (`export VAR`, `readonly VAR`); any other mention, quoted or not (e.g. `unset VAR`,
-/// `for VAR in`, `X="a VAR=b"`, `$((VAR=1))`), and any `.`, `source` or
-/// `eval` command, which may set anything, is unclear. A comment is not
-/// read.
-fn mentions_otherwise(line: &str, var: &str) -> bool {
-    // (`export` taken off for the assignment it may open; kept to tell a
-    // line of bare names)
-    let (exported, line) = match line
-        .strip_prefix("export")
-        .filter(|rest| rest.starts_with(char::is_whitespace))
-    {
-        Some(rest) => (true, rest.trim_start()),
-        None => (false, line),
-    };
+/// Under OpenRC, whether logical `line` (lines it carries on joined, by
+/// `\n`) is outside the plain form setup reads, as the services' shell
+/// reads it: read by what it allows, never by guessing what the shell does
+/// otherwise. Allowed: a blank line or a comment; words that are each a
+/// `NAME=value` assignment; or `export` or `readonly` and words that are
+/// each a name or such an assignment. Anything else is a command, which
+/// may set anything (e.g. `. file`, `unset VAR`, `if …; then`, `{`), as is
+/// any `;`, `&`, `|`, `(`, `)`, `<`, `>` or backquote outside quotes and
+/// `$(…)`. Within that form `var` may appear only as the name of the
+/// assignment opening the line (after `export`), and else only as a read
+/// (`$VAR`, `${VAR}`): any other mention, e.g. `A=1 VAR=x`, `readonly
+/// VAR=x`, `X="a VAR=b"` or `X=$((VAR=1))`, is unclear too. That opening
+/// assignment's own value is the caller's to read.
+fn openrc_line_unclear(line: &str, var: &str) -> bool {
     let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let is_name =
-        |w: &str| w.chars().next().is_some_and(|c| !c.is_ascii_digit()) && w.chars().all(ident);
-    let code = {
-        // (up to a comment: `#` starting a word outside quotes)
-        let mut quote = None;
-        let mut end = line.len();
-        let mut word_start = true;
-        let mut chars = line.char_indices();
-        while let Some((at, c)) = chars.next() {
-            if let Some(q) = quote {
-                if c == q {
-                    quote = None;
-                } else if q == '"' && c == '\\' {
-                    chars.next();
-                }
-                word_start = false;
-                continue;
-            }
-            if c == '#' && word_start {
-                end = at;
-                break;
-            }
-            if c == '\\' {
-                chars.next();
-            } else if c == '"' || c == '\'' {
-                quote = Some(c);
-            }
-            word_start = c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')');
-        }
-        &line[..end]
+    let is_name = |w: &str| {
+        w.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && w.chars().all(ident)
     };
-    // (a command that may set anything: a word in command position, at the
-    // start or after `;`, `&`, `|`, `(` or `)` and any assignments, read
-    // with quotes and escapes taken off as the shell takes them, e.g.
-    // `"eval"` or `\.`; never a word inside a value, e.g. `X='open source'`)
-    {
-        let mut quote = None;
-        let mut word = String::new();
-        let mut in_word = false;
-        let mut command_position = true;
-        let mut word_is_command = false;
-        let mut chars = code.chars().chain(std::iter::once(' '));
-        while let Some(c) = chars.next() {
-            if let Some(q) = quote {
-                if c == q {
-                    quote = None;
-                } else if q == '"' && c == '\\' {
-                    word.extend(chars.next());
-                } else {
-                    word.push(c);
-                }
-                continue;
-            }
-            let separator = matches!(c, ';' | '&' | '|' | '(' | ')');
-            if c.is_whitespace() || separator {
-                if in_word {
-                    in_word = false;
-                    if word_is_command && matches!(word.as_str(), "." | "source" | "eval") {
-                        return true;
-                    }
-                    // (after an assignment, still a command's place)
-                    command_position = word_is_command
-                        && word.split_once('=').is_some_and(|(name, _)| is_name(name));
-                }
-                if separator {
-                    command_position = true;
-                }
-                continue;
-            }
-            if !in_word {
-                in_word = true;
-                word_is_command = command_position;
-                word.clear();
-            }
-            if c == '\\' {
+    // (the words as the shell splits them, as written, quotes and all)
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    // (inside `$(…)` or `$((…))`, whose parentheses count)
+    let mut depth = 0usize;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            word.push(c);
+            if c == q {
+                quote = None;
+            } else if q == '"' && c == '\\' {
                 word.extend(chars.next());
-            } else if c == '"' || c == '\'' {
-                quote = Some(c);
-            } else {
-                word.push(c);
             }
-        }
-    }
-    // (a line of bare names, e.g. `export VAR` or `readonly VAR`)
-    let words: Vec<&str> = code.split_whitespace().collect();
-    let names = match words.strip_prefix(&["readonly"]) {
-        Some(names) => Some(names),
-        None if exported => Some(&words[..]),
-        None => None,
-    };
-    if names.is_some_and(|names| !names.is_empty() && names.iter().all(|w| is_name(w))) {
-        return false;
-    }
-    let bytes = code.as_bytes();
-    let mut at = 0;
-    while let Some(found) = code[at..].find(var) {
-        let start = at + found;
-        let end = start + var.len();
-        at = end;
-        let before = code[..start].chars().next_back();
-        let after = &code[end..];
-        if before.is_some_and(ident) || after.chars().next().is_some_and(ident) {
             continue;
         }
-        let plain = start == 0 && after.starts_with('=');
-        let read = before == Some('$')
-            || (before == Some('{')
-                && start >= 2
-                && bytes[start - 2] == b'$'
-                && after.starts_with('}'));
-        if !plain && !read {
+        if c == '\\' {
+            // (an escaped newline joins the lines; anything else escaped is
+            // part of the word)
+            match chars.next() {
+                Some('\n') => {}
+                next => {
+                    in_word = true;
+                    word.push(c);
+                    word.extend(next);
+                }
+            }
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            in_word = true;
+            quote = Some(c);
+            word.push(c);
+            continue;
+        }
+        if depth > 0 {
+            word.push(c);
+            if c == '(' {
+                depth += 1;
+            } else if c == ')' {
+                depth -= 1;
+            }
+            continue;
+        }
+        if c == '$' && chars.peek() == Some(&'(') {
+            in_word = true;
+            word.push(c);
+            word.extend(chars.next());
+            depth = 1;
+            continue;
+        }
+        if c == '#' && !in_word {
+            break;
+        }
+        if c.is_whitespace() {
+            if in_word {
+                words.push(std::mem::take(&mut word));
+                in_word = false;
+            }
+            continue;
+        }
+        if matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`') {
             return true;
+        }
+        in_word = true;
+        word.push(c);
+    }
+    // (a quote or `$(` never closed: the shell fails on it)
+    if quote.is_some() || depth > 0 {
+        return true;
+    }
+    if in_word {
+        words.push(word);
+    }
+    let assignment = |w: &str| w.split_once('=').is_some_and(|(name, _)| is_name(name));
+    let (start, bare_names) = match words.first().map(String::as_str) {
+        None => return false,
+        Some("export") => (1, true),
+        Some("readonly") => (1, true),
+        Some(_) => (0, false),
+    };
+    if !words[start..]
+        .iter()
+        .all(|w| assignment(w) || (bare_names && is_name(w)))
+    {
+        return true;
+    }
+    for (n, w) in words.iter().enumerate() {
+        let (name, value) = w.split_once('=').unwrap_or((w.as_str(), ""));
+        if name == var {
+            // (only as the assignment opening the line, never `readonly`'s,
+            // or as a bare name after `export` or `readonly`)
+            let opening = n == start && words[0] != "readonly" && w.contains('=');
+            if !opening && w.contains('=') {
+                return true;
+            }
+            if opening {
+                continue;
+            }
+        }
+        // (in a value, only a read)
+        let mut at = 0;
+        while let Some(found) = value[at..].find(var) {
+            let begin = at + found;
+            let end = begin + var.len();
+            at = end;
+            let before = value[..begin].chars().next_back();
+            let after = value[end..].chars().next();
+            if before.is_some_and(ident) || after.is_some_and(ident) {
+                continue;
+            }
+            let read = before == Some('$')
+                || (before == Some('{') && value[..begin].ends_with("${") && after == Some('}'));
+            if !read {
+                return true;
+            }
         }
     }
     false
@@ -438,17 +443,64 @@ fn env_line_leaves_open(line: &str, open: Option<char>, openrc: bool) -> Option<
 /// The value environment file `text` gives `var` (as `env_text_value`
 /// reads it), and whether it was kept as written (outside OpenRC, a quoted
 /// value followed by other text, which systemd reads otherwise)
+#[cfg(test)]
 fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<String>, bool) {
+    let (value, as_written, _) = env_text_scan(text, var, openrc);
+    (value, as_written)
+}
+
+/// As `env_text_value_as_written`, with the number (from 1) of the line
+/// a value kept as written comes from
+fn env_text_scan(text: &str, var: &str, openrc: bool) -> (Option<String>, bool, Option<usize>) {
     let mut value = None;
     let mut as_written = false;
+    let mut at = None;
+    // (under OpenRC, the first line outside the plain form (see
+    // openrc_line_unclear), with its number: the whole file is unclear,
+    // whatever comes after it, since what it ran may, e.g., have made the
+    // variable readonly)
+    let mut unclear: Option<(usize, String)> = None;
+    // (under OpenRC, the logical line so far, the lines a quote or a
+    // backslash carries on joined, and the number of its first)
+    let mut logical = String::new();
+    let mut start = 0;
     // (a quote or a trailing backslash an earlier line left open, which
     // carries that value on to the lines after it)
     let mut open = None;
-    for line in text.lines() {
+    for (n, line) in text.lines().enumerate() {
         let line = line.strip_suffix('\r').unwrap_or(line);
         let was_open = open;
         open = env_line_leaves_open(line, open, openrc);
-        if was_open.is_some() {
+        if openrc {
+            if was_open.is_none() {
+                logical.clear();
+                start = n;
+            } else {
+                logical.push('\n');
+            }
+            logical.push_str(line);
+            if open.is_some() {
+                continue;
+            }
+            if unclear.is_none() {
+                // (a value carried over several lines is plain only if it
+                // is another variable's: this one's is kept as written)
+                let opens_with_var = {
+                    let t = logical.trim_start();
+                    let t = t
+                        .strip_prefix("export")
+                        .filter(|rest| rest.starts_with(char::is_whitespace))
+                        .map_or(t, str::trim_start);
+                    t.strip_prefix(var).is_some_and(|r| r.starts_with('='))
+                };
+                if openrc_line_unclear(&logical, var) || (start != n && opens_with_var) {
+                    unclear = Some((start + 1, logical.trim().to_string()));
+                }
+            }
+            if start != n {
+                continue;
+            }
+        } else if was_open.is_some() {
             // (part of another value, never an assignment: one that looks
             // like this variable's is kept as written, for the caller to
             // refuse, never guessed)
@@ -462,24 +514,16 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
             {
                 value = Some(line.trim().to_string());
                 as_written = true;
+                at = Some(n + 1);
             }
             continue;
         }
         let line = line.trim();
-        // (under OpenRC, a line that may set this variable other than as a
-        // plain assignment opening it (see mentions_otherwise): kept as
-        // written, for the caller to refuse, never guessed)
-        let unclear = openrc && mentions_otherwise(line, var);
         // (`export` and any blank, as a shell reads it)
         let line = line
             .strip_prefix("export")
             .filter(|rest| rest.starts_with(char::is_whitespace))
             .map_or(line, str::trim_start);
-        if unclear {
-            value = Some(line.to_string());
-            as_written = true;
-            continue;
-        }
         // (blanks around `=` too, as systemd reads the file; under OpenRC,
         // where the shell reads it, `VAR =` is no assignment, and a blank
         // right after `=` ends an empty value)
@@ -501,9 +545,11 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
             if after.is_empty() || after.starts_with('#') {
                 value = None;
                 as_written = false;
+                at = Some(n + 1);
             } else {
                 value = Some(after.to_string());
                 as_written = true;
+                at = Some(n + 1);
             }
             continue;
         }
@@ -527,6 +573,7 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
                     if !more.is_empty() && !more.starts_with('#') {
                         value = Some(rest.to_string());
                         as_written = true;
+                        at = Some(n + 1);
                         continue;
                     }
                     // (another quote in the text joined, e.g. `"/a"'/b'`,
@@ -543,21 +590,25 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
                     {
                         value = Some(rest.to_string());
                         as_written = true;
+                        at = Some(n + 1);
                         continue;
                     }
                     value = Some(format!("{inner}{tail}"));
                     as_written = false;
+                    at = Some(n + 1);
                     continue;
                 }
                 if after.trim_start().is_empty() {
                     value = Some(inner.to_string());
                     as_written = false;
+                    at = Some(n + 1);
                     continue;
                 }
                 // (other text after the quote: kept as written, quotes and
                 // all, as the helper keeps it)
                 value = Some(rest.to_string());
                 as_written = true;
+                at = Some(n + 1);
                 continue;
             }
             // (a quote not closed on its line: the value goes on past it,
@@ -565,6 +616,7 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
             // as a path starting with the quote)
             value = Some(rest.to_string());
             as_written = true;
+            at = Some(n + 1);
             continue;
         }
         // (under OpenRC the services source the file: a blank and `#` end
@@ -587,6 +639,7 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
             {
                 value = Some(rest.to_string());
                 as_written = true;
+                at = Some(n + 1);
                 continue;
             }
             // (`VAR=x cmd`, which may set VAR for cmd alone or, e.g. with
@@ -594,6 +647,7 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
             if rest.contains(char::is_whitespace) {
                 value = Some(rest.to_string());
                 as_written = true;
+                at = Some(n + 1);
                 continue;
             }
         }
@@ -603,13 +657,22 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
             .unwrap_or(rest);
         value = Some(unquoted.to_string());
         as_written = false;
+        at = Some(n + 1);
     }
     // (outside OpenRC, systemd reads a backslash as an escape, which this
     // reading does not follow: kept as written, for the caller to refuse)
     if !openrc && value.as_deref().is_some_and(|v| v.contains('\\')) {
         as_written = true;
     }
-    (value.filter(|v| !v.is_empty()), as_written)
+    // (under OpenRC, a quote or a backslash left open at the end: the
+    // shell fails on it)
+    if openrc && open.is_some() && unclear.is_none() {
+        unclear = Some((start + 1, logical.trim().to_string()));
+    }
+    if let Some((n, line)) = unclear {
+        return (Some(line), true, Some(n));
+    }
+    (value.filter(|v| !v.is_empty()), as_written, at)
 }
 
 /// `path` resolved where it can be: `./data` and `data`, or a link and its
@@ -3121,6 +3184,25 @@ mod tests {
                     "OTHER=a#COREVPN_CA_KEY=b\n",
                     "X='${COREVPN_CA_KEY:=/x}'\n",
                     "COREVPN_EXTRA_ARGS=\"--note COREVPN_CA_KEY=/x\"\n",
+                    "readonly COREVPN_CA_KEY=/x\n",
+                    // (any command: it may set anything)
+                    "unset OTHER\n",
+                    "echo eval . source\n",
+                    "[ -n \"$COREVPN_CA_KEY\" ] || unset OTHER\n",
+                    "if [ -f /etc/x ]; then . /etc/x; fi\n",
+                    "then . /etc/x\n",
+                    "{ . /etc/x; }\n",
+                    "! . /etc/x\n",
+                    "command . /etc/x\n",
+                    "X=`cat /etc/x`\n",
+                    "X=1 >/tmp/y\n",
+                    // (a line carried on, read joined as the shell reads it)
+                    "COREVPN_EXTRA=\"a\nb\"; COREVPN_CA_KEY=/other/ca.key\n",
+                    "X=a \\\n. /etc/x\n",
+                    "X=\"a\nb\" \\\nCOREVPN_CA_KEY=/o\n",
+                    // (never closed)
+                    "X=\"a\n",
+                    "X=$(cat /etc/x\n",
                 ] {
                     let (value, as_written) = env_text_value_as_written(
                         &format!("COREVPN_CA_KEY=/k\n{text}"),
@@ -3130,13 +3212,25 @@ mod tests {
                     assert!(as_written, "{text:?}");
                     assert!(value.is_some());
                 }
-                // (a bare name or a read sets nothing: as usual)
+                // (an unclear line is so whatever follows it: what it ran
+                // may, e.g., have made the variable readonly)
+                let (value, as_written) = env_text_value_as_written(
+                    ". /etc/x\nCOREVPN_CA_KEY=/k\n",
+                    "COREVPN_CA_KEY",
+                    openrc,
+                );
+                assert!(as_written);
+                assert!(value.is_some());
+                // (a bare name, a read, or plain assignments set nothing
+                // else: as usual)
                 for text in [
-                    "COREVPN_CA_KEY=/k\nunset OTHER\n",
                     "COREVPN_CA_KEY=/k\nCOREVPN_ADMIN_PASSWORD='open source rocks'\n",
                     "COREVPN_CA_KEY=/k\nCOREVPN_ADMIN_PASSWORD=\"eval me . now\"\n",
-                    "COREVPN_CA_KEY=/k\necho eval . source\n",
-                    "COREVPN_CA_KEY=/k\n[ -n \"$COREVPN_CA_KEY\" ] || unset OTHER\n",
+                    "COREVPN_CA_KEY=/k\nA=1 B='x; y' C=\"$(date)\"\n",
+                    "COREVPN_CA_KEY=/k\nX=$(cat /etc/x)\n",
+                    "COREVPN_CA_KEY=/k\nexport A B=1\n",
+                    "COREVPN_CA_KEY=/k\nX=\"a\nb ; . c\"\n",
+                    "COREVPN_CA_KEY=/k\nX=a \\\nb=c\n",
                     "COREVPN_CA_KEY=/k\nexport COREVPN_CA_KEY\n",
                     "COREVPN_CA_KEY=/k\nexport COREVPN_CA_KEY \n",
                     "COREVPN_CA_KEY=/k\nreadonly COREVPN_CA_KEY\n",
@@ -3322,6 +3416,56 @@ mod tests {
         bytes.extend_from_slice(b"COREVPN_CA_KEY=/k/\xe9\n");
         std::fs::write(&file, &bytes).unwrap();
         assert!(env_file_value(&file, "COREVPN_CA_KEY").is_err());
+    }
+
+    #[test]
+    fn a_ca_key_path_naming_the_variable_is_plain() {
+        for openrc in [true, false] {
+            assert_eq!(
+                env_text_value_as_written(
+                    "COREVPN_CA_KEY=/var/lib/corevpn-ca/COREVPN_CA_KEY.pem\n",
+                    "COREVPN_CA_KEY",
+                    openrc
+                ),
+                (
+                    Some("/var/lib/corevpn-ca/COREVPN_CA_KEY.pem".to_string()),
+                    false
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_line_is_the_one_the_reading_refused() {
+        // (never the first line merely holding the same text)
+        assert_eq!(
+            env_text_scan(
+                "RUST_LOG=info\nA=1\nB=2\nC=3\nCOREVPN_CA_KEY= info\n",
+                "COREVPN_CA_KEY",
+                true
+            )
+            .2,
+            Some(5)
+        );
+        assert_eq!(
+            env_text_scan(
+                "X=\"/k\" x\nA=1\nCOREVPN_CA_KEY=\"/k\" x\n",
+                "COREVPN_CA_KEY",
+                false
+            )
+            .2,
+            Some(3)
+        );
+        // (a line carried on: the number of its first)
+        assert_eq!(
+            env_text_scan(
+                "A=1\nX=\"a\nb\"; COREVPN_CA_KEY=/o\n",
+                "COREVPN_CA_KEY",
+                true
+            )
+            .2,
+            Some(2)
+        );
     }
 
     #[test]
