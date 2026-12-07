@@ -802,6 +802,36 @@ start_enabled() {
     done
 }
 
+# clear_stale_rev_files: run once the web UI is paused (see pause_web), so
+# no web UI of the old install revokes while a list is copied over itself
+clear_stale_rev_files() {
+    # (a lock or list an older install left there, its web UI then running as
+    # the server's user, which could still hold the lock or rewrite the list:
+    # a lock goes, made afresh by the web UI; a list is copied to one of the
+    # web UI's user's own and renamed over it. Done as that user, which owns
+    # these directories (nothing there is done as root: a name it swaps for a
+    # link leads only to its own files); also in an instance's directory)
+    for rev_file in "${REV_ROOT}"/*.json.lock "${REV_ROOT}"/*.json \
+        "${REV_ROOT}"/*/*.json.lock "${REV_ROOT}"/*/*.json; do
+        if [ ! -f "${rev_file}" ] || [ -L "${rev_file}" ] \
+            || [ "$(stat -c %U "${rev_file}" 2>/dev/null)" = "${WEB_USER}" ]; then
+            continue
+        fi
+        case "${rev_file}" in
+            *.json.lock)
+                as_user "${WEB_USER}" 'rm -f -- "$0"' "${rev_file}" \
+                    || warn "could not remove ${rev_file}: remove it yourself"
+                ;;
+            *)
+                as_user "${WEB_USER}" 'umask 022; t="$0.corevpn-tmp"; rm -f -- "$t" \
+                    && cp -- "$0" "$t" && mv -f -- "$t" "$0"' "${rev_file}" \
+                    || warn "could not give ${rev_file} to ${WEB_USER}: copy it as that" \
+                            "user over itself"
+                ;;
+        esac
+    done
+}
+
 # pause_web: stops a running web UI while keys and lists move (an old one,
 # still able to write the data directory, would otherwise record a
 # revocation in a list nothing reads any more); resumed when this exits,
@@ -1174,6 +1204,13 @@ as_under() {
 # quietly), else the config's (see resolved)
 effective() {
     v="$(env_value "$(dirname "$1")/environment" "$5")"
+    # (under systemd, a value on an `export` line, which it may ignore, is
+    # taken as unset, as setup and env_overrides refuse it)
+    if [ -n "${v}" ] && [ ! -d /run/openrc ] \
+        && grep -Eq "^[[:space:]]*export[[:space:]]+$5[[:space:]]*=" \
+            "$(dirname "$1")/environment" 2>/dev/null; then
+        v=""
+    fi
     if [ -z "${v}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
         v="$(env_value /etc/conf.d/corevpn-server "$5")"
     fi
@@ -1883,31 +1920,6 @@ chmod 0700 "${CA_ROOT}"
 install -d -m 0750 -o "${WEB_USER}" -g "${GROUP}" "${REV_ROOT}" || exit 1
 chown "${WEB_USER}:${GROUP}" "${REV_ROOT}"
 chmod 0750 "${REV_ROOT}"
-# (a lock or list an older install left there, its web UI then running as
-# the server's user, which could still hold the lock or rewrite the list:
-# a lock goes, made afresh by the web UI; a list is copied to one of the
-# web UI's user's own and renamed over it. Done as that user, which owns
-# these directories (nothing there is done as root: a name it swaps for a
-# link leads only to its own files); also in an instance's directory)
-for rev_file in "${REV_ROOT}"/*.json.lock "${REV_ROOT}"/*.json \
-    "${REV_ROOT}"/*/*.json.lock "${REV_ROOT}"/*/*.json; do
-    if [ ! -f "${rev_file}" ] || [ -L "${rev_file}" ] \
-        || [ "$(stat -c %U "${rev_file}" 2>/dev/null)" = "${WEB_USER}" ]; then
-        continue
-    fi
-    case "${rev_file}" in
-        *.json.lock)
-            as_user "${WEB_USER}" 'rm -f -- "$0"' "${rev_file}" \
-                || warn "could not remove ${rev_file}: remove it yourself"
-            ;;
-        *)
-            as_user "${WEB_USER}" 'umask 022; t="$0.corevpn-tmp"; rm -f -- "$t" \
-                && cp -- "$0" "$t" && mv -f -- "$t" "$0"' "${rev_file}" \
-                || warn "could not give ${rev_file} to ${WEB_USER}: copy it as that" \
-                        "user over itself"
-            ;;
-    esac
-done
 
 if [ "$#" -gt 0 ]; then
     # (resolved first: a relative path, e.g. `config.toml` run from an
@@ -1971,6 +1983,7 @@ if [ "$#" -gt 0 ]; then
     fi
     status=0
     pause_web
+    clear_stale_rev_files
     isolate "$1" "${2:-${ca_dir}}" "${3:-${rev_dir}}" "${4:-${inherited_key}}" \
         "${5:-${main_cert}}" || status=1
     exit "${status}"
@@ -1992,6 +2005,7 @@ if server_unclear /etc/corevpn/config.toml; then
     exit 1
 fi
 pause_web
+clear_stale_rev_files
 main_data_dir=/var/lib/corevpn
 if [ -f /etc/corevpn/config.toml ]; then
     main_data_dir="$(data_dir_of /etc/corevpn/config.toml)"

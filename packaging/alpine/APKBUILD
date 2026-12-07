@@ -73,7 +73,9 @@ cli() {
 
 server_openrc() {
 	pkgdesc="CoreVPN Server (OpenRC init scripts)"
-	depends="$pkgname-server openrc"
+	# (the exact server version: its post-upgrade starts the web UI the
+	# server package's paused, so the two are upgraded together)
+	depends="$pkgname-server=$pkgver-r$pkgrel openrc"
 	install_if="openrc $pkgname-server=$pkgver-r$pkgrel"
 
 	# Install OpenRC init scripts
