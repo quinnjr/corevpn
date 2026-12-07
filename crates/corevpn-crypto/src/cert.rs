@@ -91,13 +91,16 @@ impl CertificateAuthority {
             ));
         }
 
-        // The key must be the certificate's: a mismatched pair (e.g. restored
-        // from different backups) would issue certificates nothing verifies
+        // The certificate must be one to issue from: its first PEM block a
+        // CERTIFICATE, of a self-signed CA, valid now (see
+        // check_ca_certificate)
         check_ca_certificate(cert_pem)?;
         let der = pem::parse(cert_pem).map_err(|e| {
             CryptoError::InvalidPem(format!("Failed to parse CA certificate PEM: {}", e))
         })?;
         let parsed = X509Certificate::from_der(der.contents()).map_err(cert_err)?;
+        // The key must be the certificate's: a mismatched pair (e.g. restored
+        // from different backups) would issue certificates nothing verifies
         let cert_key = parsed
             .tbs_certificate
             .subject_public_key_info
