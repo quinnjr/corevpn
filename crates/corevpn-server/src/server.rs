@@ -583,10 +583,11 @@ impl VpnServer {
     }
 
     /// The tls-auth key, or `None` (with a warning) where the web UI also
-    /// issues without one: no file, an empty one, or not a regular file. One
-    /// that cannot be read, or text that is not a whole static key, is an
-    /// error, as for the web UI: running without tls-auth then would refuse
-    /// every client it issues with it.
+    /// issues without one: no file, or an empty one. One that cannot be
+    /// read, is not a regular file, not UTF-8 text or over 64 KiB, or text
+    /// that is not a whole static key, is an error, as for the web UI:
+    /// running without tls-auth then would refuse every client it issues
+    /// with it.
     ///
     /// Deliberate, also on upgrade: a root-only ta.key from an older install
     /// stops a server that starts as its own user, as the packaged units do

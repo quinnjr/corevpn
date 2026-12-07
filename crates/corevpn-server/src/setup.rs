@@ -684,7 +684,8 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     let _ = io::stdout().flush();
     // (and the CA key's own directory, if the PKI makes it, e.g. for
     // COREVPN_CA_KEY=keys/ca.key)
-    let ca_key = corevpn_config::server::joined(&config.ca_key_path(), data_dir);
+    // (ca_key_path is under the data directory already: resolved once)
+    let ca_key = corevpn_config::server::joined(&config.ca_key_path(), Path::new("."));
     if let Some(dir) = ca_key.parent() {
         made.extend(missing_dirs(dir));
     }

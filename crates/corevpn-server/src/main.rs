@@ -391,9 +391,8 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
         match config.client_ta_key() {
             Ok(Some(_)) => {}
             Ok(None) => warn!(
-                "tls-auth is on, but {} is missing, empty, or not a regular text file of \
-                 at most 64 KiB: client configs are issued without tls-auth, as the \
-                 server runs",
+                "tls-auth is on, but {} is missing or empty: client configs are issued \
+                 without tls-auth, as the server runs",
                 config.ta_key_path().display()
             ),
             // (not a whole key: the server refuses it too)
