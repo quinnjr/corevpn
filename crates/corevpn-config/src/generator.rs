@@ -1274,6 +1274,8 @@ thread_local! {
     static FAIL_PUT_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether cutting an in-place rewrite to its new text fails
     static FAIL_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a `ca.key` is taken as another user's
+    static OTHERS_CA_KEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The contents and mode of `path`, a file about to be rewritten in place,
@@ -1486,11 +1488,13 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Whether `path` is a regular file this user can open for writing (not
-/// through a link), without changing it
 /// Whether `path` is owned by this user, as a file rewritten in place keeps
 /// its owner
 fn writers(path: &Path) -> bool {
+    #[cfg(test)]
+    if OTHERS_CA_KEY.get() && path.ends_with("ca.key") {
+        return false;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1503,6 +1507,8 @@ fn writers(path: &Path) -> bool {
     }
 }
 
+/// Whether `path` is a regular file this user can open for writing (not
+/// through a link), without changing it
 fn can_rewrite(path: &Path) -> bool {
     let mut options = std::fs::OpenOptions::new();
     // (read too, as rewrite_in_place opens it, to keep the old text)
@@ -1744,6 +1750,18 @@ mod tests {
             std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
             return;
         }
+        // (a CA key another user owns: never rewritten in place, which
+        // would leave it that user's; nothing is changed)
+        let old_key = std::fs::read(data.join("ca.key")).unwrap();
+        OTHERS_CA_KEY.set(true);
+        let refused = initialize_pki(&data, "new.example.com", "Test Org");
+        OTHERS_CA_KEY.set(false);
+        assert!(refused.is_err());
+        assert_eq!(
+            std::fs::read_to_string(data.join("ca.crt")).unwrap(),
+            old_crt
+        );
+        assert_eq!(std::fs::read(data.join("ca.key")).unwrap(), old_key);
         let made = initialize_pki(&data, "new.example.com", "Test Org");
         std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
         made.unwrap();
