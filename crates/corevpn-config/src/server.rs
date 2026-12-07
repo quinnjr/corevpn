@@ -1139,7 +1139,13 @@ impl ServerConfig {
         {
             use std::os::unix::fs::PermissionsExt;
             if self.holds_secrets() && std::fs::metadata(&path)?.permissions().mode() & 0o004 != 0 {
-                return Err(e);
+                return Err(crate::ConfigError::ValidationError(format!(
+                    "{} cannot be replaced ({e}), and rewriting it in place would \
+                     leave the config's secret readable by all: make it readable \
+                     only by the services first (e.g. `chgrp corevpn` and `chmod \
+                     0640`), then save again",
+                    path.display()
+                )));
             }
         }
         use std::io::Write;
@@ -1603,8 +1609,21 @@ impl ServerConfig {
         let key = self.client_ta_key_now()?;
         let mut seen = ta_keys_seen().lock().unwrap_or_else(|e| e.into_inner());
         if key.is_some() {
+            // (a key that appeared after this process found none: a VPN
+            // server started meanwhile runs without it until restarted, and
+            // its clients' configs would carry it; said once, as this cannot
+            // tell whether the server was restarted since)
+            if seen.remove(&Self::none_seen(&path)) {
+                tracing::warn!(
+                    "{} appeared after the web UI found no tls-auth key: configs \
+                     now carry it, so restart a VPN server started without it",
+                    path.display()
+                );
+            }
             seen.insert(path);
-        } else if self.security.tls_auth && seen.contains(&path) {
+        } else if self.security.tls_auth && !seen.contains(&path) {
+            seen.insert(Self::none_seen(&path));
+        } else if self.security.tls_auth {
             return Err(std::io::Error::other(format!(
                 "{} was a tls-auth key earlier and is none now: the running VPN \
                  server still uses the key it started with, so no config is issued \
@@ -1614,6 +1633,14 @@ impl ServerConfig {
             )));
         }
         Ok(key)
+    }
+
+    /// The key `ta_keys_seen` holds for a tls-auth key file found missing
+    /// or unusable (never a file name: a NUL cannot be in one)
+    fn none_seen(path: &Path) -> PathBuf {
+        let mut name = path.as_os_str().to_os_string();
+        name.push("\0none");
+        PathBuf::from(name)
     }
 
     fn client_ta_key_now(&self) -> std::io::Result<Option<String>> {
@@ -2446,8 +2473,12 @@ mod tests {
         assert!(config.client_ta_key().unwrap().is_none());
         let key =
             corevpn_crypto::cert::format_static_key(&corevpn_crypto::cert::generate_static_key());
+        let none = ServerConfig::none_seen(&config.ta_key_path());
+        assert!(ta_keys_seen().lock().unwrap().contains(&none));
         std::fs::write(config.ta_key_path(), key).unwrap();
+        // (appeared since: issued with it, and said once)
         assert!(config.client_ta_key().unwrap().is_some());
+        assert!(!ta_keys_seen().lock().unwrap().contains(&none));
         // (gone, or emptied, since: the server still uses it)
         std::fs::write(config.ta_key_path(), "").unwrap();
         assert!(config.client_ta_key().is_err());
@@ -2504,9 +2535,9 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         // (whether this user can give a file the corevpn group)
         let can_give = group_named("corevpn").is_some_and(|g| {
-            nix::unistd::geteuid().is_root()
-                || nix::unistd::getgroups()
-                    .is_ok_and(|groups| groups.contains(&nix::unistd::Gid::from_raw(g)))
+            tempfile::tempfile()
+                .and_then(|f| std::os::unix::fs::fchown(&f, None, Some(g)))
+                .is_ok()
         });
         assert_eq!(mode, if can_give { 0o640 } else { 0o644 });
         // (an audit sink may hold credentials)

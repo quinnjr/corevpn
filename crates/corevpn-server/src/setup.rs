@@ -96,17 +96,18 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
         );
     }
     for config in &configs {
-        if let Ok(Some((dir, _))) = ServerConfig::data_dir_and_ca_key_of(config)
-            && corevpn_config::generator::clashes_with_pki_file(key, &dir)
-        {
-            anyhow::bail!(
-                "The CA key cannot be {}, a PKI file (or its staged or backup copy) \
-                 of {}'s data directory {}: set COREVPN_CA_KEY (or security.ca_key) \
-                 to another place",
-                key.display(),
-                config.display(),
-                dir.display()
-            );
+        // (nested, not a let chain: rust-version is 1.85)
+        if let Ok(Some((dir, _))) = ServerConfig::data_dir_and_ca_key_of(config) {
+            if corevpn_config::generator::clashes_with_pki_file(key, &dir) {
+                anyhow::bail!(
+                    "The CA key cannot be {}, a PKI file (or its staged or backup copy) \
+                     of {}'s data directory {}: set COREVPN_CA_KEY (or security.ca_key) \
+                     to another place",
+                    key.display(),
+                    config.display(),
+                    dir.display()
+                );
+            }
         }
     }
     Ok(())
@@ -1028,9 +1029,9 @@ mod tests {
         // (with no corevpn group to give the services, or one this user
         // cannot give it: refused)
         let can_give = crate::server::service_group().is_some_and(|g| {
-            nix::unistd::geteuid().is_root()
-                || nix::unistd::getgroups()
-                    .is_ok_and(|groups| groups.contains(&nix::unistd::Gid::from_raw(g)))
+            tempfile::tempfile()
+                .and_then(|f| std::os::unix::fs::fchown(&f, None, Some(g)))
+                .is_ok()
         });
         if !can_give {
             assert!(stage_config(&secret, &existing, &staged).is_err());

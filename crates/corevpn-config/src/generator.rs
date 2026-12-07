@@ -663,15 +663,14 @@ pub fn check_pki_destinations(data_dir: &Path, ca_key: &Path) -> Result<()> {
             ))
             .into());
         }
-        if let Ok(m) = fs::symlink_metadata(&path)
-            && !m.is_file()
-            && !m.file_type().is_symlink()
-        {
-            return Err(std::io::Error::other(format!(
-                "{} is not a regular file: nothing was replaced",
-                path.display()
-            ))
-            .into());
+        if let Ok(m) = fs::symlink_metadata(&path) {
+            if !m.is_file() && !m.file_type().is_symlink() {
+                return Err(std::io::Error::other(format!(
+                    "{} is not a regular file: nothing was replaced",
+                    path.display()
+                ))
+                .into());
+            }
         }
     }
     Ok(())
