@@ -677,7 +677,7 @@ pub fn check_ca_certificate(cert_pem: &str) -> Result<()> {
     );
     // (the same name however its strings are encoded, e.g. a
     // PrintableString in one and a UTF8String in the other)
-    if issuer != subject && issuer.to_string() != subject.to_string() {
+    if issuer != subject && !same_name(issuer, subject) {
         return Err(CryptoError::CertificateError(
             "the CA certificate is not self-signed (an intermediate CA?): CoreVPN \
              issues from a root CA only, whose certificate is the whole chain \
@@ -686,6 +686,44 @@ pub fn check_ca_certificate(cert_pem: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Whether `a` and `b` are one name however their strings are encoded:
+/// the same attributes, by OID and decoded text (a PrintableString, an
+/// IA5String, a UTF8String or a BMPString), RDN by RDN; any other value
+/// the same bytes
+fn same_name(a: &x509_cert::name::Name, b: &x509_cert::name::Name) -> bool {
+    use x509_cert::der::{Tag, Tagged};
+    let text = |any: &x509_cert::der::Any| -> Option<String> {
+        match any.tag() {
+            Tag::Utf8String | Tag::PrintableString | Tag::Ia5String => {
+                std::str::from_utf8(any.value()).ok().map(str::to_string)
+            }
+            Tag::BmpString => {
+                let units = any.value();
+                if units.len() % 2 != 0 {
+                    return None;
+                }
+                let units: Vec<u16> = units
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16(&units).ok()
+            }
+            _ => None,
+        }
+    };
+    let same = |x: &x509_cert::attr::AttributeTypeAndValue,
+                y: &x509_cert::attr::AttributeTypeAndValue| {
+        x.oid == y.oid
+            && (x.value == y.value
+                || matches!((text(&x.value), text(&y.value)), (Some(p), Some(q)) if p == q))
+    };
+    a.0.len() == b.0.len()
+        && a.0.iter().zip(b.0.iter()).all(|(r, q)| {
+            r.0.iter().all(|x| q.0.iter().any(|y| same(x, y)))
+                && q.0.iter().all(|y| r.0.iter().any(|x| same(x, y)))
+        })
 }
 
 #[cfg(test)]
@@ -729,6 +767,50 @@ mod tests {
             .signed_by(&key, &root.issuer)
             .unwrap();
         assert!(check_ca_certificate(&other.pem()).is_err());
+        // (one name's value printed as another's, `CN=a, O=b` against CN
+        // `a` and O `b`: never one name)
+        let mut joined = DistinguishedName::new();
+        joined.push(DnType::CommonName, "a, O=b");
+        let mut split = DistinguishedName::new();
+        split.push(DnType::CommonName, "a");
+        split.push(DnType::OrganizationName, "b");
+        let name = |dn: DistinguishedName| {
+            let mut params = ca_params(rcgen::DnValue::Utf8String("x".into()));
+            params.distinguished_name = dn;
+            let cert = params.self_signed(&key).unwrap();
+            X509Certificate::from_der(cert.der())
+                .unwrap()
+                .tbs_certificate
+                .subject
+        };
+        let (joined_name, split_name) = (name(joined.clone()), name(split.clone()));
+        assert!(!same_name(&joined_name, &split_name));
+        // (nor through the CA check: an intermediate named one way by
+        // its issuer named the other)
+        let mut issuer_params = ca_params(rcgen::DnValue::Utf8String("x".into()));
+        issuer_params.distinguished_name = split;
+        let mut subject_params = ca_params(rcgen::DnValue::Utf8String("x".into()));
+        subject_params.distinguished_name = joined;
+        let issued = subject_params
+            .signed_by(&key, &Issuer::new(issuer_params, &key))
+            .unwrap();
+        assert!(check_ca_certificate(&issued.pem()).is_err());
+        // (the same text under another attribute, or one more RDN: never
+        // one name)
+        let dn = |pairs: &[(DnType, &str)]| {
+            let mut dn = DistinguishedName::new();
+            for (t, v) in pairs {
+                dn.push(t.clone(), *v);
+            }
+            name(dn)
+        };
+        let cn_a = dn(&[(DnType::CommonName, "a")]);
+        assert!(same_name(&cn_a, &dn(&[(DnType::CommonName, "a")])));
+        assert!(!same_name(&cn_a, &dn(&[(DnType::OrganizationName, "a")])));
+        assert!(!same_name(
+            &cn_a,
+            &dn(&[(DnType::CommonName, "a"), (DnType::OrganizationName, "b")])
+        ));
     }
 
     #[test]

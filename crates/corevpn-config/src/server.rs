@@ -87,40 +87,55 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
 const ADMIN_PASSWORD_FILE: &str = "/etc/corevpn/admin-password";
 
 /// `bytes`, an OpenRC conf.d file, with each line that only sources
-/// `sourced` (`. FILE`, as older templates suggested) replaced by that
-/// file's text, as the shell reads it; kept as it is (a command, unclear)
-/// where that file cannot be read as a regular one, within 1 MiB. Once:
-/// the sourced file's own commands stay commands.
-fn splice_sourced(bytes: Vec<u8>, sourced: &Path) -> Vec<u8> {
+/// `sourced` (`. FILE`, as older templates suggested) made an empty one
+/// where that file, as the shell runs it, plainly sets nothing for `var`:
+/// a regular file, not a link, of at most 1 MiB, never naming `var`, clear
+/// for it as an OpenRC file is read. Else kept (a command, unclear): its
+/// values are never taken, as the upgrade helper could not rewrite them
+/// there. Line numbers stay those of the file.
+fn clear_sourced(bytes: Vec<u8>, sourced: &Path, var: &str) -> Vec<u8> {
     let sources = |line: &[u8]| {
         let line = line.strip_suffix(b"\n").unwrap_or(line);
-        let line = line.trim_ascii_end();
-        let rest = line.trim_ascii_start().strip_prefix(b".");
-        rest.filter(|r| r.starts_with(b" ") || r.starts_with(b"\t"))
-            .is_some_and(|r| r.trim_ascii_start() == sourced.as_os_str().as_encoded_bytes())
+        let blank = |b: &u8| *b == b' ' || *b == b'\t';
+        let start = line.iter().position(|b| !blank(b)).unwrap_or(line.len());
+        let end = line
+            .iter()
+            .rposition(|b| !blank(b))
+            .map_or(start, |e| e + 1);
+        let line = &line[start..end.max(start)];
+        let rest = line.strip_prefix(b".");
+        rest.filter(|r| r.first().is_some_and(blank))
+            .is_some_and(|r| {
+                let at = r.iter().position(|b| !blank(b)).unwrap_or(r.len());
+                &r[at..] == sourced.as_os_str().as_encoded_bytes()
+            })
     };
     if !bytes.split_inclusive(|&b| b == b'\n').any(sources) {
         return bytes;
     }
-    let text = crate::generator::open_regular_file(sourced).and_then(|opened| {
-        use std::io::Read;
-        let mut text = Vec::new();
-        opened.take((1 << 20) + 1).read_to_end(&mut text)?;
-        if text.len() > 1 << 20 {
-            return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
-        }
-        if !text.is_empty() && !text.ends_with(b"\n") {
-            text.push(b'\n');
-        }
-        Ok(text)
-    });
-    let Ok(text) = text else {
+    let sets_nothing = std::fs::symlink_metadata(sourced).is_ok_and(|m| m.is_file())
+        && crate::generator::open_regular_file(sourced)
+            .and_then(|opened| {
+                use std::io::Read;
+                let mut text = Vec::new();
+                opened.take((1 << 20) + 1).read_to_end(&mut text)?;
+                Ok(text)
+            })
+            .ok()
+            .filter(|text| text.len() <= 1 << 20)
+            .and_then(|text| String::from_utf8(text).ok())
+            .is_some_and(|text| {
+                !text.contains(var) && env_text_scan(&text, var, true) == (None, false, None)
+            });
+    if !sets_nothing {
         return bytes;
-    };
-    let mut out = Vec::with_capacity(bytes.len() + text.len());
+    }
+    let mut out = Vec::with_capacity(bytes.len());
     for line in bytes.split_inclusive(|&b| b == b'\n') {
         if sources(line) {
-            out.extend_from_slice(&text);
+            if line.ends_with(b"\n") {
+                out.push(b'\n');
+            }
         } else {
             out.extend_from_slice(line);
         }
@@ -130,37 +145,56 @@ fn splice_sourced(bytes: Vec<u8>, sourced: &Path) -> Vec<u8> {
 
 #[cfg(test)]
 #[test]
-fn the_password_file_older_templates_sourced_is_read_in_its_place() {
+fn the_password_file_older_templates_sourced_sets_nothing_else() {
     let dir = tempfile::tempdir().unwrap();
     let sourced = dir.path().join("admin-password");
-    let confd = b"COREVPN_WEB_LISTEN=127.0.0.1:8080\n. ".to_vec();
-    let confd = [&confd[..], sourced.as_os_str().as_encoded_bytes(), b"\n"].concat();
+    let line = [b". ", sourced.as_os_str().as_encoded_bytes(), b"\n"].concat();
+    let confd = [b"COREVPN_WEB_LISTEN=127.0.0.1:8080\n", &line[..], b"X=1\n"].concat();
+    let clear = |bytes: &[u8]| clear_sourced(bytes.to_vec(), &sourced, "COREVPN_CA_KEY");
     // (missing: kept, a command, unclear)
-    let kept = splice_sourced(confd.clone(), &sourced);
-    assert_eq!(kept, confd);
-    let text = String::from_utf8(kept).unwrap();
-    assert!(env_text_scan(&text, "COREVPN_CA_KEY", true).1);
-    // (plain: read in its place, its own lines as the conf.d's)
+    assert_eq!(clear(&confd), confd);
+    assert!(
+        env_text_scan(
+            &String::from_utf8(confd.clone()).unwrap(),
+            "COREVPN_CA_KEY",
+            true
+        )
+        .1
+    );
+    // (the password alone: an empty line in its place, numbers kept)
     std::fs::write(&sourced, "COREVPN_ADMIN_PASSWORD=s3cret").unwrap();
-    let text = String::from_utf8(splice_sourced(confd.clone(), &sourced)).unwrap();
     assert_eq!(
-        text,
-        "COREVPN_WEB_LISTEN=127.0.0.1:8080\nCOREVPN_ADMIN_PASSWORD=s3cret\n"
+        clear(&confd),
+        b"COREVPN_WEB_LISTEN=127.0.0.1:8080\n\nX=1\n".to_vec()
     );
-    assert_eq!(env_text_value(&text, "COREVPN_CA_KEY", true), None);
-    assert!(!env_text_scan(&text, "COREVPN_CA_KEY", true).1);
-    // (setting the CA key there: its value, as the shell gets it)
-    std::fs::write(&sourced, "COREVPN_CA_KEY=/srv/ca.key\n").unwrap();
-    let text = String::from_utf8(splice_sourced(confd.clone(), &sourced)).unwrap();
-    assert_eq!(
-        env_text_value(&text, "COREVPN_CA_KEY", true).as_deref(),
-        Some("/srv/ca.key")
-    );
-    // (another file sourced, or a command around it: kept)
-    let other = b". /etc/other\n".to_vec();
-    assert_eq!(splice_sourced(other.clone(), &sourced), other);
-    let around = [b"x; . ", sourced.as_os_str().as_encoded_bytes(), b"\n"].concat();
-    assert_eq!(splice_sourced(around.clone(), &sourced), around);
+    // (one setting the CA key, or naming it, or unclear: kept, never read)
+    for text in [
+        "COREVPN_CA_KEY=/srv/ca.key\n",
+        "# COREVPN_CA_KEY\n",
+        "P=s3cret; eval X=1\n",
+    ] {
+        std::fs::write(&sourced, text).unwrap();
+        assert_eq!(clear(&confd), confd, "{text}");
+    }
+    // (a link: kept, as the upgrade helper keeps it)
+    std::fs::write(dir.path().join("real"), "P=1\n").unwrap();
+    std::fs::remove_file(&sourced).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("real"), &sourced).unwrap();
+    assert_eq!(clear(&confd), confd);
+    std::fs::remove_file(&sourced).unwrap();
+    std::fs::write(&sourced, "P=1\n").unwrap();
+    // (blanks and tabs around it: the same line; a carriage return, which
+    // the shell takes as part of the name, another file; another file
+    // sourced, or a command around it: kept)
+    let tabbed = [b" .\t", sourced.as_os_str().as_encoded_bytes(), b" \t\n"].concat();
+    assert_eq!(clear(&tabbed), b"\n".to_vec());
+    for kept in [
+        [b". ", sourced.as_os_str().as_encoded_bytes(), b"\r\n"].concat(),
+        b". /etc/other\n".to_vec(),
+        [b"x; . ", sourced.as_os_str().as_encoded_bytes(), b"\n"].concat(),
+    ] {
+        assert_eq!(clear(&kept), kept);
+    }
 }
 
 /// Whether `text`, the lines of an environment file so far, leaves a value
@@ -210,10 +244,10 @@ pub fn env_file_assignment(file: &Path, var: &str) -> std::io::Result<Option<Str
     // by line: never a rescan of them all, which a file of many such lines
     // would make take hours)
     let openrc = Path::new("/run/openrc").is_dir();
-    // (the one command older conf.d templates suggested, as the shell
-    // runs it: the file it sources read in its place)
+    // (the one command older conf.d templates suggested: read as setting
+    // nothing where the file it sources plainly sets nothing for `var`)
     let bytes = if openrc {
-        splice_sourced(bytes, Path::new(ADMIN_PASSWORD_FILE))
+        clear_sourced(bytes, Path::new(ADMIN_PASSWORD_FILE), var)
     } else {
         bytes
     };

@@ -182,7 +182,11 @@ env_value() {
     if [ -d /run/openrc ]; then
         openrc=1
     fi
-    sourced_in "$1" "${openrc}" | awk -v var="$2" -v openrc="${openrc}" '
+    # (a file that cannot be read: told by a line awk refuses, as a pipe
+    # hides cat's status)
+    { sourced_in "$1" "${openrc}" "$2" || printf '\001READ FAILED\001\n'; } \
+        | awk -v var="$2" -v openrc="${openrc}" '
+        $0 == "\001READ FAILED\001" { failed = 1; exit 2 }
         # (what line s leaves open for the next, given what the lines
         # before it left open: a quote, a trailing backslash, or nothing;
         # under OpenRC as the shell reads it, else as systemd does, as
@@ -510,6 +514,7 @@ env_value() {
         # (under OpenRC, a quote or a backslash left open at the end, which
         # the shell fails on: unclear)
         END {
+            if (failed) { exit 2 }
             if (openrc != 1 && index(last, "\\") > 0) { kept = 1 }
             if (openrc == 1 && state != "" && !bad) {
                 bad = 1
@@ -537,13 +542,18 @@ env_value() {
     ' mark="${3:-}" -
 }
 
-# sourced_in FILE OPENRC: FILE as the services read it; under OpenRC (OPENRC
-# 1) each line that only sources /etc/corevpn/admin-password, as older
-# conf.d templates suggested, replaced by that file, as the shell runs it;
-# kept (a command, unclear) where that file cannot be read as a regular one
+# sourced_in FILE OPENRC VAR: FILE as setup reads it for VAR; under
+# OpenRC (OPENRC 1) each line that only sources ADMIN_PASSWORD_FILE, as
+# older conf.d templates suggested, made an empty one where that file
+# plainly sets nothing for VAR (a regular file, not a link, never naming
+# VAR, clear for it): its values are never taken, as they could not be
+# rewritten there; else kept, a command, unclear. Fails if FILE cannot be
+# read.
 sourced_in() {
-    if [ "$2" != 1 ] || [ -L "${ADMIN_PASSWORD_FILE}" ] || [ ! -f "${ADMIN_PASSWORD_FILE}" ] \
-        || [ ! -r "${ADMIN_PASSWORD_FILE}" ]; then
+    if [ "$2" != 1 ] || [ "$1" = "${ADMIN_PASSWORD_FILE}" ] \
+        || [ -L "${ADMIN_PASSWORD_FILE}" ] || [ ! -f "${ADMIN_PASSWORD_FILE}" ] \
+        || grep -qF -- "$3" "${ADMIN_PASSWORD_FILE}" 2>/dev/null \
+        || ! env_value "${ADMIN_PASSWORD_FILE}" "$3" >/dev/null; then
         cat -- "$1"
         return
     fi
@@ -552,11 +562,7 @@ sourced_in() {
         sub(/[ \t]+$/, "", t)
         if (t ~ /^[ \t]*\.[ \t]/) {
             sub(/^[ \t]*\.[ \t]+/, "", t)
-            if (t == src) {
-                while ((getline l < src) > 0) { print l }
-                close(src)
-                next
-            }
+            if (t == src) { print ""; next }
         }
         print
     }' "$1"
