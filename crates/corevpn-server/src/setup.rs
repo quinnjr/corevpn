@@ -95,6 +95,10 @@ fn stage_config(config: &ServerConfig, existing: &Path, staged: &Path) -> Result
                 None => (None, None, 0o644),
             },
         };
+        // (a config holding a secret, e.g. the OAuth client secret, is
+        // never left readable by all, whatever the old one's mode)
+        let has_secret = config.oauth.is_some() || config.admin.api_key.is_some();
+        let mode = if has_secret { mode & !0o007 } else { mode };
         // (not permitted unless root, as setup runs on a packaged host)
         let _ = std::os::unix::fs::fchown(&file, uid, gid);
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
@@ -933,6 +937,13 @@ mod tests {
                 .unwrap()
                 .contains("vpn.example.com")
         );
+        // (a world-readable old one, with a secret now in it: not by all)
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut secret = config.clone();
+        secret.admin.api_key = Some(SecretString::new("k".into()));
+        stage_config(&secret, &existing, &staged).unwrap();
+        let mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
         // (none yet: 0640 for the corevpn group; without it, 0644, or 0600
         // with an OAuth secret)
         let fresh = dir.path().join("none.toml.corevpn-new");

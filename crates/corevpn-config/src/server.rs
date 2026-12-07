@@ -1715,7 +1715,7 @@ impl ServerConfig {
     }
 }
 
-/// Deserialize a SecretString from a regular string
+/// Serialize a SecretString as a plain string (into a config kept private)
 fn serialize_secret_string<S>(
     secret: &SecretString,
     serializer: S,

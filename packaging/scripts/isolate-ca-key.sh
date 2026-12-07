@@ -940,25 +940,34 @@ unhold() {
 
 # restart_running: restarts the running VPN servers (except held ones) and
 # web UI, with the units or init scripts an upgrade just installed
-# mark_restart: notes when an upgrade began (wall-clock seconds, as
-# systemd's ActiveEnterTimestamp gives a unit's start: one clock, whatever
-# time was spent suspended), for `--restart-running --since-mark` to skip a
-# unit an older package's scriptlet already restarted since
+# mark_restart: notes when an upgrade began (wall-clock microseconds, UTC,
+# as systemd gives a unit's start below: one clock, whatever time was spent
+# suspended), for `--restart-running --since-mark` to skip a unit an older
+# package's scriptlet already restarted since
 mark_restart() {
-    date +%s > /run/corevpn-restart-mark 2>/dev/null || true
+    date -u +%s%6N > /run/corevpn-restart-mark 2>/dev/null || true
 }
 
-# restarted_since UNIT: whether UNIT (re)started at or after the mark
+# restarted_since UNIT: whether UNIT (re)started after the mark, or is
+# marked to be restarted at the end of the transaction (newer systemd RPM
+# macros only mark it): either way, once
 restarted_since() {
+    case "$(systemctl show -p Markers --value "$1" 2>/dev/null)" in
+        *needs-restart*) return 0 ;;
+    esac
     [ -f /run/corevpn-restart-mark ] || return 1
     rs_mark="$(cat /run/corevpn-restart-mark 2>/dev/null)"
-    rs_when="$(systemctl show -p ActiveEnterTimestamp --value "$1" 2>/dev/null)"
+    # (in UTC, never a local zone's abbreviation, which date may misread;
+    # to the microsecond where systemd can, else to the second)
+    rs_when="$(TZ=UTC systemctl show --timestamp=us+utc -p ActiveEnterTimestamp --value \
+        "$1" 2>/dev/null)" \
+        || rs_when="$(TZ=UTC systemctl show -p ActiveEnterTimestamp --value "$1" 2>/dev/null)"
     [ -n "${rs_when}" ] || return 1
-    rs_at="$(date -d "${rs_when}" +%s 2>/dev/null)"
+    rs_at="$(TZ=UTC date -d "${rs_when}" +%s%6N 2>/dev/null)"
     case "${rs_mark}${rs_at}" in
         "" | *[!0-9]*) return 1 ;;
     esac
-    [ "${rs_at}" -ge "${rs_mark}" ]
+    [ "${rs_at}" -gt "${rs_mark}" ]
 }
 
 restart_running() {
