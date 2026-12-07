@@ -333,6 +333,11 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
         value = Some(unquoted.to_string());
         as_written = false;
     }
+    // (outside OpenRC, systemd reads a backslash as an escape, which this
+    // reading does not follow: kept as written, for the caller to refuse)
+    if !openrc && value.as_deref().is_some_and(|v| v.contains('\\')) {
+        as_written = true;
+    }
     (value.filter(|v| !v.is_empty()), as_written)
 }
 
@@ -2690,6 +2695,20 @@ mod tests {
         assert!(config.save(&link).is_err());
         assert!(link.is_symlink());
         assert!(!dir.path().join("managed.toml").exists());
+    }
+
+    #[test]
+    fn a_backslash_outside_openrc_is_refused_not_guessed() {
+        for line in [
+            "COREVPN_CA_KEY=/srv/ca\\ keys/ca.key\n",
+            "COREVPN_CA_KEY=\"/a\\b\"\n",
+        ] {
+            let (_, as_written) = env_text_value_as_written(line, "COREVPN_CA_KEY", false);
+            assert!(as_written, "{line}");
+        }
+        let (_, as_written) =
+            env_text_value_as_written("COREVPN_CA_KEY=/srv/ca.key\n", "COREVPN_CA_KEY", false);
+        assert!(!as_written);
     }
 
     #[test]

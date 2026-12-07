@@ -244,7 +244,12 @@ env_value() {
             kept = 0
         }
         # (with MARK, a value kept as written is told by a leading \001)
-        END { if (last != "") { print ((mark != "" && kept) ? "\001" : "") last } }
+        # (outside OpenRC systemd reads a backslash as an escape, which
+        # this does not follow: kept as written, as setup refuses it)
+        END {
+            if (openrc != 1 && index(last, "\\") > 0) { kept = 1 }
+            if (last != "") { print ((mark != "" && kept) ? "\001" : "") last }
+        }
     ' mark="${3:-}" "$1"
 }
 
