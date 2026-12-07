@@ -85,8 +85,22 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
 /// As [`env_file_value`], an empty value included (`VAR=`): systemd passes
 /// one on, overriding an earlier file's or `Environment=`
 pub fn env_file_assignment(file: &Path, var: &str) -> std::io::Result<Option<String>> {
-    let bytes = match std::fs::read(file) {
-        Ok(bytes) => bytes,
+    // (never blocking on a FIFO, only a regular file, and bounded: a file
+    // planted in an instance's directory cannot hang or swamp the reader)
+    const LIMIT: u64 = 1 << 20;
+    let bytes = match crate::generator::open_regular_file(file) {
+        Ok(opened) => {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            opened.take(LIMIT + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > LIMIT {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: larger than {LIMIT} bytes", file.display()),
+                ));
+            }
+            bytes
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
@@ -238,6 +252,41 @@ pub fn same_place(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
     env_text_value_as_written(text, var, openrc).0
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_shells_blanks_start_a_comment() {
+    // (U+00A0 is part of the word to the shell: the value is not cut
+    // there, and is refused as one setup cannot read as the shell does)
+    let text = "COREVPN_CA_KEY=/k/a\u{a0}#b\n";
+    let (value, as_written) = env_text_value_as_written(text, "COREVPN_CA_KEY", true);
+    assert_eq!(value.as_deref(), Some("/k/a\u{a0}#b"));
+    assert!(as_written);
+    assert_eq!(
+        env_text_value("COREVPN_CA_KEY=/k/a #b\n", "COREVPN_CA_KEY", true).as_deref(),
+        Some("/k/a")
+    );
+    // (nor does one start a word for a continued line's comment)
+    assert_eq!(env_line_leaves_open("A=x\u{a0}#\\", None, true), Some('\\'));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn an_environment_file_that_is_no_regular_file_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("environment");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(env_file_assignment(&fifo, "COREVPN_CA_KEY").is_err());
+    let big = dir.path().join("big");
+    std::fs::write(&big, vec![b'#'; (1 << 20) + 1]).unwrap();
+    assert!(env_file_assignment(&big, "COREVPN_CA_KEY").is_err());
 }
 
 #[cfg(test)]
@@ -467,7 +516,9 @@ fn env_line_leaves_open(line: &str, open: Option<char>, openrc: bool) -> Option<
                 } else if openrc && c == '#' && word_start {
                     return None;
                 }
-                word_start = c.is_whitespace();
+                // (the shell's blanks alone: another space, e.g. U+00A0,
+                // is part of a word)
+                word_start = matches!(c, ' ' | '\t');
                 continue;
             }
         }
@@ -662,7 +713,7 @@ fn env_text_scan(text: &str, var: &str, openrc: bool) -> (Option<String>, bool, 
             let comment = rest
                 .char_indices()
                 .zip(rest.chars().skip(1))
-                .find(|((_, c), next)| c.is_whitespace() && *next == '#');
+                .find(|((_, c), next)| matches!(c, ' ' | '\t') && *next == '#');
             if let Some(((at, _), _)) = comment {
                 rest = rest[..at].trim_end();
             }

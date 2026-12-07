@@ -584,7 +584,9 @@ fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
         return Err(std::io::Error::other("disk full"));
     }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true);
+    // (read too: the old text is kept from this handle, never through a
+    // second open that a link put there since could redirect)
+    options.read(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -607,19 +609,15 @@ fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
     // full disk, never leaves it empty, as cutting it first would)
     // (padded in bounded chunks: never a buffer the size of the old file)
     let old_len = file.metadata()?.len();
-    // (longer than the file: a write that fails while growing it, e.g. on a
-    // full disk, would leave only part of the new text, so the old bytes,
-    // no more than the new text's length, are kept to put back, over space
-    // the file has already)
-    let old = if content.len() as u64 > old_len {
-        use std::io::Read;
-        let mut old = Vec::with_capacity(old_len as usize);
-        std::fs::File::open(path)?
-            .take(old_len)
-            .read_to_end(&mut old)?;
-        Some(old)
-    } else {
-        None
+    // (a write that fails partway, e.g. on a full disk, longer text or not
+    // (copy-on-write filesystems need new blocks to overwrite), would leave
+    // a mix of new and old: the old text is kept to put back, in a buffer
+    // wiped when dropped, as it may be a private key)
+    let old = {
+        use std::io::{Seek, SeekFrom};
+        let old = read_secret_bytes(file.try_clone()?, path, old_len)?;
+        file.seek(SeekFrom::Start(0))?;
+        old
     };
     let written = (|| -> std::io::Result<()> {
         #[cfg(test)]
@@ -633,14 +631,12 @@ fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
         file.sync_all()
     })();
     if let Err(e) = written {
-        if let Some(old) = old {
-            use std::io::{Seek, SeekFrom};
-            let _ = file
-                .seek(SeekFrom::Start(0))
-                .and_then(|_| file.write_all(&old))
-                .and_then(|_| file.set_len(old_len))
-                .and_then(|_| file.sync_all());
-        }
+        use std::io::{Seek, SeekFrom};
+        let _ = file
+            .seek(SeekFrom::Start(0))
+            .and_then(|_| file.write_all(&old))
+            .and_then(|_| file.set_len(old.len() as u64))
+            .and_then(|_| file.sync_all());
         return Err(e);
     }
     file.set_len(content.len() as u64)?;
@@ -662,9 +658,76 @@ fn in_data_dir(path: &Path, data_dir: &Path) -> bool {
     } else {
         dir
     };
-    let data_dir = joined(data_dir, Path::new("."));
-    let path = joined(dir, Path::new(".")).join(name);
-    path != data_dir && path.starts_with(&data_dir)
+    let resolved_data_dir = joined(data_dir, Path::new("."));
+    let resolved = joined(dir, Path::new(".")).join(name);
+    // (or by its names alone, links never followed: a link the data
+    // directory's owner put on the way, e.g. `keys` leading to its own
+    // directory elsewhere, never makes the key that directory's owner's)
+    let named = lexical(&dir.join(name));
+    let named_data_dir = lexical(data_dir);
+    (resolved != resolved_data_dir && resolved.starts_with(&resolved_data_dir))
+        || (named != named_data_dir && named.starts_with(&named_data_dir))
+}
+
+/// `path`, absolute, with `.` and `..` taken by name (links never
+/// followed, as the path is written)
+fn lexical(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = std::path::PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Refuses a CA key's directory below `data_dir` (never `data_dir` itself)
+/// that is, or lies under, a link or a directory not the writer's: the
+/// data directory's owner, the server's user, could otherwise lead the key
+/// to a place of its own, or swap it for its own key
+fn check_key_dir_in_data_dir(key: &Path, data_dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let named_data_dir = lexical(data_dir);
+        let Some(dir) = key.parent().map(lexical) else {
+            return Ok(());
+        };
+        let Ok(below) = dir.strip_prefix(&named_data_dir) else {
+            return Ok(());
+        };
+        let mut at = named_data_dir.clone();
+        for component in below.components() {
+            at.push(component);
+            // (not there yet: made, the writer's, before the key is written)
+            let m = match std::fs::symlink_metadata(&at) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                m => m?,
+            };
+            // (a link is never a directory here: its own metadata, unfollowed)
+            if !m.is_dir() || m.uid() != nix::unistd::geteuid().as_raw() {
+                return Err(std::io::Error::other(format!(
+                    "{} is a link, or not a directory this user owns, in the data \
+                     directory {}, whose owner could lead the CA key elsewhere or \
+                     replace it: name a place outside it (e.g. \
+                     /var/lib/corevpn-ca/ca.key), or make it a directory of this user's",
+                    at.display(),
+                    data_dir.display()
+                )));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (key, data_dir);
+    }
+    Ok(())
 }
 
 /// Writes `count` newlines to `file`, in bounded chunks: never a buffer
@@ -732,6 +795,9 @@ pub fn clashes_with_pki_file(ca_key: &Path, data_dir: &Path) -> bool {
 /// e.g. a directory)
 pub fn check_pki_destinations(data_dir: &Path, ca_key: &Path) -> Result<()> {
     use std::fs;
+    // (the key's directory in the data directory: never a link, nor
+    // another user's)
+    check_key_dir_in_data_dir(ca_key, data_dir)?;
     for path in [
         ca_key.to_path_buf(),
         data_dir.join("ca.crt"),
@@ -808,6 +874,8 @@ pub fn initialize_pki_with_ca_key(
     {
         make_key_dir(dir, data_dir)?;
     }
+    // (made here or found: never a link, nor another user's)
+    check_key_dir_in_data_dir(ca_key, data_dir)?;
 
     // Generate CA
     let ca = CertificateAuthority::new(
@@ -1142,8 +1210,8 @@ thread_local! {
     /// full disk
     static FAIL_REWRITE: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
-    /// A file name whose in-place rewrite to longer text fails once, half
-    /// written, as on a disk filling while it grows
+    /// A file name whose in-place rewrite fails once, half written, as on
+    /// a disk filling while it is written
     static FAIL_GROWING: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
 }
@@ -1394,7 +1462,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn a_rewrite_in_place_that_fails_while_growing_leaves_the_old_text() {
+    fn a_rewrite_in_place_that_fails_partway_leaves_the_old_text() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "old = 1\n").unwrap();
@@ -1403,6 +1471,15 @@ mod tests {
         assert!(rewrite_in_place(&path, new.as_bytes(), 0o600).is_err());
         FAIL_GROWING.set(None);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old = 1\n");
+        // (shorter text too)
+        std::fs::write(&path, "old = \"a longer old text than the new\"\n").unwrap();
+        FAIL_GROWING.set(Some("config.toml"));
+        assert!(rewrite_in_place(&path, b"new = 2\n", 0o600).is_err());
+        FAIL_GROWING.set(None);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "old = \"a longer old text than the new\"\n"
+        );
     }
 
     #[test]
@@ -2065,6 +2142,19 @@ mod tests {
             &data.join("keys").join("..").join("..").join("k"),
             &data
         ));
+        // (a link on the way, leading out: still in it, by its names)
+        #[cfg(unix)]
+        {
+            let mine = dir.path().join("mine");
+            std::fs::create_dir(&mine).unwrap();
+            std::os::unix::fs::symlink(&mine, data.join("linked")).unwrap();
+            assert!(in_data_dir(&data.join("linked").join("ca.key"), &data));
+            // (and refused as the key's directory)
+            assert!(check_key_dir_in_data_dir(&data.join("linked").join("ca.key"), &data).is_err());
+            assert!(check_key_dir_in_data_dir(&data.join("keys").join("ca.key"), &data).is_ok());
+            assert!(check_key_dir_in_data_dir(&data.join("ca.key"), &data).is_ok());
+            assert!(check_key_dir_in_data_dir(&mine.join("ca.key"), &data).is_ok());
+        }
     }
 
     #[cfg(unix)]

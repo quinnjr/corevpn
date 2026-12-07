@@ -23,6 +23,7 @@ static KEY: Emoji<'_, '_> = Emoji("🔑 ", "");
 static GEAR: Emoji<'_, '_> = Emoji("⚙️  ", "");
 
 /// Where a new PKI's CA key and revocation list go
+#[derive(Debug)]
 struct PkiLocations {
     ca_key: Option<PathBuf>,
     revocation_list: Option<PathBuf>,
@@ -105,6 +106,10 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
         files.push(config.clone());
         files.push(staged_config_of(config));
         files.push(config.parent().unwrap_or(config_dir).join("environment"));
+        // (and every file its services read, a systemd drop-in's included)
+        for env in services_of(config)? {
+            files.extend(env.files);
+        }
     }
     if let Some(file) = files.iter().find(|f| {
         same_place(f, key)
@@ -126,17 +131,6 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
                 .is_ok_and(|f| std::fs::canonicalize(key).is_ok_and(|k| k == f))
     };
     for config in &configs {
-        let dir = config.parent().unwrap_or(config_dir);
-        let mut env_files = vec![dir.join("environment")];
-        // (the OpenRC services' conf.d files, only where they apply, as
-        // new_pki_locations reads them)
-        if config == &config_dir.join("config.toml")
-            && corevpn_config::server::same_place(config_dir, Path::new("/etc/corevpn"))
-            && Path::new("/run/openrc").is_dir()
-        {
-            env_files.push(PathBuf::from("/etc/conf.d/corevpn-server"));
-            env_files.push(PathBuf::from("/etc/conf.d/corevpn-web"));
-        }
         let mut lists = Vec::new();
         // (a relative value from its data directory, as the services take it)
         // (one that cannot be told is refused: it may be the key's place)
@@ -146,16 +140,13 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
                 || ServerConfig::default_config("").server.data_dir,
                 |(dir, _)| dir,
             );
-        // (each file's: the server and web UI may take it from different
-        // ones)
-        for file in &env_files {
-            if let Some((_, list)) =
-                service_env_value(std::slice::from_ref(file), "COREVPN_REVOCATION_LIST")?
-            {
-                if !list.is_empty() {
-                    lists.push(data_dir.join(list));
-                }
-            }
+        // (each service's: the server and web UI may take it from
+        // different files)
+        for (_, list) in services_values(&services_of(config)?, "COREVPN_REVOCATION_LIST")?
+            .into_iter()
+            .flatten()
+        {
+            lists.push(data_dir.join(list));
         }
         lists.extend(ServerConfig::revocation_list_of(config).map_err(anyhow::Error::msg)?);
         for list in lists {
@@ -382,7 +373,11 @@ fn check_other_instances_key(config_dir: &Path, data_dir: &Path, key: &Path) -> 
         if same_place(&instance_dir, data_dir) {
             continue;
         }
-        let from_env = service_env_value(&[instance.join("environment")], "COREVPN_CA_KEY")?
+        // (as its services get it, a systemd drop-in's included)
+        let from_env = services_values(&services_of(&config)?, "COREVPN_CA_KEY")?
+            .into_iter()
+            .flatten()
+            .next()
             .map(|(_, v)| PathBuf::from(v));
         let theirs = from_env
             .or(configured)
@@ -400,6 +395,15 @@ fn check_other_instances_key(config_dir: &Path, data_dir: &Path, key: &Path) -> 
         }
     }
     Ok(())
+}
+
+/// Which of a config's services: the VPN server, which reads the revocation
+/// list, or the web UI, which issues certificates with the CA key and
+/// records revocations (an instance has no web UI of its own: its server's)
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Role {
+    Server,
+    Web,
 }
 
 /// What the services running a config get for a variable, as their init
@@ -577,14 +581,14 @@ fn systemd_unit_environment(unit: &str) -> Option<ServiceEnvironment> {
 /// ignores both conf.d files); `None` where no init system here runs it.
 /// A `COREVPN_CONFIG` that cannot be read as the services do is an error,
 /// never guessed.
-fn service_environment(config_path: &Path) -> Result<Option<ServiceEnvironment>> {
+fn service_environment(config_path: &Path, role: Role) -> Result<Option<ServiceEnvironment>> {
     let config_path = match std::env::current_dir() {
         Ok(cwd) => absolute_from(config_path, &cwd),
         Err(_) => config_path.to_path_buf(),
     };
     let etc = Path::new("/etc/corevpn");
     if Path::new("/run/systemd/system").is_dir() {
-        if let Some(env) = systemd_unit_of(&config_path, etc)
+        if let Some(env) = systemd_unit_of(&config_path, etc, role)
             .as_deref()
             .and_then(systemd_unit_environment)
         {
@@ -594,6 +598,7 @@ fn service_environment(config_path: &Path) -> Result<Option<ServiceEnvironment>>
     if Path::new("/run/openrc").is_dir() {
         return openrc_service_environment(
             &config_path,
+            role,
             etc,
             Path::new("/etc/conf.d"),
             Path::new("/etc/init.d"),
@@ -613,12 +618,16 @@ fn absolute_from(path: &Path, cwd: &Path) -> PathBuf {
     }
 }
 
-/// The systemd unit running absolute `config_path`: `ETC/config.toml`'s
-/// corevpn-server, `ETC/NAME/config.toml`'s corevpn-server@NAME
-fn systemd_unit_of(config_path: &Path, etc: &Path) -> Option<String> {
+/// The systemd unit running absolute `config_path` in `role`:
+/// `ETC/config.toml`'s corevpn-server or corevpn-web,
+/// `ETC/NAME/config.toml`'s corevpn-server@NAME (either role)
+fn systemd_unit_of(config_path: &Path, etc: &Path, role: Role) -> Option<String> {
     use corevpn_config::server::same_place;
     if same_place(config_path, &etc.join("config.toml")) {
-        return Some("corevpn-server.service".to_string());
+        return Some(match role {
+            Role::Server => "corevpn-server.service".to_string(),
+            Role::Web => "corevpn-web.service".to_string(),
+        });
     }
     let dir = config_path.parent()?;
     (config_path.file_name() == Some(std::ffi::OsStr::new("config.toml"))
@@ -635,6 +644,7 @@ fn systemd_unit_of(config_path: &Path, etc: &Path) -> Option<String> {
 /// config, conf.d files in `confd` and init scripts in `initd`
 fn openrc_service_environment(
     config_path: &Path,
+    role: Role,
     etc: &Path,
     confd: &Path,
     initd: &Path,
@@ -657,6 +667,21 @@ fn openrc_service_environment(
             .unwrap_or(Path::new("/"))
             .join("environment")
     };
+    // (the web UI's: the environment file beside the config its conf.d
+    // gives it, then that conf.d)
+    if role == Role::Web {
+        let web_confd = confd.join("corevpn-web");
+        let web_runs = named(&web_confd)?
+            .map(PathBuf::from)
+            .unwrap_or_else(|| main_config.clone());
+        if same_place(&web_runs, config_path) {
+            return Ok(Some(ServiceEnvironment {
+                files: vec![beside(&web_runs), web_confd],
+                last_wins: false,
+                settings: Vec::new(),
+            }));
+        }
+    }
     let server_confd = confd.join("corevpn-server");
     let server_runs = named(&server_confd)?.map(PathBuf::from);
     let main_runs = server_runs.clone().unwrap_or_else(|| main_config.clone());
@@ -693,6 +718,55 @@ fn openrc_service_environment(
     Ok(None)
 }
 
+/// The environments of `config`'s services (its server's, then its web
+/// UI's where that differs), as their init system gives them; where none
+/// runs it here, the environment file beside it, as the packaged units
+/// read it
+fn services_of(config: &Path) -> Result<Vec<ServiceEnvironment>> {
+    let mut found: Vec<ServiceEnvironment> = Vec::new();
+    for role in [Role::Server, Role::Web] {
+        if let Some(env) = service_environment(config, role)? {
+            if !found.contains(&env) {
+                found.push(env);
+            }
+        }
+    }
+    if found.is_empty() {
+        found.push(ServiceEnvironment {
+            files: vec![
+                config
+                    .parent()
+                    .unwrap_or(Path::new("/"))
+                    .join("environment"),
+            ],
+            last_wins: false,
+            settings: Vec::new(),
+        });
+    }
+    Ok(found)
+}
+
+/// What `services` give `var`, each as (where from, value): an empty value
+/// (systemd's `VAR=`) is the config's place, as unset; one that cannot be
+/// read is an error, never guessed
+fn services_values(
+    services: &[ServiceEnvironment],
+    var: &str,
+) -> Result<Vec<Option<(String, String)>>> {
+    services
+        .iter()
+        .map(|env| match env.value(var)? {
+            ServiceValue::Set { from, value } if !value.is_empty() => Ok(Some((from, value))),
+            ServiceValue::Unreadable { file } => anyhow::bail!(
+                "Cannot tell what {} sets {var} to for the services: fix that (or \
+                 run this as a user that can read it, e.g. root)",
+                file.display()
+            ),
+            _ => Ok(None),
+        })
+        .collect()
+}
+
 /// For a command run from a shell on `config_path` (e.g. `revoke`,
 /// `client`): the CA key and revocation list the services use, so it acts
 /// on the files they read (see [`service_environment`]). A value this
@@ -707,16 +781,58 @@ pub(crate) fn follow_service_environment(
 ) -> Result<()> {
     let own = ServerConfig::load_as_written(config_path)
         .with_context(|| format!("Failed to load config from {:?}", config_path))?;
-    let services = service_environment(config_path)?;
+    let server = service_environment(config_path, Role::Server)?;
+    let web = service_environment(config_path, Role::Web)?;
     follow_service_environment_with(
         config,
         &own,
-        &|var| match &services {
-            Some(services) => services.value(var),
-            None => Ok(ServiceValue::Unknown),
-        },
+        &|var| roles_value(server.as_ref(), web.as_ref(), var),
         &|var| std::env::var_os(var),
     )
+}
+
+/// What a config's services get for `var`: the CA key as the web UI gets
+/// it (it alone issues certificates; the server is kept from the key), the
+/// revocation list as the server reads it, which the web UI, recording
+/// revocations, must agree with
+fn roles_value(
+    server: Option<&ServiceEnvironment>,
+    web: Option<&ServiceEnvironment>,
+    var: &str,
+) -> Result<ServiceValue> {
+    let value = |env: Option<&ServiceEnvironment>| match env {
+        Some(env) => env.value(var),
+        None => Ok(ServiceValue::Unknown),
+    };
+    if var == "COREVPN_CA_KEY" {
+        return value(web.or(server));
+    }
+    let theirs = value(server.or(web))?;
+    if let (Some(_), Some(_)) = (server, web) {
+        let set = |v: &ServiceValue| match v {
+            ServiceValue::Set { value, .. } if !value.is_empty() => {
+                Some(Path::new(value).to_path_buf())
+            }
+            _ => None,
+        };
+        let other = value(web)?;
+        let known = |v: &ServiceValue| matches!(v, ServiceValue::Set { .. } | ServiceValue::Unset);
+        if known(&theirs) && known(&other) && set(&theirs) != set(&other) {
+            let said = |v: &ServiceValue| match v {
+                ServiceValue::Set { from, value } if !value.is_empty() => {
+                    format!("{value} (from {from})")
+                }
+                _ => "the config's".to_string(),
+            };
+            anyhow::bail!(
+                "The VPN server reads {var} as {} but the web UI as {}: make them the \
+                 same, or revocations go where the server never looks",
+                said(&theirs),
+                said(&other)
+            );
+        }
+    }
+    Ok(theirs)
 }
 
 /// [`follow_service_environment`], with the config as written (`own`),
@@ -819,40 +935,32 @@ fn service_env_value(files: &[PathBuf], var: &str) -> Result<Option<(PathBuf, St
 /// (e.g. the packaged /var/lib/corevpn-ca, which only the web UI's user can
 /// read). Refuses when the services' environment files set them otherwise.
 fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations> {
-    new_pki_locations_with(config_dir, data_dir, &|var| std::env::var_os(var))
+    let services = services_of(&config_dir.join("config.toml"))?;
+    new_pki_locations_with(config_dir, data_dir, &services, &|var| {
+        std::env::var_os(var)
+    })
 }
 
-/// [`new_pki_locations`], with setup's environment given by `env` (e.g. an
-/// empty one in tests, whatever the shell running them exports)
+/// [`new_pki_locations`], with the services' environments given by
+/// `services` and setup's by `env` (e.g. an empty one in tests, whatever
+/// the shell running them exports)
 fn new_pki_locations_with(
     config_dir: &Path,
     data_dir: &Path,
+    services: &[ServiceEnvironment],
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<PkiLocations> {
     let config_path = config_dir.join("config.toml");
     // The services take these from their environment files over the
     // config: a new PKI placed by the config alone would land where they do
     // not look (and the key perhaps in the server's reach)
-    // Each service's files, in the order it reads them: the environment
-    // file, else (under OpenRC, for the main config) its own conf.d file
-    let environment = config_dir.join("environment");
-    let mut services = vec![vec![environment.clone()]];
-    if corevpn_config::server::same_place(config_dir, Path::new("/etc/corevpn"))
-        && Path::new("/run/openrc").is_dir()
-    {
-        services = ["corevpn-server", "corevpn-web"]
-            .iter()
-            .map(|name| vec![environment.clone(), Path::new("/etc/conf.d").join(name)])
-            .collect();
-    }
+    // (each service's environment as its init system gives it, a systemd
+    // unit's drop-ins included)
     for var in ["COREVPN_CA_KEY", "COREVPN_REVOCATION_LIST"] {
         // (as read below, a value that is not UTF-8 included; compared as
         // paths, so `a//b` and `a/b` agree)
         let own = env(var).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let theirs = services
-            .iter()
-            .map(|files| service_env_value(files, var))
-            .collect::<Result<Vec<_>>>()?;
+        let theirs = services_values(services, var)?;
         // (the services must agree, or no one place serves them all)
         if theirs.windows(2).any(|pair| {
             pair[0].as_ref().map(|v| Path::new(&v.1)) != pair[1].as_ref().map(|v| Path::new(&v.1))
@@ -863,12 +971,12 @@ fn new_pki_locations_with(
                 theirs
                     .iter()
                     .flatten()
-                    .map(|(file, value)| format!("{value} in {}", file.display()))
+                    .map(|(from, value)| format!("{value} from {from}"))
                     .collect::<Vec<_>>()
                     .join(", ")
             );
         }
-        let Some((file, theirs)) = theirs.into_iter().flatten().next() else {
+        let Some((from, theirs)) = theirs.into_iter().flatten().next() else {
             continue;
         };
         if let Some(own) = own {
@@ -880,19 +988,16 @@ fn new_pki_locations_with(
                 != corevpn_config::server::joined(Path::new(&theirs), data_dir)
             {
                 anyhow::bail!(
-                    "{var} is {} here but {theirs} in {} for the services: \
+                    "{var} is {} here but {theirs} (from {from}) for the services: \
                      make them the same, so the new PKI goes where they look",
-                    own.display(),
-                    file.display()
+                    own.display()
                 );
             }
             continue;
         }
         anyhow::bail!(
-            "{} sets {var} for the services: set it for setup too (e.g. \
-             `set -a; . {}; set +a` first), so the new PKI goes where they look",
-            file.display(),
-            file.display()
+            "{from} sets {var} to {theirs} for the services: set it for setup too \
+             (`{var}={theirs}`), so the new PKI goes where they look"
         );
     }
     let from_env = |var: &str| env(var).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -1776,9 +1881,10 @@ mod tests {
         // (setup's environment empty: never what the shell running the
         // tests exports, e.g. COREVPN_CA_KEY)
         let none = |_: &str| None;
-        assert!(new_pki_locations_with(&config_dir, &data_dir, &none).is_ok());
+        let services = services_of(&config_dir.join("config.toml")).unwrap();
+        assert!(new_pki_locations_with(&config_dir, &data_dir, &services, &none).is_ok());
         std::fs::write(data_dir.join("ta.key.corevpn-old"), "old").unwrap();
-        assert!(new_pki_locations_with(&config_dir, &data_dir, &none).is_err());
+        assert!(new_pki_locations_with(&config_dir, &data_dir, &services, &none).is_err());
     }
 
     #[test]
@@ -2066,28 +2172,117 @@ mod tests {
     }
 
     #[test]
+    fn the_ca_key_is_the_web_uis_and_the_list_the_servers_and_both_must_agree() {
+        let env = |settings: &[(&str, &str)]| ServiceEnvironment {
+            files: Vec::new(),
+            last_wins: true,
+            settings: settings
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect(),
+        };
+        let server = env(&[("COREVPN_REVOCATION_LIST", "/l.json")]);
+        let web = env(&[
+            ("COREVPN_CA_KEY", "/ca/ca.key"),
+            ("COREVPN_REVOCATION_LIST", "/l.json"),
+        ]);
+        let set = |v: Result<ServiceValue>| match v.unwrap() {
+            ServiceValue::Set { value, .. } => Some(value),
+            _ => None,
+        };
+        // (a key on the web UI's unit alone: the web UI's)
+        assert_eq!(
+            set(roles_value(Some(&server), Some(&web), "COREVPN_CA_KEY")).as_deref(),
+            Some("/ca/ca.key")
+        );
+        assert_eq!(
+            set(roles_value(
+                Some(&server),
+                Some(&web),
+                "COREVPN_REVOCATION_LIST"
+            ))
+            .as_deref(),
+            Some("/l.json")
+        );
+        // (a list the web UI records elsewhere: refused)
+        let elsewhere = env(&[("COREVPN_REVOCATION_LIST", "/other.json")]);
+        assert!(roles_value(Some(&server), Some(&elsewhere), "COREVPN_REVOCATION_LIST").is_err());
+        let unset = env(&[]);
+        assert!(roles_value(Some(&unset), Some(&elsewhere), "COREVPN_REVOCATION_LIST").is_err());
+        // (one service alone: its own)
+        assert_eq!(
+            set(roles_value(Some(&server), None, "COREVPN_REVOCATION_LIST")).as_deref(),
+            Some("/l.json")
+        );
+        assert_eq!(
+            roles_value(None, None, "COREVPN_CA_KEY").unwrap(),
+            ServiceValue::Unknown
+        );
+    }
+
+    #[test]
+    fn setup_follows_what_a_units_drop_in_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("etc");
+        let data_dir = dir.path().join("data");
+        let ca_dir = dir.path().join("ca");
+        for d in [&config_dir, &data_dir, &ca_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let key = ca_dir.join("ca.key").display().to_string();
+        let services = vec![ServiceEnvironment {
+            files: Vec::new(),
+            last_wins: true,
+            settings: vec![("COREVPN_CA_KEY".to_string(), key.clone())],
+        }];
+        let none = |_: &str| None;
+        let err = new_pki_locations_with(&config_dir, &data_dir, &services, &none)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Environment="), "{err}");
+        let other = |var: &str| (var == "COREVPN_CA_KEY").then(|| "/elsewhere/ca.key".into());
+        assert!(new_pki_locations_with(&config_dir, &data_dir, &services, &other).is_err());
+        let same = |var: &str| (var == "COREVPN_CA_KEY").then(|| key.clone().into());
+        let locations = new_pki_locations_with(&config_dir, &data_dir, &services, &same).unwrap();
+        assert_eq!(locations.ca_key.as_deref(), Some(Path::new(&key)));
+    }
+
+    #[test]
     fn a_config_is_matched_to_the_unit_running_it() {
         let dir = tempfile::tempdir().unwrap();
         let etc = dir.path().join("corevpn");
         std::fs::create_dir_all(etc.join("site2")).unwrap();
         assert_eq!(
-            systemd_unit_of(&etc.join("config.toml"), &etc).as_deref(),
+            systemd_unit_of(&etc.join("config.toml"), &etc, Role::Server).as_deref(),
             Some("corevpn-server.service")
         );
         assert_eq!(
-            systemd_unit_of(&etc.join("site2/./config.toml"), &etc).as_deref(),
+            systemd_unit_of(&etc.join("site2/./config.toml"), &etc, Role::Server).as_deref(),
             Some("corevpn-server@site2.service")
         );
         assert_eq!(
-            systemd_unit_of(&etc.join("site2/../site2/config.toml"), &etc).as_deref(),
+            systemd_unit_of(&etc.join("site2/../site2/config.toml"), &etc, Role::Server).as_deref(),
             Some("corevpn-server@site2.service")
         );
-        assert_eq!(systemd_unit_of(&dir.path().join("config.toml"), &etc), None);
+        assert_eq!(
+            systemd_unit_of(&dir.path().join("config.toml"), &etc, Role::Server),
+            None
+        );
+        // (the web UI's for the main config; an instance's server for both)
+        assert_eq!(
+            systemd_unit_of(&etc.join("config.toml"), &etc, Role::Web).as_deref(),
+            Some("corevpn-web.service")
+        );
+        assert_eq!(
+            systemd_unit_of(&etc.join("site2/config.toml"), &etc, Role::Web).as_deref(),
+            Some("corevpn-server@site2.service")
+        );
         // (a relative path, made absolute from where it is run)
         assert_eq!(
             systemd_unit_of(
                 &absolute_from(Path::new("config.toml"), &etc.join("site2")),
-                &etc
+                &etc,
+                Role::Server
             )
             .as_deref(),
             Some("corevpn-server@site2.service")
@@ -2122,7 +2317,7 @@ mod tests {
         )
         .unwrap();
         let files = |config: &Path| {
-            openrc_service_environment(config, &etc, &confd, &initd)
+            openrc_service_environment(config, Role::Server, &etc, &confd, &initd)
                 .unwrap()
                 .map(|e| e.files)
         };
@@ -2139,6 +2334,26 @@ mod tests {
         );
         // (one no service runs)
         assert_eq!(files(&dir.path().join("other.toml")), None);
+        // (the web UI: the environment file, then its own conf.d)
+        assert_eq!(
+            openrc_service_environment(&cm.join("config.toml"), Role::Web, &etc, &confd, &initd)
+                .unwrap()
+                .map(|e| e.files),
+            Some(vec![etc.join("environment"), confd.join("corevpn-web")])
+        );
+        // (an instance's, either role: its environment file alone)
+        assert_eq!(
+            openrc_service_environment(
+                &etc.join("site2/config.toml"),
+                Role::Web,
+                &etc,
+                &confd,
+                &initd
+            )
+            .unwrap()
+            .map(|e| e.files),
+            Some(vec![etc.join("site2/environment")])
+        );
         // (a COREVPN_CONFIG that cannot be read as the services do: refused)
         std::fs::write(
             confd.join("corevpn-server"),
@@ -2146,8 +2361,14 @@ mod tests {
         )
         .unwrap();
         assert!(
-            openrc_service_environment(&etc.join("site2/config.toml"), &etc, &confd, &initd)
-                .is_err()
+            openrc_service_environment(
+                &etc.join("site2/config.toml"),
+                Role::Server,
+                &etc,
+                &confd,
+                &initd
+            )
+            .is_err()
         );
     }
 
