@@ -883,6 +883,28 @@ pause_web() {
     elif [ -d /run/openrc ] && command -v rc-service >/dev/null 2>&1; then
         # (and each copy, corevpn-web.NAME, for an instance's config: as
         # "openrc SERVICE...")
+        # (an older script, still in place until corevpn-server-openrc's
+        # upgrade, keeps one pidfile for every copy, and stops whichever
+        # process it names: with more than one running, none is stopped
+        # through it, and the admin is told)
+        if ! grep -q '^own_pidfile()' /etc/init.d/corevpn-web 2>/dev/null; then
+            pw_running=0
+            for pw_script in /etc/init.d/corevpn-web /etc/init.d/corevpn-web.*; do
+                if [ -e "${pw_script}" ] \
+                    && rc-service "${pw_script##*/}" status >/dev/null 2>&1; then
+                    pw_running=$((pw_running + 1))
+                fi
+            done
+            if [ "${pw_running}" -gt 1 ]; then
+                warn "several web UIs (corevpn-web and its copies) run under an older" \
+                     "init script that cannot stop one alone: they keep running while" \
+                     "the CA key and revocation list move, and a revocation made" \
+                     "meanwhile may be lost; stop them, then restart them, afterwards"
+                trap 'resume_web done' EXIT
+                trap on_signal INT TERM HUP
+                return 0
+            fi
+        fi
         for pw_script in /etc/init.d/corevpn-web /etc/init.d/corevpn-web.*; do
             if [ ! -e "${pw_script}" ]; then
                 continue
@@ -1164,16 +1186,6 @@ restart_running() {
         if [ -z "${rr_main}" ]; then
             rc-service --ifstarted corevpn-web restart >/dev/null 2>&1 9>&- || true
         fi
-        # (each web UI copy, corevpn-web.NAME, for an instance's config,
-        # too: with the new script, as its own user; like the main one,
-        # restarted already with the main server it needs)
-        if [ -z "${rr_main}" ]; then
-            for script in /etc/init.d/corevpn-web.*; do
-                if [ -e "${script}" ]; then
-                    rc-service --ifstarted "${script##*/}" restart >/dev/null 2>&1 9>&- || true
-                fi
-            done
-        fi
         # Instances (corevpn-server.NAME, linked to the server's script, its
         # config named by COREVPN_CONFIG in its conf.d file), whose key and
         # list this run moved like the main config's: restarted to follow
@@ -1190,11 +1202,26 @@ restart_running() {
             if [ -f "${HOLD}" ] && grep -qxF "$(unit_of "${conf}")" "${HOLD}"; then
                 continue
             fi
-            if rc-service "${svc}" status >/dev/null 2>&1 9>&- \
-                && ! rc-service "${svc}" restart >/dev/null 2>&1 9>&-; then
-                warn "could not restart ${svc}: restart it, or it keeps watching" \
-                     "its revocation list's old place"
+            if rc-service "${svc}" status >/dev/null 2>&1 9>&-; then
+                if rc-service "${svc}" restart >/dev/null 2>&1 9>&-; then
+                    rr_instances="${rr_instances:-} ${svc}"
+                else
+                    warn "could not restart ${svc}: restart it, or it keeps watching" \
+                         "its revocation list's old place"
+                fi
             fi
+        done
+        # Each web UI copy, corevpn-web.NAME (for an instance's config), with
+        # the new script, as its own user: once, never again after its
+        # instance, corevpn-server.NAME, which it needs, restarted it
+        for script in /etc/init.d/corevpn-web.*; do
+            if [ ! -e "${script}" ]; then
+                continue
+            fi
+            case " ${rr_instances:-} " in
+                *" corevpn-server${script##*/corevpn-web} "*) continue ;;
+            esac
+            rc-service --ifstarted "${script##*/}" restart >/dev/null 2>&1 9>&- || true
         done
     fi
     # (a web UI the run before left stopped for this: started now, once)

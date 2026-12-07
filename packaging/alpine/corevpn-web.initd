@@ -104,73 +104,71 @@ start_pre() {
 }
 
 reload() {
-    if ! own_pidfile; then
-        eerror "${RC_SVCNAME} is not running"
-        return 1
-    fi
+    own_pidfile
+    case "$?" in
+        0) ;;
+        1)
+            eerror "${RC_SVCNAME} is not running"
+            return 1
+            ;;
+        # (own_pidfile said why)
+        *) return 1 ;;
+    esac
     ebegin "Reloading ${name}"
     start-stop-daemon --signal HUP --pidfile "${pidfile}"
     eend $?
 }
 
-# own_pidfile: writes to ${pidfile} the process running this service's
-# command line (one started before the upgrade gave every instance, or
-# copy, its own pidfile may be named in the old shared one, or none);
-# fails (1) when none runs, (2) when that cannot be told
+# own_pidfile: writes to ${pidfile} the one process running this service's
+# whole command line (one started before the upgrade gave every instance,
+# or copy, its own pidfile may be named in the old shared one, or none);
+# fails (1) when none runs, (2) when that cannot be told: never a guess
 own_pidfile() {
     # (its words, as this script runs it)
     # shellcheck disable=SC2086
     op_want="$(printf '%s\n' "${command}" ${command_args})"
-    # (the same up to the config: e.g. one started with another --listen)
-    # shellcheck disable=SC2086
-    op_head="$(printf '%s\n' "${command}" ${command_args%% --listen *})"
-    op_nl='
-'
     op_args() {
-        tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null
+        { tr '\0' '\n' < "/proc/$1/cmdline"; } 2>/dev/null
     }
     op_found=""
-    if [ -f "${pidfile}" ]; then
+    for op_cmdline in /proc/[0-9]*/cmdline; do
+        op_pid="${op_cmdline#/proc/}"
+        op_pid="${op_pid%/cmdline}"
+        if [ "$(op_args "${op_pid}")" = "${op_want}" ]; then
+            op_found="${op_found} ${op_pid}"
+        fi
+    done
+    # shellcheck disable=SC2086
+    set -- ${op_found}
+    if [ "$#" -gt 1 ]; then
+        eerror "${RC_SVCNAME}: processes $* all run its command line: stop the right one yourself"
+        return 2
+    fi
+    if [ "$#" -eq 0 ]; then
+        # (the pidfile's process still running this program, with other
+        # arguments, e.g. a config conf.d named before it changed, or
+        # another instance's in a pidfile shared before the upgrade: told,
+        # never taken for this one, nor left to run alongside a new one)
         op_pid="$(cat "${pidfile}" 2>/dev/null)"
         case "${op_pid}" in
             "" | *[!0-9]*) ;;
             *)
-                if [ "$(op_args "${op_pid}")" = "${op_want}" ]; then
-                    op_found="${op_pid}"
+                op_have="$(op_args "${op_pid}")"
+                op_nl='
+'
+                if [ "${op_have%%"${op_nl}"*}" = "${command}" ]; then
+                    eerror "${RC_SVCNAME}: ${pidfile} names process ${op_pid}, which runs" \
+                        "$(printf '%s' "${op_have}" | tr '\n' ' ')" "rather than this service's" \
+                        "command line: stop it yourself if it is this service's (then" \
+                        "remove ${pidfile}), or remove ${pidfile} if not"
+                    return 2
                 fi
                 ;;
         esac
-    fi
-    if [ -z "${op_found}" ]; then
-        op_near=""
-        for op_cmdline in /proc/[0-9]*/cmdline; do
-            op_pid="${op_cmdline#/proc/}"
-            op_pid="${op_pid%/cmdline}"
-            op_have="$(op_args "${op_pid}")" || continue
-            if [ "${op_have}" = "${op_want}" ]; then
-                op_found="${op_pid}"
-                break
-            fi
-            case "${op_have}" in
-                "${op_head}" | "${op_head}${op_nl}"*) op_near="${op_near} ${op_pid}" ;;
-            esac
-        done
-        # (none exactly: one alone started with this config, say with
-        # another --listen, is it; more cannot be told apart)
-        if [ -z "${op_found}" ] && [ -n "${op_near}" ]; then
-            set -- ${op_near}
-            if [ "$#" -gt 1 ]; then
-                eerror "${RC_SVCNAME}: processes $*, all running ${COREVPN_CONFIG:-/etc/corevpn/config.toml}, cannot be told apart: stop the right one yourself"
-                return 2
-            fi
-            op_found="$1"
-        fi
-    fi
-    if [ -z "${op_found}" ]; then
         return 1
     fi
     mkdir -p "${pidfile%/*}"
-    printf '%s\n' "${op_found}" > "${pidfile}"
+    printf '%s\n' "$1" > "${pidfile}"
     return 0
 }
 
