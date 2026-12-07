@@ -1757,16 +1757,17 @@ impl ServerConfig {
                         path.display()
                     )));
                 }
-                // (a key that appeared after this process found none: a VPN
-                // server started meanwhile runs without it until restarted,
-                // and its clients' configs would carry it; said once, as
-                // this cannot tell whether the server was restarted since)
+                // (a key that appeared after this process found none: the
+                // running server may still run without it, so its clients
+                // could not connect with it; refused, as for another key)
                 Some(None) => {
-                    tracing::warn!(
-                        "{} appeared after the web UI found no tls-auth key: configs \
-                         now carry it, so restart a VPN server started without it",
+                    return Err(std::io::Error::other(format!(
+                        "{} holds a tls-auth key, and held none when the web UI \
+                         started: the running VPN server may still run without it, so \
+                         no config is issued with it. Restart the VPN server and then \
+                         the web UI",
                         path.display()
-                    );
+                    )));
                 }
                 _ => {}
             }
@@ -2196,6 +2197,16 @@ impl ServerConfig {
 /// The tls-auth key files `client_ta_key` has read: the SHA-256 of the key
 /// read from each, or `None` for one found with no key first
 type TaKeysSeen = std::collections::HashMap<PathBuf, Option<[u8; 32]>>;
+
+/// Forgets the tls-auth key file `path` as `client_ta_key` has read it, as
+/// a restart of the web UI does
+#[cfg(test)]
+pub(crate) fn forget_ta_key_seen(path: &Path) {
+    ta_keys_seen()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path);
+}
 
 fn ta_keys_seen() -> &'static std::sync::Mutex<TaKeysSeen> {
     static SEEN: std::sync::OnceLock<std::sync::Mutex<TaKeysSeen>> = std::sync::OnceLock::new();
@@ -2772,7 +2783,12 @@ mod tests {
         };
         assert_eq!(seen(&config), Some(None));
         std::fs::write(config.ta_key_path(), &key).unwrap();
-        // (appeared since: issued with it, and said once)
+        // (appeared since: refused until the services restart, as the
+        // server may still run without it)
+        assert!(config.client_ta_key().is_err());
+        assert_eq!(seen(&config), Some(None));
+        // (as after a restart of the web UI)
+        forget_ta_key_seen(&config.ta_key_path());
         assert!(config.client_ta_key().unwrap().is_some());
         assert!(matches!(seen(&config), Some(Some(_))));
         assert!(

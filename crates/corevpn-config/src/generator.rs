@@ -2286,6 +2286,9 @@ mod tests {
         assert_eq!(config.client_ta_key().unwrap(), None, "empty");
         let ta = corevpn_crypto::cert::format_static_key(&[7u8; 256]);
         std::fs::write(config.ta_key_path(), format!("# comment\n{ta}")).unwrap();
+        // (one that appeared after none was found is refused until the
+        // services restart: as after a restart of the web UI)
+        crate::server::forget_ta_key_seen(&config.ta_key_path());
         assert_eq!(config.client_ta_key().unwrap(), Some(ta));
     }
 
