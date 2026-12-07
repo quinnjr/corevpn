@@ -645,12 +645,21 @@ fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
     })();
     if let Err(e) = written {
         use std::io::{Seek, SeekFrom};
-        let _ = file
-            .seek(SeekFrom::Start(0))
+        #[cfg(test)]
+        let put_back: std::io::Result<()> = if FAIL_PUT_BACK.get() {
+            Err(std::io::Error::other("disk full"))
+        } else {
+            Ok(())
+        };
+        #[cfg(not(test))]
+        let put_back: std::io::Result<()> = Ok(());
+        let _ = put_back
+            .and_then(|()| file.seek(SeekFrom::Start(0)))
             .and_then(|_| file.write_all(&old))
             .and_then(|_| file.set_len(old.len() as u64))
-            .and_then(|_| file.set_permissions(old_mode))
             .and_then(|_| file.sync_all());
+        // (whatever became of the text: never left tighter than it was)
+        let _ = file.set_permissions(old_mode);
         return Err(e);
     }
     file.set_len(content.len() as u64)?;
@@ -1249,6 +1258,8 @@ thread_local! {
     /// a disk filling while it is written
     static FAIL_GROWING: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
+    /// Whether putting a failed in-place rewrite's old text back fails too
+    static FAIL_PUT_BACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The contents and mode of `path`, a file about to be rewritten in place,
@@ -1533,6 +1544,15 @@ mod tests {
             FAIL_GROWING.set(None);
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o640);
+            // (its old text not put back either: its mode is all the same)
+            FAIL_GROWING.set(Some("config.toml"));
+            FAIL_PUT_BACK.set(true);
+            assert!(rewrite_in_place(&path, b"new = 2\n", 0o600).is_err());
+            FAIL_PUT_BACK.set(false);
+            FAIL_GROWING.set(None);
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640);
+            std::fs::write(&path, "old = 1\n").unwrap();
         }
         // (shorter text too)
         std::fs::write(&path, "old = \"a longer old text than the new\"\n").unwrap();

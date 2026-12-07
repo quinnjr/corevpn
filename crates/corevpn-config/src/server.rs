@@ -82,6 +82,18 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
     Ok(env_file_assignment(file, var)?.filter(|v| !v.is_empty()))
 }
 
+/// Whether `text`, the lines of an environment file so far, leaves a value
+/// open for the next line, as setup reads it: a trailing backslash outside
+/// a comment, or a quote (under OpenRC a comment ending in a backslash
+/// carries nothing on)
+fn text_leaves_open(text: &str, openrc: bool) -> bool {
+    text.lines()
+        .fold(None, |open, line| {
+            env_line_leaves_open(line.strip_suffix('\r').unwrap_or(line), open, openrc)
+        })
+        .is_some()
+}
+
 /// As [`env_file_value`], an empty value included (`VAR=`): systemd passes
 /// one on, overriding an earlier file's or `Environment=`
 pub fn env_file_assignment(file: &Path, var: &str) -> std::io::Result<Option<String>> {
@@ -123,15 +135,10 @@ pub fn env_file_assignment(file: &Path, var: &str) -> std::io::Result<Option<Str
                 let assigns = rest
                     .strip_prefix(var)
                     .is_some_and(|r| r.trim_start().starts_with('='));
-                // (an odd number of backslashes: `\\\\` is an escaped one)
-                let continues = text
-                    .trim_end_matches(['\n', '\r'])
-                    .chars()
-                    .rev()
-                    .take_while(|c| *c == '\\')
-                    .count()
-                    % 2
-                    == 1;
+                // (the lines before leave a value open, as setup reads them:
+                // a trailing backslash outside a comment, or a quote; a
+                // comment ending in one, under OpenRC, carries nothing on)
+                let continues = text_leaves_open(&text, Path::new("/run/openrc").is_dir());
                 if assigns || continues {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -298,6 +305,18 @@ fn an_environment_file_that_is_no_regular_file_is_refused() {
     let big = dir.path().join("big");
     std::fs::write(&big, vec![b'#'; (1 << 20) + 1]).unwrap();
     assert!(env_file_assignment(&big, "COREVPN_CA_KEY").is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn a_comment_ending_in_a_backslash_carries_no_line_on_under_openrc() {
+    // (as env_file_assignment decides for a line that is not UTF-8)
+    assert!(!text_leaves_open("# path like C:\\\n", true));
+    // (systemd before v254 carries it on: taken as open)
+    assert!(text_leaves_open("# path like C:\\\n", false));
+    assert!(text_leaves_open("A=x\\\n", true));
+    assert!(text_leaves_open("A=\"x\n", true));
+    assert!(!text_leaves_open("A=\"x\nB=y\"\n", true));
 }
 
 #[cfg(test)]
