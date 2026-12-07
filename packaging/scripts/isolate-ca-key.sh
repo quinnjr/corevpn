@@ -39,6 +39,11 @@ STAGE_ROOT=/var/lib
 # `--restart-running` leaves them running, as they would not start again
 # until it is fixed)
 HOLD=/run/corevpn-hold-servers
+# (there when the last run refused an environment file (see
+# env_files_clear) and so changed nothing: `--restart-running` restarts no
+# service then; the servers are not held, so an upgrade that stopped them
+# starts them again, as they were)
+ENV_REFUSED=/run/corevpn-env-refused
 # the web UI a run left stopped for --restart-running to start (see
 # resume_web)
 WEB_PAUSED_MARK=/run/corevpn-web-paused
@@ -1104,7 +1109,7 @@ mask_held() {
                 warn "${unit} could not be kept from restarting (a copy of its unit" \
                      "file in /etc/systemd/system outranks the mask): the upgrade" \
                      "may restart it, and it will not start until what was named above" \
-                     "(its ta.key, or an environment file) is fixed"
+                     "(e.g. its ta.key) is fixed"
             else
                 warn "${unit} is masked until this upgrade ends; should the upgrade" \
                      "fail before then, unmask it with $0 --unmask-held (or" \
@@ -1143,7 +1148,7 @@ start_enabled() {
         fi
         if [ -f "${HOLD}" ] && grep -qxF "${unit}" "${HOLD}"; then
             warn "${unit} was stopped for the upgrade and is held until what was" \
-                 "named above (its ta.key, or an environment file) is fixed and $0" \
+                 "named above (e.g. its ta.key) is fixed and $0" \
                  "run again: the VPN it serves is down until then"
             continue
         fi
@@ -1570,16 +1575,15 @@ restarted_since() {
 
 restart_running() {
     main_restarted="" rr_instances=""
-    # (an environment file that setup and this helper refuse: nothing was
-    # checked or changed, so no service is restarted, the web UI included,
-    # whatever the hold list says, e.g. one from an earlier run; the rest,
-    # a held server's pidfile claimed, a paused web UI started again, as
-    # usual)
+    # (after a run that refused an environment file: nothing was checked
+    # or changed, so no service is restarted, the web UI included; the
+    # rest, each server's pidfile claimed as for a held one, a paused web
+    # UI started again, as usual)
     rr_refused=""
-    if ! env_files_clear; then
+    if [ -f "${ENV_REFUSED}" ]; then
         rr_refused=1
-        warn "no CoreVPN service was restarted: fix the files named above," \
-             "run $0, then restart the services"
+        warn "no CoreVPN service was restarted, as an environment file was" \
+             "refused (named above): fix it, run $0, then restart the services"
     fi
     if [ -d /run/systemd/system ]; then
         # (with --since-mark, not a unit restarted since the mark: one
@@ -1629,7 +1633,8 @@ restart_running() {
         done
         # (a held one left running, as an older script started it, names
         # its process in its new pidfile: never taken for another service's)
-        if [ -f "${HOLD}" ] && grep -qxF corevpn-server.service "${HOLD}"; then
+        if [ -n "${rr_refused}" ] \
+            || { [ -f "${HOLD}" ] && grep -qxF corevpn-server.service "${HOLD}"; }; then
             rc-service corevpn-server claim >/dev/null 2>&1 9>&- || true
         fi
         if ! { [ -f "${HOLD}" ] && grep -qxF corevpn-server.service "${HOLD}"; } \
@@ -1708,7 +1713,8 @@ restart_running() {
                     continue
                     ;;
             esac
-            if [ -f "${HOLD}" ] && grep -qxF "$(unit_of "${conf}")" "${HOLD}"; then
+            if [ -n "${rr_refused}" ] \
+                || { [ -f "${HOLD}" ] && grep -qxF "$(unit_of "${conf}")" "${HOLD}"; }; then
                 rc-service "${svc}" claim >/dev/null 2>&1 9>&- || true
                 continue
             fi
@@ -2635,18 +2641,14 @@ case "${1:-}" in
     --unmask-held) unmask_held; exit 0 ;;
 esac
 
-# (nothing is changed, and no server restarted after this, none having
-# been checked)
+# (nothing is changed, and no service restarted after this, none having
+# been checked: marked for --restart-running, the servers never held, so an
+# upgrade that stopped them starts them again as they were)
 if ! env_files_clear; then
-    rm -f "${HOLD}"
-    printf '%s\n' corevpn-server.service >> "${HOLD}"
-    for config in /etc/corevpn/*/config.toml; do
-        if [ -f "${config}" ]; then
-            unit_of "${config}" >> "${HOLD}"
-        fi
-    done
+    : > "${ENV_REFUSED}"
     exit 1
 fi
+rm -f "${ENV_REFUSED}"
 
 # The roots, in /var/lib (root's): created and owned by root's hand.
 # Everything inside them is done as the web UI's user.

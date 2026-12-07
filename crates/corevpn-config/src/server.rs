@@ -1496,12 +1496,18 @@ impl ServerConfig {
     /// editing the config file), and `COREVPN_CA_KEY` overrides
     /// `security.ca_key`.
     pub fn load(path: &Path) -> Result<Self> {
-        let content = std::fs::read_to_string(path)?;
-        let mut config: Self = toml::from_str(&content)?;
+        let mut config = Self::load_as_written(path)?;
         config.apply_revocation_list_override(std::env::var_os("COREVPN_REVOCATION_LIST"));
         config.apply_ca_key_override(std::env::var_os("COREVPN_CA_KEY"));
         config.validate()?;
         Ok(config)
+    }
+
+    /// Load from TOML file as written, this process's environment left out
+    /// (see [`Self::load`])
+    pub fn load_as_written(path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path)?;
+        Ok(toml::from_str(&content)?)
     }
 
     /// Apply a `COREVPN_REVOCATION_LIST` value (ignored if unset or empty)

@@ -156,7 +156,9 @@ impl RevocationList {
             return Err(ConfigError::ValidationError(format!(
                 "{} is in a sticky directory and does not exist yet: whoever writes \
                  it (or its lock) first owns it there, so root does not; issue or \
-                 revoke once from the web UI (or as its user) first",
+                 revoke once from the web UI (or as its user, with \
+                 COREVPN_REVOCATION_LIST set to the list the services use if \
+                 their environment file cannot be read) first",
                 path.display()
             )));
         }
