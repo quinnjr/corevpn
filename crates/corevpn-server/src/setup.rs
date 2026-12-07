@@ -904,9 +904,14 @@ mod tests {
         std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
         let mut secret = config.clone();
         secret.admin.api_key = Some(SecretString::new("k".into()));
-        stage_config(&secret, &existing, &staged).unwrap();
-        let mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o640);
+        // (with no corevpn group to give the services: refused)
+        if crate::server::service_group().is_none() {
+            assert!(stage_config(&secret, &existing, &staged).is_err());
+        } else {
+            stage_config(&secret, &existing, &staged).unwrap();
+            let mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640);
+        }
         // (none yet: 0640 for the corevpn group; without it, 0644, or 0600
         // with an OAuth secret)
         let fresh = dir.path().join("none.toml.corevpn-new");

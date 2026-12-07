@@ -1195,9 +1195,20 @@ impl ServerConfig {
             };
             let old_gid = gid;
             if secret && mode & 0o007 != 0 {
-                if mode & 0o004 != 0
-                    && let Some(group) = group
-                {
+                if mode & 0o004 != 0 {
+                    // (the services read it as others: with no corevpn group
+                    // to give them, neither left readable by all nor taken
+                    // from them silently)
+                    let Some(group) = group else {
+                        let _ = std::fs::remove_file(staged);
+                        return Err(crate::ConfigError::ValidationError(format!(
+                            "{} is readable by all, and the config now holds a secret \
+                             (e.g. the OAuth client secret): with no corevpn group to \
+                             give the services, make it readable by their group only \
+                             (e.g. chgrp <group> {0}; chmod 0640 {0}) and save again",
+                            existing.display()
+                        )));
+                    };
                     gid = Some(group);
                     mode |= 0o040;
                 }
@@ -1765,7 +1776,9 @@ impl ServerConfig {
             .and_then(|d| d.as_str())
             .map_or_else(default_data_dir, PathBuf::from);
         let at = joined(key, data_dir);
-        if same_dir(&configured_dir, data_dir) || !at.exists() || within(&at, data_dir) {
+        // (a key inside the new data directory is refused too if it is the
+        // one the replaced config uses, as `ca_key_for_new_pki` refuses it)
+        if same_dir(&configured_dir, data_dir) || !at.exists() {
             return Ok(());
         }
         // (only the key that config's services use: its environment file's,
@@ -2374,13 +2387,43 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
         config.admin.api_key = Some(SecretString::new("k".into()));
-        config.save(&path).unwrap();
+        if group {
+            config.save(&path).unwrap();
+        } else {
+            // (no corevpn group to give the services: refused, unchanged)
+            assert!(config.save(&path).is_err());
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("api_key"));
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+            config.save(&path).unwrap();
+        }
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640);
         let loaded: ServerConfig =
             toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(loaded.admin.api_key.is_some());
-        assert!(!dir.path().join("config.toml.corevpn-tmp").exists());
+        // (no staged file left behind)
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("corevpn-tmp"))
+            .collect();
+        assert!(left.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_world_readable_config_with_no_group_is_not_given_a_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("config.toml");
+        let staged = dir.path().join("config.toml.staged");
+        std::fs::write(&existing, "").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        assert!(config.write_staged(&existing, &staged, None).is_ok());
+        config.admin.api_key = Some(SecretString::new("k".into()));
+        assert!(config.write_staged(&existing, &staged, None).is_err());
+        assert!(!staged.exists());
     }
 
     #[cfg(unix)]
@@ -2473,6 +2516,21 @@ mod tests {
         .unwrap();
         assert!(ServerConfig::check_env_ca_key_for_new_pki(&config, &new, &key).is_err());
         std::fs::remove_file(dir.path().join("environment")).unwrap();
+        // (inside the new data directory, but the replaced config's key:
+        // refused all the same)
+        let inside = new.join("ca.key");
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(&inside, "k").unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "[server]\ndata_dir = \"{}\"\n[security]\nca_key = \"{}\"\n",
+                old.display(),
+                inside.display()
+            ),
+        )
+        .unwrap();
+        assert!(ServerConfig::check_env_ca_key_for_new_pki(&config, &new, &inside).is_err());
         // (the same data directory set up again: its own key)
         assert!(ServerConfig::check_env_ca_key_for_new_pki(&config, &old, &key).is_ok());
         // (one in the new data directory: nobody else's)

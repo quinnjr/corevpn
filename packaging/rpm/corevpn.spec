@@ -116,7 +116,13 @@ fi
 # Keep the CA private key where only the web UI's user can open it, out of
 # the VPN server's reach, for the main config and each instance (moves a
 # key from an older install; idempotent)
-%{_prefix}/lib/corevpn/isolate-ca-key || true
+# (on an upgrade under systemd, which %posttrans finishes with a restart, a
+# web UI it pauses is started there, once, after the servers)
+if [ "$1" -ge 2 ] && [ -d /run/systemd/system ]; then
+    COREVPN_WEB_RESTART_NEXT=1 %{_prefix}/lib/corevpn/isolate-ca-key || true
+else
+    %{_prefix}/lib/corevpn/isolate-ca-key || true
+fi
 
 # On upgrade, running services restart with the new units, once, in
 # %posttrans: the web UI still runs as the old user, which can no longer
