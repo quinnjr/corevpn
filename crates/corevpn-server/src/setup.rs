@@ -1424,7 +1424,6 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     config.server.listen_addr =
         SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), port);
     config.server.protocol = protocol.to_string();
-    config.server.data_dir = data_dir.to_path_buf();
     config.network.subnet = subnet;
     config.network.redirect_gateway = redirect_gateway;
 

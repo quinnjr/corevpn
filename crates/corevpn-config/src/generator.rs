@@ -599,6 +599,9 @@ fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
             "not a regular file",
         ));
     }
+    // (its old mode kept, put back with its old text should the rewrite
+    // fail: nothing replaced, nothing changed)
+    let old_mode = file.metadata()?.permissions();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -614,12 +617,19 @@ fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
     // in bounded chunks, never a second buffer)
     // (with room for the file growing while read, e.g. appended to: the
     // length padded to is what was read)
-    let old = {
+    let old = (|| {
         use std::io::{Seek, SeekFrom};
         let len = file.metadata()?.len();
         let old = read_secret_bytes(file.try_clone()?, path, len.saturating_add(1 << 20))?;
         file.seek(SeekFrom::Start(0))?;
-        old
+        Ok(old)
+    })();
+    let old = match old {
+        Ok(old) => old,
+        Err(e) => {
+            let _ = file.set_permissions(old_mode);
+            return Err(e);
+        }
     };
     let old_len = old.len() as u64;
     let written = (|| -> std::io::Result<()> {
@@ -639,6 +649,7 @@ fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
             .seek(SeekFrom::Start(0))
             .and_then(|_| file.write_all(&old))
             .and_then(|_| file.set_len(old.len() as u64))
+            .and_then(|_| file.set_permissions(old_mode))
             .and_then(|_| file.sync_all());
         return Err(e);
     }
@@ -1512,6 +1523,17 @@ mod tests {
         assert!(rewrite_in_place(&path, new.as_bytes(), 0o600).is_err());
         FAIL_GROWING.set(None);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old = 1\n");
+        // (and its old mode, never the tighter one asked for)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+            FAIL_GROWING.set(Some("config.toml"));
+            assert!(rewrite_in_place(&path, b"new = 2\n", 0o600).is_err());
+            FAIL_GROWING.set(None);
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640);
+        }
         // (shorter text too)
         std::fs::write(&path, "old = \"a longer old text than the new\"\n").unwrap();
         FAIL_GROWING.set(Some("config.toml"));
