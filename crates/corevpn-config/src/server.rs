@@ -442,8 +442,12 @@ pub struct OAuthSettings {
     pub provider: String,
     /// Client ID
     pub client_id: String,
-    /// Client secret (will be encrypted at rest)
-    #[serde(skip_serializing, deserialize_with = "deserialize_secret_string")]
+    /// Client secret (written to the config, which `setup` keeps private:
+    /// a config saved without it could never be loaded again)
+    #[serde(
+        serialize_with = "serialize_secret_string",
+        deserialize_with = "deserialize_secret_string"
+    )]
     pub client_secret: SecretString,
     /// Issuer URL (for generic OIDC)
     #[serde(default)]
@@ -669,7 +673,9 @@ pub struct AdminSettings {
     pub listen_addr: SocketAddr,
     /// API key (auto-generated if not set)
     #[serde(
-        skip_serializing,
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_secret_string",
         deserialize_with = "deserialize_optional_secret_string"
     )]
     pub api_key: Option<SecretString>,
@@ -1710,6 +1716,31 @@ impl ServerConfig {
 }
 
 /// Deserialize a SecretString from a regular string
+fn serialize_secret_string<S>(
+    secret: &SecretString,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_str(secret.expose_secret())
+}
+
+/// Serialize an Option<SecretString> as its value (only when set)
+fn serialize_optional_secret_string<S>(
+    secret: &Option<SecretString>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match secret {
+        Some(secret) => serializer.serialize_some(secret.expose_secret()),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// Deserialize a SecretString from a regular string
 fn deserialize_secret_string<'de, D>(deserializer: D) -> std::result::Result<SecretString, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -2130,6 +2161,27 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_saved_config_loads_again_with_its_secrets() {
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.oauth = Some(
+            toml::from_str::<OAuthSettings>(
+                "provider = \"google\"\nclient_id = \"id\"\nclient_secret = \"s3cret\"\n",
+            )
+            .unwrap(),
+        );
+        config.admin.api_key = Some(SecretString::new("k3y".into()));
+        let text = config.to_toml().unwrap();
+        let loaded: ServerConfig = toml::from_str(&text).unwrap();
+        let oauth = loaded.oauth.unwrap();
+        assert_eq!(oauth.client_secret.expose_secret(), "s3cret");
+        assert_eq!(loaded.admin.api_key.unwrap().expose_secret(), "k3y");
+        // (none set: still loads)
+        let plain = ServerConfig::default_config("vpn.example.com");
+        let loaded: ServerConfig = toml::from_str(&plain.to_toml().unwrap()).unwrap();
+        assert!(loaded.admin.api_key.is_none());
+    }
 
     #[test]
     fn an_env_key_in_use_for_another_data_directory_is_refused() {

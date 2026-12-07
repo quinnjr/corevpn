@@ -940,23 +940,25 @@ unhold() {
 
 # restart_running: restarts the running VPN servers (except held ones) and
 # web UI, with the units or init scripts an upgrade just installed
-# mark_restart: notes when an upgrade began (in microseconds since boot,
-# as systemd times units), for `--restart-running --since-mark` to skip a
+# mark_restart: notes when an upgrade began (wall-clock seconds, as
+# systemd's ActiveEnterTimestamp gives a unit's start: one clock, whatever
+# time was spent suspended), for `--restart-running --since-mark` to skip a
 # unit an older package's scriptlet already restarted since
 mark_restart() {
-    awk '{ printf "%d\n", $1 * 1000000 }' /proc/uptime > /run/corevpn-restart-mark \
-        2>/dev/null || true
+    date +%s > /run/corevpn-restart-mark 2>/dev/null || true
 }
 
-# restarted_since UNIT: whether UNIT (re)started after the mark
+# restarted_since UNIT: whether UNIT (re)started at or after the mark
 restarted_since() {
     [ -f /run/corevpn-restart-mark ] || return 1
     rs_mark="$(cat /run/corevpn-restart-mark 2>/dev/null)"
-    rs_at="$(systemctl show -p ActiveEnterTimestampMonotonic --value "$1" 2>/dev/null)"
+    rs_when="$(systemctl show -p ActiveEnterTimestamp --value "$1" 2>/dev/null)"
+    [ -n "${rs_when}" ] || return 1
+    rs_at="$(date -d "${rs_when}" +%s 2>/dev/null)"
     case "${rs_mark}${rs_at}" in
         "" | *[!0-9]*) return 1 ;;
     esac
-    [ "${rs_at}" -gt "${rs_mark}" ]
+    [ "${rs_at}" -ge "${rs_mark}" ]
 }
 
 restart_running() {
@@ -975,9 +977,15 @@ restart_running() {
             if [ -n "${since}" ] && restarted_since "${unit}"; then
                 continue
             fi
-            systemctl try-restart "${unit}" >/dev/null 2>&1 || true
+            if systemctl try-restart "${unit}" >/dev/null 2>&1 \
+                && [ "${unit}" = corevpn-server.service ]; then
+                main_restarted=1
+            fi
         done
-        if [ -z "${since}" ] || ! restarted_since corevpn-web.service; then
+        # (restarting the main server restarts the web UI with it, bound to
+        # it: never a second time)
+        if [ -z "${main_restarted:-}" ] \
+            && { [ -z "${since}" ] || ! restarted_since corevpn-web.service; }; then
             systemctl try-restart corevpn-web.service >/dev/null 2>&1 || true
         fi
         if [ -n "${since}" ]; then
