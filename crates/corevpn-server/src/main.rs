@@ -158,6 +158,7 @@ async fn main() -> Result<()> {
         } => {
             let mut server_config = ServerConfig::load(&config)
                 .with_context(|| format!("Failed to load config from {:?}", config))?;
+            setup::check_data_dir_is_clear(&server_config)?;
             // (the CA key the services use, from their environment files)
             setup::follow_service_environment(
                 &config,
@@ -171,6 +172,7 @@ async fn main() -> Result<()> {
         Commands::Revoke { config, user } => {
             let mut server_config = ServerConfig::load(&config)
                 .with_context(|| format!("Failed to load config from {:?}", config))?;
+            setup::check_data_dir_is_clear(&server_config)?;
             // (the list the servers read, from their environment files;
             // never the CA key, which revoking does not use)
             setup::follow_service_environment(
@@ -215,6 +217,20 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Why client configs cannot be issued from the CA certificate at `path`,
+/// if it is there and cannot be: e.g. an intermediate CA's, which this
+/// version no longer issues from
+fn ca_certificate_problem(path: &std::path::Path) -> Option<String> {
+    let text = corevpn_config::generator::read_regular_file(path, 1 << 20).ok()?;
+    let e = corevpn_crypto::cert::check_ca_certificate(&text).err()?;
+    Some(format!(
+        "Cannot issue client configs from the CA certificate {}: {e}. Every request to \
+         issue one fails until it is a self-signed root CA's: run setup to make a new CA \
+         (client configs issued before must then be reissued)",
+        path.display()
+    ))
 }
 
 /// Warnings for one-off commands (e.g. a revocation whose directory could
@@ -397,6 +413,13 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
                 ca_key.display()
             );
         }
+    }
+
+    // (and the CA certificate, public, read: one it cannot issue from, e.g.
+    // an intermediate CA's an older version issued from, said at once,
+    // never only as a failure of each request)
+    if let Some(problem) = ca_certificate_problem(&config.ca_cert_path()) {
+        error!("{problem}");
     }
 
     // (once here, not on every config issued; not recorded as seen, so a
@@ -607,4 +630,24 @@ async fn run_doctor(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_ca_certificate_nothing_can_be_issued_from_is_said_at_the_web_uis_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca.crt");
+        // (none: nothing said here, the CA key's check says it)
+        assert_eq!(super::ca_certificate_problem(&path), None);
+        let ca = corevpn_crypto::CertificateAuthority::new("CA", "Org", 30).unwrap();
+        std::fs::write(&path, ca.certificate_pem()).unwrap();
+        assert_eq!(super::ca_certificate_problem(&path), None);
+        let relabelled = ca
+            .certificate_pem()
+            .replace("CERTIFICATE-----", "TRUSTED CERTIFICATE-----");
+        std::fs::write(&path, relabelled).unwrap();
+        let said = super::ca_certificate_problem(&path).unwrap();
+        assert!(said.contains("run setup"), "{said}");
+    }
 }

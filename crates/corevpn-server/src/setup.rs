@@ -168,6 +168,27 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Refuses a relative `data_dir` where it would name another place here
+/// than for the services, which run from `/` (systemd, OpenRC and the
+/// container image alike): `revoke` and `client` would act on files the
+/// servers never read. Setup writes it absolute.
+pub fn check_data_dir_is_clear(config: &corevpn_config::ServerConfig) -> Result<()> {
+    let cwd = std::env::current_dir().context("Failed to read the current directory")?;
+    data_dir_clear_from(&config.server.data_dir, &cwd)
+}
+
+fn data_dir_clear_from(data_dir: &Path, cwd: &Path) -> Result<()> {
+    if data_dir.is_relative() && cwd != Path::new("/") {
+        anyhow::bail!(
+            "server.data_dir {} is relative: the services read it from /, this shell \
+             from {}; write it as an absolute path in the config (or run this from /)",
+            data_dir.display(),
+            cwd.display()
+        );
+    }
+    Ok(())
+}
+
 /// The user the VPN server running `config` runs as, as its init system
 /// says (as the upgrade helper's server_user_of reads it): under OpenRC
 /// the `COREVPN_USER` of the service running it (see
@@ -2529,6 +2550,14 @@ mod tests {
             !other.contains("NAME=value") && !other.contains("root"),
             "{other}"
         );
+    }
+
+    #[test]
+    fn a_relative_data_dir_is_refused_away_from_the_services_directory() {
+        let rel = Path::new("var/lib/corevpn");
+        assert!(data_dir_clear_from(rel, Path::new("/root")).is_err());
+        data_dir_clear_from(rel, Path::new("/")).unwrap();
+        data_dir_clear_from(Path::new("/var/lib/corevpn"), Path::new("/root")).unwrap();
     }
 
     #[test]

@@ -93,18 +93,10 @@ impl CertificateAuthority {
 
         // The key must be the certificate's: a mismatched pair (e.g. restored
         // from different backups) would issue certificates nothing verifies
+        check_ca_certificate(cert_pem)?;
         let der = pem::parse(cert_pem).map_err(|e| {
             CryptoError::InvalidPem(format!("Failed to parse CA certificate PEM: {}", e))
         })?;
-        // (a CERTIFICATE block only: one labelled otherwise, e.g. `TRUSTED
-        // CERTIFICATE` or a key, is refused, as OpenVPN and OpenSSL refuse
-        // it, never relabelled into client configs)
-        if der.tag() != "CERTIFICATE" {
-            return Err(CryptoError::InvalidPem(format!(
-                "the CA certificate's PEM block is labelled {:?}, not CERTIFICATE",
-                der.tag()
-            )));
-        }
         let parsed = X509Certificate::from_der(der.contents()).map_err(cert_err)?;
         let cert_key = parsed
             .tbs_certificate
@@ -114,19 +106,6 @@ impl CertificateAuthority {
         if cert_key != rcgen::PublicKeyData::der_bytes(&key) {
             return Err(CryptoError::CertificateError(
                 "the CA private key does not belong to the CA certificate".into(),
-            ));
-        }
-
-        // (a self-signed CA only: client configs carry just this one
-        // certificate, so an intermediate's would hold no root to verify
-        // the server's chain up to; refused rather than issuing configs
-        // that cannot connect)
-        if parsed.tbs_certificate.issuer != parsed.tbs_certificate.subject {
-            return Err(CryptoError::CertificateError(
-                "the CA certificate is not self-signed (an intermediate CA?): CoreVPN \
-                 issues from a root CA only, whose certificate is the whole chain \
-                 client configs carry"
-                    .into(),
             ));
         }
 
@@ -670,9 +649,87 @@ pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
     Ok(key)
 }
 
+/// Whether `cert_pem`, a CA certificate file, is one CoreVPN can issue
+/// from, as [`CertificateAuthority::from_pem`] checks it without its key
+/// (e.g. at the web UI's start, to say at once what every issue would
+/// fail on): its first PEM block a CERTIFICATE, of a self-signed CA
+pub fn check_ca_certificate(cert_pem: &str) -> Result<()> {
+    let der = pem::parse(cert_pem).map_err(|e| {
+        CryptoError::InvalidPem(format!("Failed to parse CA certificate PEM: {}", e))
+    })?;
+    // (a CERTIFICATE block only: one labelled otherwise, e.g. `TRUSTED
+    // CERTIFICATE` or a key, is refused, as OpenVPN and OpenSSL refuse
+    // it, never relabelled into client configs)
+    if der.tag() != "CERTIFICATE" {
+        return Err(CryptoError::InvalidPem(format!(
+            "the CA certificate's PEM block is labelled {:?}, not CERTIFICATE",
+            der.tag()
+        )));
+    }
+    let parsed = X509Certificate::from_der(der.contents()).map_err(cert_err)?;
+    // (a self-signed CA only: client configs carry just this one
+    // certificate, so an intermediate's would hold no root to verify
+    // the server's chain up to; refused rather than issuing configs
+    // that cannot connect)
+    let (issuer, subject) = (
+        &parsed.tbs_certificate.issuer,
+        &parsed.tbs_certificate.subject,
+    );
+    // (the same name however its strings are encoded, e.g. a
+    // PrintableString in one and a UTF8String in the other)
+    if issuer != subject && issuer.to_string() != subject.to_string() {
+        return Err(CryptoError::CertificateError(
+            "the CA certificate is not self-signed (an intermediate CA?): CoreVPN \
+             issues from a root CA only, whose certificate is the whole chain \
+             client configs carry"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_root_whose_names_are_encoded_differently_is_self_signed() {
+        // (issuer a PrintableString, subject a UTF8String, of one name)
+        let key = KeyPair::generate_for(ISSUANCE_ALGORITHM).unwrap();
+        let ca_params = |value: rcgen::DnValue| {
+            let mut params = CertificateParams::new(vec![]).unwrap();
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, value);
+            params.distinguished_name = dn;
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.key_usages = vec![
+                KeyUsagePurpose::KeyCertSign,
+                KeyUsagePurpose::DigitalSignature,
+            ];
+            let now = SystemTime::now();
+            params.not_before = (now - CLOCK_SKEW_MARGIN).into();
+            params.not_after = (now + days(30)).into();
+            params
+        };
+        let printable = rcgen::DnValue::PrintableString("CoreVPN CA".try_into().unwrap());
+        let issuer = Issuer::new(ca_params(printable), &key);
+        let cert = ca_params(rcgen::DnValue::Utf8String("CoreVPN CA".into()))
+            .signed_by(&key, &issuer)
+            .unwrap();
+        let parsed = X509Certificate::from_der(cert.der()).unwrap();
+        assert_ne!(
+            parsed.tbs_certificate.issuer,
+            parsed.tbs_certificate.subject
+        );
+        check_ca_certificate(&cert.pem()).unwrap();
+        CertificateAuthority::from_pem(&cert.pem(), &key.serialize_pem()).unwrap();
+        // (an intermediate, still: refused without its key too)
+        let root = CertificateAuthority::new("Root CA", "CoreVPN", 365).unwrap();
+        let other = ca_params(rcgen::DnValue::Utf8String("Intermediate CA".into()))
+            .signed_by(&key, &root.issuer)
+            .unwrap();
+        assert!(check_ca_certificate(&other.pem()).is_err());
+    }
 
     #[test]
     fn an_intermediate_ca_is_refused() {

@@ -50,6 +50,9 @@ WEB_PAUSED_MARK=/run/corevpn-web-paused
 SERVER_USER=corevpn
 WEB_USER=corevpn-web
 GROUP=corevpn
+# The file older OpenRC conf.d templates told admins to source for the web
+# UI password (see sourced_in)
+ADMIN_PASSWORD_FILE=/etc/corevpn/admin-password
 
 warn() {
     echo "corevpn: $*" >&2
@@ -179,7 +182,7 @@ env_value() {
     if [ -d /run/openrc ]; then
         openrc=1
     fi
-    awk -v var="$2" -v openrc="${openrc}" '
+    sourced_in "$1" "${openrc}" | awk -v var="$2" -v openrc="${openrc}" '
         # (what line s leaves open for the next, given what the lines
         # before it left open: a quote, a trailing backslash, or nothing;
         # under OpenRC as the shell reads it, else as systemd does, as
@@ -531,7 +534,32 @@ env_value() {
             if (kept && last != "" && mark == "") { exit 3 }
             if (last != "") { print ((mark != "" && kept) ? "\001" at "\001" : "") last }
         }
-    ' mark="${3:-}" "$1"
+    ' mark="${3:-}" -
+}
+
+# sourced_in FILE OPENRC: FILE as the services read it; under OpenRC (OPENRC
+# 1) each line that only sources /etc/corevpn/admin-password, as older
+# conf.d templates suggested, replaced by that file, as the shell runs it;
+# kept (a command, unclear) where that file cannot be read as a regular one
+sourced_in() {
+    if [ "$2" != 1 ] || [ -L "${ADMIN_PASSWORD_FILE}" ] || [ ! -f "${ADMIN_PASSWORD_FILE}" ] \
+        || [ ! -r "${ADMIN_PASSWORD_FILE}" ]; then
+        cat -- "$1"
+        return
+    fi
+    awk -v src="${ADMIN_PASSWORD_FILE}" '{
+        t = $0
+        sub(/[ \t]+$/, "", t)
+        if (t ~ /^[ \t]*\.[ \t]/) {
+            sub(/^[ \t]*\.[ \t]+/, "", t)
+            if (t == src) {
+                while ((getline l < src) > 0) { print l }
+                close(src)
+                next
+            }
+        }
+        print
+    }' "$1"
 }
 
 # Whether the services of CONFIG (with data directory DATA_DIR) get VAR
