@@ -103,13 +103,39 @@ reload() {
     eend $?
 }
 
-stop_pre() {
-    # A web UI started before the upgrade that moved the pidfile (the
-    # main one's only: a copy's is never the main one's)
-    if [ "${RC_SVCNAME}" = corevpn-web ] && [ ! -f "${pidfile}" ] \
-        && [ -f /run/corevpn/corevpn-web.pid ]; then
-        pidfile=/run/corevpn/corevpn-web.pid
+# own_pidfile: records in ${pidfile} the process running this service's
+# config when ${pidfile} names none that does: one started before the
+# upgrade gave every instance (or copy) its own pidfile wrote one shared
+# file, which may hold another's process, or none for this service
+own_pidfile() {
+    op_conf="${COREVPN_CONFIG:-/etc/corevpn/config.toml}"
+    op_want="$(printf '%s\n' /usr/bin/corevpn-server web --config "${op_conf}")"
+    op_nl='
+'
+    op_runs() {
+        op_args="$(tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null)" || return 1
+        case "${op_args}" in
+            "${op_want}" | "${op_want}${op_nl}"*) return 0 ;;
+        esac
+        return 1
+    }
+    if [ -f "${pidfile}" ] && op_runs "$(cat "${pidfile}" 2>/dev/null)"; then
+        return 0
     fi
+    for op_cmdline in /proc/[0-9]*/cmdline; do
+        op_pid="${op_cmdline#/proc/}"
+        op_pid="${op_pid%/cmdline}"
+        if op_runs "${op_pid}"; then
+            mkdir -p "${pidfile%/*}"
+            printf '%s\n' "${op_pid}" > "${pidfile}"
+            return 0
+        fi
+    done
+    return 0
+}
+
+stop_pre() {
+    own_pidfile
     return 0
 }
 

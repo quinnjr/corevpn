@@ -135,8 +135,8 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "{} quotes {var} with other text after the quote, which systemd reads \
-                 otherwise: quote only the value",
+                "{} quotes {var} with other text after the quote, which the services \
+                 read otherwise: quote only the value",
                 file.display()
             ),
         ));
@@ -228,6 +228,14 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
                         after.split_at(after.find(char::is_whitespace).unwrap_or(after.len()));
                     let more = more.trim_start();
                     if !more.is_empty() && !more.starts_with('#') {
+                        continue;
+                    }
+                    // (another quote in the text joined, e.g. `"/a"'/b'`,
+                    // which the shell reads as `/a/b`: kept as written, for
+                    // the caller to refuse, never guessed)
+                    if tail.contains(['"', '\'']) {
+                        value = Some(rest.to_string());
+                        as_written = true;
                         continue;
                     }
                     value = Some(format!("{inner}{tail}"));
@@ -1726,11 +1734,15 @@ impl ServerConfig {
                 ) + &format!(" ({e})"));
             }
         };
+        // (one with nothing but comments, which parses as an empty table,
+        // is no config)
+        if is_blank_config(&content) {
+            return Ok(None);
+        }
         let value = match toml::from_str::<toml::Value>(&content) {
             Ok(value) => value,
-            // (one with nothing but comments is no config; any other may
+            // (any other may
             // name a place, which a typo elsewhere must not hide)
-            Err(_) if is_blank_config(&content) => return Ok(None),
             Err(e) => {
                 return Err(format!(
                     "{} is not valid TOML ({e}), and may say where the CA key or \
@@ -1809,11 +1821,15 @@ impl ServerConfig {
                 ) + &format!(" ({e})"));
             }
         };
+        // (one with nothing but comments, which parses as an empty table,
+        // is no config)
+        if is_blank_config(&content) {
+            return Ok(None);
+        }
         let value = match toml::from_str::<toml::Value>(&content) {
             Ok(value) => value,
-            // (one with nothing but comments is no config; any other may
+            // (any other may
             // name a place, which a typo elsewhere must not hide)
-            Err(_) if is_blank_config(&content) => return Ok(None),
             Err(e) => {
                 return Err(format!(
                     "{} is not valid TOML ({e}), and may say where the CA key or \
@@ -1895,9 +1911,13 @@ impl ServerConfig {
                 ));
             }
         };
+        // (one with nothing but comments, which parses as an empty table,
+        // is no config)
+        if is_blank_config(&content) {
+            return Ok(());
+        }
         let value = match toml::from_str::<toml::Value>(&content) {
             Ok(value) => value,
-            Err(_) if is_blank_config(&content) => return Ok(()),
             Err(e) => {
                 return Err(format!(
                     "{} is not valid TOML ({e}), and says whose CA key {} is: fix it, \
@@ -1981,9 +2001,13 @@ impl ServerConfig {
                 ));
             }
         };
+        // (one with nothing but comments, which parses as an empty table,
+        // is no config)
+        if is_blank_config(&content) {
+            return Ok(None);
+        }
         let value = match toml::from_str::<toml::Value>(&content) {
             Ok(value) => value,
-            Err(_) if is_blank_config(&content) => return Ok(None),
             Err(e) => {
                 return Err(format!(
                     "{} is not valid TOML ({e}), and may name a CA key in use: fix it, \
@@ -2022,9 +2046,13 @@ impl ServerConfig {
                 ));
             }
         };
+        // (one with nothing but comments, which parses as an empty table,
+        // is no config)
+        if is_blank_config(&content) {
+            return Ok(None);
+        }
         let value = match toml::from_str::<toml::Value>(&content) {
             Ok(value) => value,
-            Err(_) if is_blank_config(&content) => return Ok(None),
             Err(e) => {
                 return Err(format!(
                     "{} is not valid TOML ({e}), and may name a revocation list: fix it, \
@@ -2522,6 +2550,27 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_blank_config_names_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "# not filled in yet\n\n").unwrap();
+        assert_eq!(ServerConfig::data_dir_and_ca_key_of(&path), Ok(None));
+        assert_eq!(ServerConfig::revocation_list_of(&path), Ok(None));
+    }
+
+    #[test]
+    fn a_second_quote_joined_to_a_value_is_refused_not_guessed() {
+        let (value, as_written) =
+            env_text_value_as_written("COREVPN_CA_KEY=\"/a\"'/b'\n", "COREVPN_CA_KEY", true);
+        assert!(as_written);
+        assert!(value.is_some());
+        let (value, as_written) =
+            env_text_value_as_written("COREVPN_CA_KEY=\"/a\"/b\n", "COREVPN_CA_KEY", true);
+        assert!(!as_written);
+        assert_eq!(value.as_deref(), Some("/a/b"));
+    }
 
     #[test]
     fn a_ta_key_gone_after_one_was_read_is_an_error() {

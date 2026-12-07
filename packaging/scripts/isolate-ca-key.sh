@@ -191,6 +191,9 @@ env_value() {
                         more = substr(after, length(tail) + 1)
                         sub(/^[ \t\r\f\v]+/, "", more)
                         if (more != "" && more !~ /^#/) { next }
+                        # (another quote in the text joined, as setup
+                        # refuses it: kept as written)
+                        if (tail ~ /["\047]/) { last = v; kept = 1; next }
                         last = substr(v, 2, end - 1) tail
                         kept = 0
                         next
@@ -250,11 +253,12 @@ env_overrides() {
         env_files="/etc/conf.d/corevpn-server
 /etc/conf.d/corevpn-web"
     fi
-    # (a quoted value followed by other text: systemd reads it otherwise
-    # than as written, so nothing is moved, as setup refuses it)
-    if [ ! -d /run/openrc ] && [ -n "${as_written}" ]; then
+    # (a quoted value followed by other text (under OpenRC, another quote):
+    # the services read it otherwise than as written, so nothing is moved,
+    # as setup refuses it)
+    if [ -n "${as_written}" ]; then
         warn "${file} quotes $3 with other text after the quote, which" \
-             "systemd reads otherwise: quote only the value, and run $0 again"
+             "the services read otherwise: quote only the value, and run $0 again"
         return 3
     fi
     # (systemd may ignore an `export` line: which value the units get is

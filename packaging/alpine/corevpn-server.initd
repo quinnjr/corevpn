@@ -74,10 +74,20 @@ start_pre() {
         ewarn "which ta.key and the revocation list are shared with"
     fi
 
-    # Create necessary directories
-    checkpath -d -m 0750 -o ${command_user} /run/corevpn
-    checkpath -d -m 0750 -o ${command_user} /var/lib/corevpn
-    checkpath -d -m 0750 -o ${command_user} /var/log/corevpn
+    # Create necessary directories (the main server's own: an instance,
+    # perhaps another user's, only makes those it needs that are missing,
+    # never taking the main server's away)
+    if [ "${RC_SVCNAME}" = corevpn-server ]; then
+        checkpath -d -m 0750 -o ${command_user} /run/corevpn
+        checkpath -d -m 0750 -o ${command_user} /var/lib/corevpn
+        checkpath -d -m 0750 -o ${command_user} /var/log/corevpn
+    else
+        for dir in /run/corevpn /var/log/corevpn; do
+            if [ ! -d "${dir}" ]; then
+                checkpath -d -m 0750 -o ${command_user} "${dir}"
+            fi
+        done
+    fi
 
     # Ensure TUN device exists
     if [ ! -c /dev/net/tun ]; then
@@ -103,6 +113,42 @@ reload() {
     ebegin "Reloading ${name}"
     start-stop-daemon --signal HUP --pidfile "${pidfile}"
     eend $?
+}
+
+# own_pidfile: records in ${pidfile} the process running this service's
+# config when ${pidfile} names none that does: one started before the
+# upgrade gave every instance (or copy) its own pidfile wrote one shared
+# file, which may hold another's process, or none for this service
+own_pidfile() {
+    op_conf="${COREVPN_CONFIG:-/etc/corevpn/config.toml}"
+    op_want="$(printf '%s\n' /usr/bin/corevpn-server run --config "${op_conf}")"
+    op_nl='
+'
+    op_runs() {
+        op_args="$(tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null)" || return 1
+        case "${op_args}" in
+            "${op_want}" | "${op_want}${op_nl}"*) return 0 ;;
+        esac
+        return 1
+    }
+    if [ -f "${pidfile}" ] && op_runs "$(cat "${pidfile}" 2>/dev/null)"; then
+        return 0
+    fi
+    for op_cmdline in /proc/[0-9]*/cmdline; do
+        op_pid="${op_cmdline#/proc/}"
+        op_pid="${op_pid%/cmdline}"
+        if op_runs "${op_pid}"; then
+            mkdir -p "${pidfile%/*}"
+            printf '%s\n' "${op_pid}" > "${pidfile}"
+            return 0
+        fi
+    done
+    return 0
+}
+
+stop_pre() {
+    own_pidfile
+    return 0
 }
 
 stop_post() {

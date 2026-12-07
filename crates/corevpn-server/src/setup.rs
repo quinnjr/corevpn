@@ -105,7 +105,12 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
     for config in &configs {
         let dir = config.parent().unwrap_or(config_dir);
         let mut env_files = vec![dir.join("environment")];
-        if config == &config_dir.join("config.toml") {
+        // (the OpenRC services' conf.d files, only where they apply, as
+        // new_pki_locations reads them)
+        if config == &config_dir.join("config.toml")
+            && config_dir == Path::new("/etc/corevpn")
+            && Path::new("/run/openrc").is_dir()
+        {
             env_files.push(PathBuf::from("/etc/conf.d/corevpn-server"));
             env_files.push(PathBuf::from("/etc/conf.d/corevpn-web"));
         }
