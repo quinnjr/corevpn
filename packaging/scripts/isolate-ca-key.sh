@@ -552,6 +552,7 @@ env_value() {
 sourced_in() {
     if [ "$2" != 1 ] || [ "$1" = "${ADMIN_PASSWORD_FILE}" ] \
         || [ -L "${ADMIN_PASSWORD_FILE}" ] || [ ! -f "${ADMIN_PASSWORD_FILE}" ] \
+        || [ "$(wc -c < "${ADMIN_PASSWORD_FILE}" 2>/dev/null || echo 1048577)" -gt 1048576 ] \
         || grep -qF -- "$3" "${ADMIN_PASSWORD_FILE}" 2>/dev/null \
         || ! env_value "${ADMIN_PASSWORD_FILE}" "$3" >/dev/null; then
         cat -- "$1"
@@ -1179,10 +1180,24 @@ unit_of() {
 # running, so a later restart by an older package's scriptlet (an RPM's
 # %postun) is refused and it keeps running
 mask_held() {
-    if [ ! -f "${HOLD}" ] || [ ! -d /run/systemd/system ]; then
+    if [ ! -d /run/systemd/system ]; then
         return 0
     fi
-    while read -r unit; do
+    # (after a refused environment file, the web UI too: nothing was moved
+    # for its new user, so restarted on its new unit it could neither issue
+    # nor revoke; it keeps running on its old one)
+    mh_units=""
+    if [ -f "${HOLD}" ]; then
+        mh_units="$(cat "${HOLD}")"
+    fi
+    if [ -f "${ENV_REFUSED}" ]; then
+        mh_units="${mh_units}
+corevpn-web.service"
+    fi
+    printf '%s\n' "${mh_units}" | while read -r unit; do
+        if [ -z "${unit}" ] || { [ -f "${HOLD}.masked" ] && grep -qxF "${unit}" "${HOLD}.masked"; }; then
+            continue
+        fi
         if systemctl is-active --quiet "${unit}" \
             && systemctl mask --runtime "${unit}" >/dev/null 2>&1; then
             printf '%s\n' "${unit}" >> "${HOLD}.masked"
@@ -1198,7 +1213,7 @@ mask_held() {
                      "systemctl unmask --runtime ${unit})"
             fi
         fi
-    done < "${HOLD}"
+    done
 }
 
 # unmask_held: undoes mask_held
@@ -1226,6 +1241,14 @@ start_enabled() {
     fi
     for unit in corevpn-server.service corevpn-web.service; do
         if ! systemctl is-enabled --quiet "${unit}" 2>/dev/null; then
+            continue
+        fi
+        # (after a refused environment file, nothing was moved for the web
+        # UI's new user: started, it could neither issue nor revoke)
+        if [ "${unit}" = corevpn-web.service ] && [ -f "${ENV_REFUSED}" ]; then
+            warn "corevpn-web.service was stopped for the upgrade and stays stopped," \
+                 "as an environment file was refused (named above): fix it, run $0," \
+                 "then start it"
             continue
         fi
         if [ -f "${HOLD}" ] && grep -qxF "${unit}" "${HOLD}"; then
@@ -1664,8 +1687,9 @@ restart_running() {
     rr_refused=""
     if [ -f "${ENV_REFUSED}" ]; then
         rr_refused=1
-        warn "no CoreVPN service was restarted, as an environment file was" \
-             "refused (named above): fix it, run $0, then restart the services"
+        warn "this upgrade restarted no CoreVPN service and kept the web UI on its" \
+             "old unit, as an environment file was refused (named above): fix it," \
+             "run $0, then restart the services"
     fi
     if [ -d /run/systemd/system ]; then
         # (with --since-mark, not a unit restarted since the mark: one

@@ -690,8 +690,9 @@ pub fn check_ca_certificate(cert_pem: &str) -> Result<()> {
 
 /// Whether `a` and `b` are one name however their strings are encoded:
 /// the same attributes, by OID and decoded text (a PrintableString, an
-/// IA5String, a UTF8String or a BMPString), RDN by RDN; any other value
-/// the same bytes
+/// IA5String, a UTF8String or a BMPString), folded as OpenSSL compares
+/// names (case, and runs of blanks), RDN by RDN, each of as many
+/// attributes; any other value the same bytes
 fn same_name(a: &x509_cert::name::Name, b: &x509_cert::name::Name) -> bool {
     use x509_cert::der::{Tag, Tagged};
     let text = |any: &x509_cert::der::Any| -> Option<String> {
@@ -713,6 +714,15 @@ fn same_name(a: &x509_cert::name::Name, b: &x509_cert::name::Name) -> bool {
             _ => None,
         }
     };
+    // (folded as OpenSSL compares names: case, and blanks at the ends and
+    // repeated inside)
+    let fold = |t: String| {
+        t.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let text = |any: &x509_cert::der::Any| text(any).map(fold);
     let same = |x: &x509_cert::attr::AttributeTypeAndValue,
                 y: &x509_cert::attr::AttributeTypeAndValue| {
         x.oid == y.oid
@@ -721,7 +731,8 @@ fn same_name(a: &x509_cert::name::Name, b: &x509_cert::name::Name) -> bool {
     };
     a.0.len() == b.0.len()
         && a.0.iter().zip(b.0.iter()).all(|(r, q)| {
-            r.0.iter().all(|x| q.0.iter().any(|y| same(x, y)))
+            r.0.len() == q.0.len()
+                && r.0.iter().all(|x| q.0.iter().any(|y| same(x, y)))
                 && q.0.iter().all(|y| r.0.iter().any(|x| same(x, y)))
         })
 }
@@ -805,6 +816,26 @@ mod tests {
             name(dn)
         };
         let cn_a = dn(&[(DnType::CommonName, "a")]);
+        // (case and blanks folded, as OpenSSL compares names)
+        assert!(same_name(
+            &dn(&[(DnType::CommonName, "CoreVPN  CA ")]),
+            &dn(&[(DnType::CommonName, "corevpn CA")])
+        ));
+        // (an RDN of one attribute twice, in two encodings: never one of
+        // it once)
+        use std::str::FromStr;
+        use x509_cert::der::asn1::{PrintableStringRef, SetOfVec, Utf8StringRef};
+        let once = x509_cert::name::Name::from_str("CN=a").unwrap();
+        let cn = once.0[0].0.as_slice()[0].oid;
+        let atv =
+            |value: x509_cert::der::Any| x509_cert::attr::AttributeTypeAndValue { oid: cn, value };
+        let printable =
+            x509_cert::der::Any::encode_from(&PrintableStringRef::new("a").unwrap()).unwrap();
+        let utf8 = x509_cert::der::Any::encode_from(&Utf8StringRef::new("a").unwrap()).unwrap();
+        let rdn = SetOfVec::try_from(vec![atv(printable), atv(utf8)]).unwrap();
+        let twice =
+            x509_cert::name::RdnSequence(vec![x509_cert::name::RelativeDistinguishedName(rdn)]);
+        assert!(!same_name(&twice, &once));
         assert!(same_name(&cn_a, &dn(&[(DnType::CommonName, "a")])));
         assert!(!same_name(&cn_a, &dn(&[(DnType::OrganizationName, "a")])));
         assert!(!same_name(

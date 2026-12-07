@@ -123,7 +123,10 @@ fn clear_sourced(bytes: Vec<u8>, sourced: &Path, var: &str) -> Vec<u8> {
             })
             .ok()
             .filter(|text| text.len() <= 1 << 20)
-            .and_then(|text| String::from_utf8(text).ok())
+            // (a line that is not UTF-8, e.g. a Latin-1 password, read
+            // with U+FFFD for its bytes, as the helper reads it bytewise:
+            // `var`'s ASCII name is kept, so one naming it still counts)
+            .map(|text| String::from_utf8_lossy(&text).into_owned())
             .is_some_and(|text| {
                 !text.contains(var) && env_text_scan(&text, var, true) == (None, false, None)
             });
@@ -168,6 +171,15 @@ fn the_password_file_older_templates_sourced_sets_nothing_else() {
         b"COREVPN_WEB_LISTEN=127.0.0.1:8080\n\nX=1\n".to_vec()
     );
     // (one setting the CA key, or naming it, or unclear: kept, never read)
+    // (a Latin-1 password: still the password alone)
+    std::fs::write(&sourced, b"COREVPN_ADMIN_PASSWORD=caf\xe9\n").unwrap();
+    assert_eq!(
+        clear(&confd),
+        b"COREVPN_WEB_LISTEN=127.0.0.1:8080\n\nX=1\n".to_vec()
+    );
+    // (one beside it setting the CA key: kept)
+    std::fs::write(&sourced, b"P=caf\xe9\nCOREVPN_CA_KEY=/k\n").unwrap();
+    assert_eq!(clear(&confd), confd);
     for text in [
         "COREVPN_CA_KEY=/srv/ca.key\n",
         "# COREVPN_CA_KEY\n",
