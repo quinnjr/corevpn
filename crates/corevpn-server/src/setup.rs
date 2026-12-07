@@ -1027,14 +1027,13 @@ fn roles_value(
     }
     let theirs = value(server.or(web))?;
     if let (Some(_), Some(_)) = (server, web) {
-        // (as written, as the OpenRC init scripts and the upgrade helper
-        // compare them: `revoked.json` and its full path, or an unset
-        // value and the config's own list named, count as different there,
-        // so here too, never one tool going on where another refuses)
+        // (as written, byte for byte, as the OpenRC init scripts and the
+        // upgrade helper compare them: `revoked.json` and its full path,
+        // `a//b` and `a/b`, or an unset value and the config's own list
+        // named, count as different there, so here too, never one tool
+        // going on where another refuses)
         let set = |v: &ServiceValue| match v {
-            ServiceValue::Set { value, .. } if !value.is_empty() => {
-                Some(Path::new(value).to_path_buf())
-            }
+            ServiceValue::Set { value, .. } if !value.is_empty() => Some(value.clone()),
             _ => None,
         };
         let other = value(web)?;
@@ -1180,17 +1179,19 @@ fn new_pki_locations_with(
     // (each service's environment as its init system gives it, a systemd
     // unit's drop-ins included)
     for var in ["COREVPN_CA_KEY", "COREVPN_REVOCATION_LIST"] {
-        // (as read below, a value that is not UTF-8 included; compared as
-        // paths, so `a//b` and `a/b` agree)
+        // (as read below, a value that is not UTF-8 included; compared
+        // with the services' as the services resolve them, so `a//b` and
+        // `a/b` agree: no shell reader compares setup's own)
         let own = env(var).filter(|v| !v.is_empty()).map(PathBuf::from);
         let theirs = services_values(services, var)?;
         // (the services must agree, or no one place serves them all;
-        // compared as written, as the OpenRC init scripts and the upgrade
-        // helper compare them, never one tool going on where another
-        // refuses)
-        if theirs.windows(2).any(|pair| {
-            pair[0].as_ref().map(|v| Path::new(&v.1)) != pair[1].as_ref().map(|v| Path::new(&v.1))
-        }) {
+        // compared as written, byte for byte, as the OpenRC init scripts
+        // and the upgrade helper compare them, never one tool going on
+        // where another refuses)
+        if theirs
+            .windows(2)
+            .any(|pair| pair[0].as_ref().map(|v| &v.1) != pair[1].as_ref().map(|v| &v.1))
+        {
             anyhow::bail!(
                 "The services get different {var} values from their environment \
                  files ({}): make them the same first",
@@ -2118,6 +2119,32 @@ mod tests {
     }
 
     #[test]
+    fn services_naming_one_list_otherwise_are_refused_by_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("etc");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let env = |value: String| ServiceEnvironment {
+            files: Vec::new(),
+            last_wins: true,
+            settings: vec![("COREVPN_REVOCATION_LIST".to_string(), Some(value))],
+        };
+        let full = data_dir.join("l.json").display().to_string();
+        let none = |_: &str| None;
+        let differ = |server: String| {
+            let services = vec![(Role::Server, env(server)), (Role::Web, env(full.clone()))];
+            new_pki_locations_with(&config_dir, &data_dir, &services, &none)
+                .is_err_and(|e| e.to_string().contains("different"))
+        };
+        // (written alike: one list; `//` for `/`, or relative, refused,
+        // as the init scripts and the upgrade helper refuse them)
+        assert!(!differ(full.clone()));
+        assert!(differ(format!("{}//l.json", data_dir.display())));
+        assert!(differ("l.json".to_string()));
+    }
+
+    #[test]
     fn a_leftover_backup_refuses_setup_before_anything_is_asked() {
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().join("etc");
@@ -2476,6 +2503,9 @@ mod tests {
         let relative = env(&[("COREVPN_REVOCATION_LIST", "l.json")]);
         let full = env(&[("COREVPN_REVOCATION_LIST", "/d/l.json")]);
         assert!(roles_value(Some(&relative), Some(&full), "COREVPN_REVOCATION_LIST").is_err());
+        // (nor `//` for `/`, which a path comparison would take as one)
+        let doubled = env(&[("COREVPN_REVOCATION_LIST", "/d//l.json")]);
+        assert!(roles_value(Some(&doubled), Some(&full), "COREVPN_REVOCATION_LIST").is_err());
         // (a list the web UI records elsewhere: refused)
         let elsewhere = env(&[("COREVPN_REVOCATION_LIST", "/other.json")]);
         assert!(roles_value(Some(&server), Some(&elsewhere), "COREVPN_REVOCATION_LIST").is_err());

@@ -547,6 +547,15 @@ fn an_empty_assignment_is_kept_only_where_asked() {
         env_file_assignment(&file, "COREVPN_REVOCATION_LIST").unwrap(),
         None
     );
+    // (under OpenRC, `VAR=` then a blank and a comment, or blanks alone,
+    // sets it to nothing too, as the shell does)
+    for text in ["COREVPN_USER= # default\n", "COREVPN_USER= \n"] {
+        assert_eq!(
+            env_text_scan(text, "COREVPN_USER", true),
+            (Some(String::new()), false, Some(1)),
+            "{text}"
+        );
+    }
 }
 
 /// Under OpenRC, whether logical `line` (lines it carries on joined, by
@@ -886,7 +895,8 @@ fn env_text_scan(text: &str, var: &str, openrc: bool) -> (Option<String>, bool, 
         if openrc && rest.starts_with(char::is_whitespace) {
             let after = rest.trim_start();
             if after.is_empty() || after.starts_with('#') {
-                value = None;
+                // (set, to nothing, as a plain `VAR=` is)
+                value = Some(String::new());
                 as_written = false;
                 at = Some(n + 1);
             } else {
