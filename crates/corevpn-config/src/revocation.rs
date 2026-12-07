@@ -296,9 +296,11 @@ impl RevocationList {
             // (not in a sticky directory, where only the lock's owner could
             // open it again: there it keeps its owner, as the list does)
             if let (Ok(now), Ok(owner)) = (lock.metadata(), std::fs::metadata(dir)) {
-                if owner.mode() & 0o1000 == 0
-                    && (now.uid(), now.gid()) != (owner.uid(), owner.gid())
-                {
+                if lock_takes_dir_owner(
+                    (now.uid(), now.gid()),
+                    (owner.uid(), owner.gid()),
+                    owner.mode(),
+                ) {
                     let _ = std::os::unix::fs::fchown(&lock, Some(owner.uid()), Some(owner.gid()));
                 }
             }
@@ -490,8 +492,33 @@ fn in_process_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether a revocation lock owned by `lock` (uid, gid) goes to its
+/// directory's owner `dir` (uid, gid; `dir_mode` its mode): not in a
+/// sticky directory, where only the lock's owner could open it again, and
+/// never to root, whose directory the lock's own user may write only
+/// through its other bits (e.g. a 0777 shared volume): there it keeps
+/// that user
+#[cfg(unix)]
+fn lock_takes_dir_owner(lock: (u32, u32), dir: (u32, u32), dir_mode: u32) -> bool {
+    dir_mode & 0o1000 == 0 && dir.0 != 0 && lock != dir
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_goes_to_its_directorys_owner_only_where_that_is_no_shut_out() {
+        use super::lock_takes_dir_owner;
+        // (the VPN server's old lock in the web UI's directory: the web UI's)
+        assert!(lock_takes_dir_owner((998, 998), (997, 997), 0o750));
+        // (already its)
+        assert!(!lock_takes_dir_owner((997, 997), (997, 997), 0o750));
+        // (sticky: kept)
+        assert!(!lock_takes_dir_owner((998, 998), (997, 997), 0o1770));
+        // (a root-owned shared directory: kept, never root's)
+        assert!(!lock_takes_dir_owner((1000, 1000), (0, 0), 0o777));
+    }
+
     use super::*;
 
     #[cfg(unix)]

@@ -1644,7 +1644,8 @@ impl ServerConfig {
     /// one, then renamed over it. A caller not permitted to (e.g. one who
     /// may write the file but not its directory, or not give a new file the
     /// old one's owner) rewrites it in place, which keeps its owner, group
-    /// and mode, unless that would leave a secret readable by all.
+    /// and mode, unless that would leave a secret readable by others than
+    /// the services (by all, or by another group than theirs or root's).
     pub fn save(&self, path: &Path) -> Result<()> {
         // (a link to nothing yet, e.g. one configuration management owns:
         // refused, never replaced by a file of its own, the target left
@@ -1686,11 +1687,11 @@ impl ServerConfig {
         }
         #[cfg(unix)]
         {
-            if self.secret_readable_by_all(&path)? {
+            if self.secret_readable_by_others(&path)? {
                 return Err(crate::ConfigError::ValidationError(format!(
                     "{} cannot be replaced ({e}), and rewriting it in place would \
-                     leave the config's secret readable by all: make it readable \
-                     only by the services first (e.g. `chgrp corevpn` and `chmod \
+                     leave the config's secret readable by others than the services: \
+                     make it readable only by them first (e.g. `chgrp corevpn` and `chmod \
                      0640`), then save again",
                     path.display()
                 )));
@@ -1707,15 +1708,32 @@ impl ServerConfig {
         // a power loss) during the write itself can leave a mix, as any
         // rewrite in place can; only a rename, which this user may not do
         // here, is atomic)
-        let old = zeroize::Zeroizing::new(std::fs::read(&path)?);
+        // (read from the handle written, never through a second open that a
+        // link or file put there since could redirect)
         let mut options = std::fs::OpenOptions::new();
-        options.write(true);
+        options.read(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW);
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         let mut file = options.open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(crate::ConfigError::ValidationError(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+        let old = {
+            let len = file.metadata()?.len();
+            let old = crate::generator::read_secret_bytes(
+                file.try_clone()?,
+                &path,
+                len.saturating_add(1 << 20),
+            )?;
+            std::io::Seek::rewind(&mut file)?;
+            old
+        };
         // (padded in bounded chunks: never a second buffer the size of the
         // old text, which is kept only to be written back)
         let rewritten = file
@@ -1747,17 +1765,21 @@ impl ServerConfig {
     }
 
     /// Whether the config holds a secret that `path`, rewritten in place,
-    /// would leave readable by all
+    /// would leave readable by others than the services: by all, or by a
+    /// group other than theirs (`corevpn`) or root's (a rename would give
+    /// it the services' group, as `write_staged` does; in place it keeps
+    /// its own)
     #[cfg(unix)]
-    fn secret_readable_by_all(&self, path: &Path) -> Result<bool> {
-        use std::os::unix::fs::PermissionsExt;
-        Ok(self.holds_secrets() && std::fs::metadata(path)?.permissions().mode() & 0o004 != 0)
+    fn secret_readable_by_others(&self, path: &Path) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path)?;
+        Ok(self.holds_secrets() && mode_exposes(m.mode(), m.gid(), group_named("corevpn")))
     }
 
     /// Refuses, before anything else changes, a save to `path` that only a
     /// rewrite in place can make (a config mounted on its own, e.g. into a
     /// container, which no rename replaces) and that [`save`](Self::save)
-    /// would refuse there: a secret left readable by all, or a file this
+    /// would refuse there: a secret left readable by others, or a file this
     /// user cannot write
     pub fn check_saves_in_place(&self, path: &Path) -> Result<()> {
         if !path.is_file() || !is_mount_point(path) {
@@ -1765,11 +1787,11 @@ impl ServerConfig {
         }
         #[cfg(unix)]
         {
-            if self.secret_readable_by_all(path)? {
+            if self.secret_readable_by_others(path)? {
                 return Err(crate::ConfigError::ValidationError(format!(
                     "{} is mounted on its own, so it is rewritten in place, which \
-                     would leave the config's secret readable by all: make it \
-                     readable only by the services first (e.g. `chgrp corevpn` and \
+                     would leave the config's secret readable by others than the \
+                     services: make it readable only by them first (e.g. `chgrp corevpn` and \
                      `chmod 0640`)",
                     path.display()
                 )));
@@ -2736,6 +2758,25 @@ where
 }
 
 /// The id of the group `name`, as the system's name service (NSS) gives it
+/// Whether a file with `mode` and group `gid` is readable by others than
+/// the services (group `services`) and root: by all, or by another group
+#[cfg(unix)]
+fn mode_exposes(mode: u32, gid: u32, services: Option<u32>) -> bool {
+    mode & 0o004 != 0 || (mode & 0o040 != 0 && gid != 0 && Some(gid) != services)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_secret_is_exposed_by_all_or_another_group() {
+    assert!(mode_exposes(0o644, 0, Some(990)));
+    assert!(!mode_exposes(0o640, 990, Some(990)));
+    assert!(!mode_exposes(0o640, 0, Some(990)));
+    // (another group, e.g. `users`)
+    assert!(mode_exposes(0o640, 100, Some(990)));
+    assert!(mode_exposes(0o640, 100, None));
+    assert!(!mode_exposes(0o600, 100, Some(990)));
+}
+
 fn group_named(name: &str) -> Option<u32> {
     #[cfg(unix)]
     {

@@ -279,7 +279,7 @@ pub fn read_secret_file(path: &Path, limit: u64) -> std::io::Result<zeroize::Zer
 
 /// All of `file` (opened from `path`), at most `limit` bytes, in a buffer
 /// wiped when dropped, as every one it grew through was
-fn read_secret_bytes(
+pub(crate) fn read_secret_bytes(
     mut file: std::fs::File,
     path: &Path,
     limit: u64,
