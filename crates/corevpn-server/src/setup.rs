@@ -682,6 +682,12 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     print!("  Generating PKI (certificates)... ");
     // (progress only: a closed stdout never stops setup between steps)
     let _ = io::stdout().flush();
+    // (and the CA key's own directory, if the PKI makes it, e.g. for
+    // COREVPN_CA_KEY=keys/ca.key)
+    let ca_key = corevpn_config::server::joined(&config.ca_key_path(), data_dir);
+    if let Some(dir) = ca_key.parent() {
+        made.extend(missing_dirs(dir));
+    }
     let pki = initialize_pki_with_ca_key(data_dir, &config.ca_key_path(), &public_host, "CoreVPN");
     if let Err(e) = pki {
         let _ = std::fs::remove_file(&staged_config);

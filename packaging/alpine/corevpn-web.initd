@@ -213,19 +213,23 @@ own_pidfile() {
         # another instance's in a pidfile shared before the upgrade: told,
         # never taken for this one, nor left to run alongside a new one)
         # (or, for one an older script started, its pidfile there)
-        op_pid="$(read_pid "${pidfile}")"
+        op_from="${pidfile}"
+        op_pid="$(read_pid "${op_from}")"
         if [ -z "${op_pid}" ]; then
-            op_pid="$(read_pid "/run/corevpn/${RC_SVCNAME}.pid")"
+            # (one pidfile every instance or copy shared:
+            # /run/corevpn/corevpn-server.pid or corevpn-web.pid)
+            op_from="/run/corevpn/${RC_SVCNAME%%.*}.pid"
+            op_pid="$(read_pid "${op_from}")"
         fi
         case "${op_pid}" in
             "" | *[!0-9]*) ;;
             *)
                 op_have="$(op_args "${op_pid}")"
                 if [ "${op_have%%"${op_nl}"*}" = "${command}" ]; then
-                    eerror "${RC_SVCNAME}: ${pidfile} names process ${op_pid}, which runs" \
+                    eerror "${RC_SVCNAME}: ${op_from} names process ${op_pid}, which runs" \
                         "$(printf '%s' "${op_have}" | tr '\n' ' ')" "rather than this service's" \
                         "command line: stop it yourself if it is this service's (then" \
-                        "remove ${pidfile}), or remove ${pidfile} if not"
+                        "remove ${op_from}), or remove ${op_from} if not"
                     return 2
                 fi
                 ;;
