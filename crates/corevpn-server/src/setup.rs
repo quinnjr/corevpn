@@ -176,30 +176,51 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The user the VPN server runs as, as its init system says: OpenRC's
-/// `COREVPN_USER` in /etc/conf.d/corevpn-server, systemd's `User=` (a
-/// drop-in's included), else the packages' `corevpn`
-fn server_user() -> String {
+/// The user the VPN server runs as, as its init system says (as the
+/// upgrade helper's server_user_of reads it): OpenRC's `COREVPN_USER` in
+/// /etc/conf.d/corevpn-server; systemd's `User=` (a drop-in's included),
+/// root for a loaded unit without one; else the packages' `corevpn`
+fn server_user() -> Result<String> {
     if Path::new("/run/openrc").is_dir() {
-        if let Ok(Some((_, user))) = service_env_value(
+        // (a conf.d it cannot read: said, never guessed)
+        if let Some((_, user)) = service_env_value(
             &[PathBuf::from("/etc/conf.d/corevpn-server")],
             "COREVPN_USER",
-        ) {
-            return user;
+        )? {
+            return Ok(user);
         }
     } else if Path::new("/run/systemd/system").is_dir() {
         let shown = std::process::Command::new("systemctl")
-            .args(["show", "-p", "User", "--value", "corevpn-server.service"])
+            .args([
+                "show",
+                "-p",
+                "LoadState",
+                "-p",
+                "User",
+                "corevpn-server.service",
+            ])
             .stderr(std::process::Stdio::null())
             .output();
-        if let Ok(out) = shown {
-            let user = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if out.status.success() && !user.is_empty() {
-                return user;
+        if let Some(out) = shown.ok().filter(|out| out.status.success()) {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let field = |name: &str| {
+                text.lines()
+                    .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            if field("LoadState") == "loaded" {
+                let user = field("User");
+                return Ok(if user.is_empty() {
+                    "root".to_string()
+                } else {
+                    user
+                });
             }
         }
     }
-    "corevpn".to_string()
+    Ok("corevpn".to_string())
 }
 
 /// Gives `dir`, a data directory setup just made, to the VPN server's user
@@ -785,7 +806,7 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
             // /var/lib/corevpn is, so the PKI files in it, which take its
             // owner, are the server's to read, never root's alone)
             if made.iter().any(|d| d == data_dir) {
-                let user = server_user();
+                let user = server_user()?;
                 match give_to_service_user(data_dir, &user)
                     .context("Failed to set up the data directory")?
                 {

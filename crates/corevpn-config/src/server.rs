@@ -222,10 +222,12 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
 /// it (quotes anywhere, `#` at a word's start a comment); else as systemd
 /// does (quotes only at a value's start, `#` or `;` lines comments)
 fn env_line_leaves_open(line: &str, open: Option<char>, openrc: bool) -> Option<char> {
-    // (a trailing backslash only carries its line on)
+    // (a trailing backslash only carries its line on: to systemd, more of
+    // the same unquoted value, where only a backslash counts)
+    let continued = open == Some('\\');
     let mut open = open.filter(|c| *c != '\\');
     let mut chars = line.chars().peekable();
-    if !openrc && open.is_none() {
+    if !openrc && open.is_none() && !continued {
         let t = line.trim_start();
         if t.starts_with(['#', ';']) {
             return None;
@@ -1353,12 +1355,16 @@ impl ServerConfig {
             options.custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = options.open(&path)?;
-        let mut padded = zeroize::Zeroizing::new(text.as_bytes().to_vec());
-        if padded.len() < old.len() {
-            padded.resize(old.len(), b'\n');
-        }
+        // (padded in bounded chunks: never a second buffer the size of the
+        // old text, which is kept only to be written back)
         let rewritten = file
-            .write_all(&padded)
+            .write_all(text.as_bytes())
+            .and_then(|()| {
+                crate::generator::write_padding(
+                    &mut file,
+                    (old.len() as u64).saturating_sub(text.len() as u64),
+                )
+            })
             .and_then(|()| file.sync_all())
             .and_then(|()| file.set_len(text.len() as u64))
             .and_then(|()| file.sync_all());
@@ -2885,6 +2891,10 @@ mod tests {
                 "OTHER=\"a\nCOREVPN_CA_KEY=/var/lib/corevpn-ca/ca.key\"\n",
                 "OTHER=foo \\\nCOREVPN_CA_KEY=/var/lib/corevpn-ca/ca.key\n",
                 "OTHER='a\nb\nCOREVPN_CA_KEY=/x'\n",
+                // (carried on twice, the middle line with no `=`)
+                "OTHER=a \\\nb \\\nCOREVPN_CA_KEY=/x\n",
+                // (a `="` in a carried-on line opens no quote to systemd)
+                "OTHER=a \\\nX=\"y \\\nCOREVPN_CA_KEY=/x\n",
             ] {
                 let (value, as_written) = env_text_value_as_written(text, "COREVPN_CA_KEY", openrc);
                 assert!(as_written, "{text:?} (openrc: {openrc})");
@@ -3181,6 +3191,17 @@ mod tests {
         );
         assert!(refused.is_err());
         assert!(!std::fs::read_to_string(&path).unwrap().contains("api_key"));
+        // (an old text longer than a padding chunk: exactly the new one left)
+        let config = ServerConfig::default_config("vpn.example.com");
+        std::fs::write(&path, "#".repeat(20_000)).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let saved = config.save(&path);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        saved.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            config.to_toml().unwrap()
+        );
     }
 
     #[test]

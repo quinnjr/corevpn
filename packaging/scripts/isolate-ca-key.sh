@@ -176,11 +176,14 @@ env_value() {
         # before it left open: a quote, a trailing backslash, or nothing;
         # under OpenRC as the shell reads it, else as systemd does, as
         # setup reads it)
-        function open_after(s, open,    i, n, c, t, ws) {
-            if (open == "\\") { open = "" }
+        function open_after(s, open,    i, n, c, t, ws, cont) {
+            # (a trailing backslash only carries its line on: to systemd,
+            # more of the same unquoted value, where only a backslash counts)
+            cont = (open == "\\")
+            if (cont) { open = "" }
             n = length(s)
             i = 1
-            if (openrc != 1 && open == "") {
+            if (openrc != 1 && open == "" && !cont) {
                 t = s
                 sub(/^[ \t\r\f\v]+/, "", t)
                 if (t ~ /^[#;]/) { return "" }

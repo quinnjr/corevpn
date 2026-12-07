@@ -599,16 +599,31 @@ fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
     // (padded in bounded chunks: never a buffer the size of the old file)
     let old_len = file.metadata()?.len();
     file.write_all(content)?;
-    let mut left = old_len.saturating_sub(content.len() as u64);
+    write_padding(&mut file, old_len.saturating_sub(content.len() as u64))?;
+    file.sync_all()?;
+    file.set_len(content.len() as u64)?;
+    file.sync_all()
+}
+
+/// Whether `path` is anywhere under `data_dir` (e.g. `keys/ca.key`): a
+/// CA key there never takes the directory's owner, the server's user
+fn in_data_dir(path: &Path, data_dir: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .any(|dir| crate::server::same_place(dir, data_dir))
+}
+
+/// Writes `count` newlines to `file`, in bounded chunks: never a buffer
+/// the size of the text an in-place rewrite pads to
+pub(crate) fn write_padding(file: &mut impl std::io::Write, count: u64) -> std::io::Result<()> {
     let blank = [b'\n'; 8192];
+    let mut left = count;
     while left > 0 {
         let n = usize::try_from(left.min(blank.len() as u64)).unwrap_or(blank.len());
         file.write_all(&blank[..n])?;
         left -= n as u64;
     }
-    file.sync_all()?;
-    file.set_len(content.len() as u64)?;
-    file.sync_all()
+    Ok(())
 }
 
 /// Initialize server PKI (CA, server cert, ta.key) in `data_dir`
@@ -839,14 +854,12 @@ pub fn initialize_pki_with_ca_key(
             _ => Ok(()),
         };
         let written = removed
-            // (the CA key never goes from root to the directory's owner in
-            // the server's data directory, whose owner is the server's
-            // user; elsewhere, e.g. the web UI's own directory, it does)
+            // (the CA key never goes from root to the directory's owner
+            // anywhere in the server's data directory, e.g. keys/ca.key,
+            // whose owner is the server's user; elsewhere, e.g. the web
+            // UI's own directory, it does)
             .and_then(|()| {
-                let yields = i != 0
-                    || !path
-                        .parent()
-                        .is_some_and(|dir| crate::server::same_place(dir, data_dir));
+                let yields = i != 0 || !in_data_dir(path, data_dir);
                 write_file_atomically(&stage, content, *mode, Some((path, yields)), true, false)
             })
             .and_then(|()| {
@@ -1232,11 +1245,11 @@ pub fn key_dir_made_with(dir: &Path, data_dir: &Path) -> bool {
             && dir.parent().is_some_and(|p| same_place(p, data_dir))
 }
 
-/// Makes `dir`, directly in `data_dir`, private and `data_dir`'s owner's
-/// (not root's when setup runs as root: the key in it takes the directory's
-/// owner). The data directory's owner may write it, so the new directory is
-/// changed only through a handle to it: never through a link put there
-/// since, which could steer root's chown to another directory.
+/// Makes `dir`, directly in `data_dir`, private (0700) and the writer's:
+/// never `data_dir`'s owner's, the server's user, which the CA key in it
+/// is kept from. The data directory's owner may write it, so the new
+/// directory is changed only through a handle to it: never through a link
+/// put there since.
 fn make_key_dir(dir: &Path, data_dir: &Path) -> std::io::Result<()> {
     if dir == data_dir {
         return Ok(());
@@ -1250,20 +1263,17 @@ fn make_key_dir(dir: &Path, data_dir: &Path) -> std::io::Result<()> {
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(dir)?;
-        // (a directory swapped in since can only be one the data directory's
-        // owner could put there: made theirs, as this one would be anyway)
+        // (a directory swapped in since, e.g. by the data directory's owner,
+        // the server's user, is not the writer's: refused, never a place
+        // for the CA key)
         let made = handle.metadata()?;
-        if !made.is_dir() {
+        if !made.is_dir() || made.uid() != nix::unistd::geteuid().as_raw() {
             return Err(std::io::Error::other(format!(
                 "{} changed while being made",
                 dir.display()
             )));
         }
         handle.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-        let owner = std::fs::metadata(data_dir)?;
-        if (made.uid(), made.gid()) != (owner.uid(), owner.gid()) {
-            std::os::unix::fs::fchown(&handle, Some(owner.uid()), Some(owner.gid()))?;
-        }
     }
     #[cfg(not(unix))]
     {
@@ -1962,6 +1972,17 @@ mod tests {
             "staged files are removed"
         );
         assert!(!data.join("ca.crt.new").exists());
+    }
+
+    #[test]
+    fn a_ca_key_anywhere_in_the_data_directory_keeps_from_its_owner() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("keys")).unwrap();
+        assert!(in_data_dir(&data.join("ca.key"), &data));
+        assert!(in_data_dir(&data.join("keys").join("ca.key"), &data));
+        assert!(!in_data_dir(&dir.path().join("ca.key"), &data));
+        assert!(!in_data_dir(&data, &data));
     }
 
     #[cfg(unix)]
