@@ -23,8 +23,31 @@ extra_started_commands="reload"
 
 depend() {
     # (a copy, corevpn-web.NAME, needs its own instance, corevpn-server.NAME)
-    need net "corevpn-server${RC_SVCNAME#corevpn-web}"
+    # (one for the main config, with no instance of that name: the main
+    # server)
+    if [ -e "/etc/init.d/corevpn-server${RC_SVCNAME#corevpn-web}" ]; then
+        need net "corevpn-server${RC_SVCNAME#corevpn-web}"
+    else
+        need net corevpn-server
+    fi
     use logger
+}
+
+# env_file_safe FILE: whether FILE, which this script runs as shell code as
+# root, is root's alone (as is its directory): one another user can write
+# would let that user run commands as root
+env_file_safe() {
+    for ef_path in "$1" "${1%/*}"; do
+        ef_stat="$(stat -L -c '%u %a' "${ef_path}" 2>/dev/null)" || return 1
+        ef_mode="${ef_stat#* }"
+        ef_mode="00${ef_mode}"
+        ef_mode="${ef_mode#"${ef_mode%???}"}"
+        case "${ef_stat%% *}:${ef_mode}" in
+            0:?[0145][0145]) ;;
+            *) return 1 ;;
+        esac
+    done
+    return 0
 }
 
 start_pre() {
@@ -35,6 +58,12 @@ start_pre() {
     # copy too, but its places are the main config's)
     # (an empty value there sets nothing, as the install tools read it)
     env_file="$(dirname "${COREVPN_CONFIG:-/etc/corevpn/config.toml}")/environment"
+    if [ -e "${env_file}" ] && ! env_file_safe "${env_file}"; then
+        eerror "${env_file} (or its directory) is not root's alone: this script runs"
+        eerror "it as root, so another user could; make both root's, not group-"
+        eerror "or world-writable"
+        return 1
+    fi
     for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
         value="$(unset "${var}"
         if [ -f "${env_file}" ]; then
@@ -76,8 +105,13 @@ start_pre() {
         if [ -f "${env_file}" ]; then
             . "${env_file}"
         fi
-        if [ -z "${COREVPN_ADMIN_PASSWORD}" ] && [ -f /etc/corevpn/environment ]; then
-            . /etc/corevpn/environment
+        # (a copy's fallback to the main file: its password alone, never
+        # the main config's other settings)
+        if [ -z "${COREVPN_ADMIN_PASSWORD}" ] && [ -f /etc/corevpn/environment ] \
+            && env_file_safe /etc/corevpn/environment; then
+            COREVPN_ADMIN_PASSWORD="$(unset COREVPN_ADMIN_PASSWORD
+                . /etc/corevpn/environment
+                printf '%s' "${COREVPN_ADMIN_PASSWORD:-}")"
         fi
         # (the CA key's and revocation list's places chosen above, which
         # sourcing the file may have changed, e.g. to an empty value)
@@ -130,10 +164,34 @@ own_pidfile() {
     op_args() {
         { tr '\0' '\n' < "/proc/$1/cmdline"; } 2>/dev/null
     }
+    # (this service's own pidfile, new in this release, names its process
+    # even after conf.d changed its arguments; only the main server's has
+    # the name the pidfile every instance shared had before)
+    op_pid="$(cat "${pidfile}" 2>/dev/null)"
+    op_nl='
+'
+    case "${op_pid}" in
+        "" | *[!0-9]*) ;;
+        *)
+            op_have="$(op_args "${op_pid}")"
+            if [ "${op_have}" = "${op_want}" ] \
+                || { [ "${pidfile}" != /run/corevpn/corevpn-server.pid ] \
+                    && [ "${op_have%%"${op_nl}"*}" = "${command}" ]; }; then
+                return 0
+            fi
+            ;;
+    esac
+    # (else, as one started before the upgrade left none of its own: the
+    # one process on this host, never in a container, running its command
+    # line)
+    op_ns="$(readlink /proc/self/ns/pid 2>/dev/null)"
     op_found=""
     for op_cmdline in /proc/[0-9]*/cmdline; do
         op_pid="${op_cmdline#/proc/}"
         op_pid="${op_pid%/cmdline}"
+        if [ "$(readlink "/proc/${op_pid}/ns/pid" 2>/dev/null)" != "${op_ns}" ]; then
+            continue
+        fi
         if [ "$(op_args "${op_pid}")" = "${op_want}" ]; then
             op_found="${op_found} ${op_pid}"
         fi
@@ -154,8 +212,6 @@ own_pidfile() {
             "" | *[!0-9]*) ;;
             *)
                 op_have="$(op_args "${op_pid}")"
-                op_nl='
-'
                 if [ "${op_have%%"${op_nl}"*}" = "${command}" ]; then
                     eerror "${RC_SVCNAME}: ${pidfile} names process ${op_pid}, which runs" \
                         "$(printf '%s' "${op_have}" | tr '\n' ' ')" "rather than this service's" \
@@ -177,6 +233,11 @@ own_pidfile() {
 # nor, with none, by the program's name, which every instance and web UI
 # shares)
 stop() {
+    # (a supervised one, through its supervisor, which would respawn it)
+    if [ -n "${supervisor:-}" ]; then
+        default_stop
+        return
+    fi
     ebegin "Stopping ${name}"
     own_pidfile
     case "$?" in

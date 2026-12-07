@@ -727,6 +727,9 @@ server_user_of() {
             fi
             su_conf="/etc/conf.d/${su_script##*/}"
             su_config="$(env_value "${su_conf}" COREVPN_CONFIG)"
+            if [ -z "${su_config}" ]; then
+                su_config="$(env_value /etc/conf.d/corevpn-server COREVPN_CONFIG)"
+            fi
             if [ -n "${su_config}" ] && [ "${su_config}" -ef "$1" ]; then
                 user="$(env_value "${su_conf}" COREVPN_USER)"
                 if [ -z "${user}" ]; then
@@ -1195,7 +1198,11 @@ restart_running() {
                 continue
             fi
             svc="${script##*/}"
+            # (else the server's conf.d's, which OpenRC loads for it too)
             conf="$(env_value "/etc/conf.d/${svc}" COREVPN_CONFIG)"
+            if [ -z "${conf}" ]; then
+                conf="$(env_value /etc/conf.d/corevpn-server COREVPN_CONFIG)"
+            fi
             if [ -z "${conf}" ]; then
                 conf=/etc/corevpn/config.toml
             fi
