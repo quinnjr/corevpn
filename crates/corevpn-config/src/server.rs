@@ -1215,12 +1215,19 @@ impl ServerConfig {
                 mode &= !0o007;
             }
             // (not permitted unless root: a new config stays the caller's;
-            // a move to the services' group that is not permitted keeps
-            // the old group, its world bits dropped all the same; one that
-            // would lose the old one's owner or group is refused)
+            // a move to the services' group that is not permitted is
+            // refused, as the services read it as others and would lose it;
+            // one that would lose the old one's owner or group is refused)
             if std::os::unix::fs::fchown(&file, uid, gid).is_err() && gid != old_gid {
-                gid = old_gid;
-                let _ = std::os::unix::fs::fchown(&file, uid, gid);
+                drop(file);
+                let _ = std::fs::remove_file(staged);
+                return Err(crate::ConfigError::ValidationError(format!(
+                    "{} is readable by all, and the config now holds a secret (e.g. the \
+                     OAuth client secret): it moves to the corevpn group, which this \
+                     user cannot give it. Save it as root, or make it readable by the \
+                     services' group only (chgrp corevpn {0}; chmod 0640 {0}) first",
+                    existing.display()
+                )));
             }
             let now = file.metadata()?;
             if uid.is_some_and(|u| u != now.uid())
@@ -2387,10 +2394,16 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
         config.admin.api_key = Some(SecretString::new("k".into()));
-        if group {
+        // (whether this user can give a file the corevpn group)
+        let can_give = group_named("corevpn").is_some_and(|g| {
+            nix::unistd::geteuid().is_root()
+                || nix::unistd::getgroups()
+                    .is_ok_and(|groups| groups.contains(&nix::unistd::Gid::from_raw(g)))
+        });
+        if can_give {
             config.save(&path).unwrap();
         } else {
-            // (no corevpn group to give the services: refused, unchanged)
+            // (no corevpn group it can give the services: refused, unchanged)
             assert!(config.save(&path).is_err());
             assert!(!std::fs::read_to_string(&path).unwrap().contains("api_key"));
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -2428,8 +2441,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_group_move_not_permitted_keeps_the_old_group() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    fn a_group_move_not_permitted_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
         if nix::unistd::geteuid().is_root() {
             return;
         }
@@ -2440,11 +2453,10 @@ mod tests {
         std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
         let mut config = ServerConfig::default_config("vpn.example.com");
         config.admin.api_key = Some(SecretString::new("k".into()));
-        // (root's group, which a user cannot give a file)
-        config.write_staged(&existing, &staged, Some(0)).unwrap();
-        let meta = std::fs::metadata(&staged).unwrap();
-        assert_eq!(meta.gid(), std::fs::metadata(&existing).unwrap().gid());
-        assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+        // (root's group, which a user cannot give a file: the services,
+        // reading it as others, would lose it)
+        assert!(config.write_staged(&existing, &staged, Some(0)).is_err());
+        assert!(!staged.exists());
     }
 
     #[cfg(unix)]

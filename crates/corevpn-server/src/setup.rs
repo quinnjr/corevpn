@@ -904,8 +904,14 @@ mod tests {
         std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
         let mut secret = config.clone();
         secret.admin.api_key = Some(SecretString::new("k".into()));
-        // (with no corevpn group to give the services: refused)
-        if crate::server::service_group().is_none() {
+        // (with no corevpn group to give the services, or one this user
+        // cannot give it: refused)
+        let can_give = crate::server::service_group().is_some_and(|g| {
+            nix::unistd::geteuid().is_root()
+                || nix::unistd::getgroups()
+                    .is_ok_and(|groups| groups.contains(&nix::unistd::Gid::from_raw(g)))
+        });
+        if !can_give {
             assert!(stage_config(&secret, &existing, &staged).is_err());
         } else {
             stage_config(&secret, &existing, &staged).unwrap();

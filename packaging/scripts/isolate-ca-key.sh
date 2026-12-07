@@ -711,8 +711,14 @@ server_user_of() {
     if [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
         user="$(env_value /etc/conf.d/corevpn-server COREVPN_USER)"
     elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-        # (as its unit runs it, a drop-in's User= included)
-        user="$(systemctl show -p User --value "$(unit_of "$1")" 2>/dev/null)"
+        # (as its unit runs it, a drop-in's User= included: a loaded unit
+        # with no User=, e.g. one a drop-in cleared, runs as root)
+        su_unit="$(unit_of "$1")"
+        user="$(systemctl show -p User --value "${su_unit}" 2>/dev/null)"
+        if [ -z "${user}" ] \
+            && [ "$(systemctl show -p LoadState --value "${su_unit}" 2>/dev/null)" = loaded ]; then
+            user=root
+        fi
     fi
     printf '%s\n' "${user:-${SERVER_USER}}"
 }

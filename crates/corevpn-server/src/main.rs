@@ -522,11 +522,20 @@ async fn run_doctor(
                          (or the server's user) to check it"
                     ));
                 }
-                Err(e) => {
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                     println!("{} {e}", CROSS);
                     issues.push(format!(
                         "TLS auth key unusable ({e}): the server refuses to start on it; \
                          regenerate it with setup"
+                    ));
+                }
+                // (an I/O error, not the key's text: the storage or path to
+                // look at, not a key to regenerate)
+                Err(e) => {
+                    println!("{} Cannot read it ({e})", CROSS);
+                    issues.push(format!(
+                        "TLS auth key cannot be read ({e}): the server cannot start until \
+                         it can; check the file, its path and the storage"
                     ));
                 }
             }
