@@ -2533,10 +2533,13 @@ mod tests {
         assert!(ServerConfig::check_env_ca_key_for_new_pki(&config, &new, &inside).is_err());
         // (the same data directory set up again: its own key)
         assert!(ServerConfig::check_env_ca_key_for_new_pki(&config, &old, &key).is_ok());
-        // (one in the new data directory: nobody else's)
-        let inside = new.join("ca.key");
-        std::fs::create_dir_all(&new).unwrap();
-        std::fs::write(&inside, "k").unwrap();
+        // (one in the new data directory the replaced config does not use:
+        // nobody else's)
+        std::fs::write(
+            &config,
+            format!("[server]\ndata_dir = \"{}\"\n", old.display()),
+        )
+        .unwrap();
         assert!(ServerConfig::check_env_ca_key_for_new_pki(&config, &new, &inside).is_ok());
         // (no config: none to keep)
         let none = dir.path().join("none.toml");
