@@ -807,7 +807,15 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
     let leftover = server.config.data_dir().join("ca.key");
     // (and a replaced key an interrupted `setup` kept beside either)
     let mut paths = vec![ca_key.clone()];
-    if leftover != ca_key {
+    // (the same file, however spelt, is no leftover)
+    let same_file = {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(&leftover), std::fs::metadata(&ca_key)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => leftover == ca_key,
+        }
+    };
+    if !same_file {
         paths.push(leftover);
     }
     for path in paths {

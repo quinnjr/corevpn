@@ -1092,8 +1092,13 @@ impl ServerConfig {
     /// and mode, unless that would leave a secret readable by all.
     pub fn save(&self, path: &Path) -> Result<()> {
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        // (a name of its own: another save at the same time never removes
+        // or renames it)
         let mut name = path.file_name().unwrap_or_default().to_os_string();
-        name.push(".corevpn-tmp");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        name.push(format!(".corevpn-tmp.{}.{nonce}", std::process::id()));
         let temp = path.with_file_name(name);
         let written = self
             .write_staged(&path, &temp, group_named("corevpn"))
@@ -1117,6 +1122,10 @@ impl ServerConfig {
             }
         }
         use std::io::Write;
+        let text = self.to_toml()?;
+        // (the old text first, written back if the rewrite fails, e.g. on a
+        // full disk: never a config cut short)
+        let old = zeroize::Zeroizing::new(std::fs::read(&path)?);
         let mut options = std::fs::OpenOptions::new();
         options.write(true).truncate(true);
         #[cfg(unix)]
@@ -1125,8 +1134,24 @@ impl ServerConfig {
             options.custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = options.open(&path)?;
-        file.write_all(self.to_toml()?.as_bytes())?;
-        file.sync_all()?;
+        let rewritten = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all());
+        if let Err(e) = rewritten {
+            let restored = file
+                .set_len(0)
+                .and_then(|()| std::io::Seek::rewind(&mut file))
+                .and_then(|()| file.write_all(&old))
+                .and_then(|()| file.sync_all());
+            if let Err(r) = restored {
+                return Err(std::io::Error::other(format!(
+                    "{e}; restoring {}'s old text also failed: {r}",
+                    path.display()
+                ))
+                .into());
+            }
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -1168,6 +1193,7 @@ impl ServerConfig {
                     None => (None, None, 0o644),
                 },
             };
+            let old_gid = gid;
             if secret && mode & 0o007 != 0 {
                 if mode & 0o004 != 0
                     && let Some(group) = group
@@ -1177,10 +1203,14 @@ impl ServerConfig {
                 }
                 mode &= !0o007;
             }
-            // (not permitted unless root: a new config stays the caller's,
-            // but one that would lose the old one's owner, or the group the
-            // services read it as, is refused)
-            let _ = std::os::unix::fs::fchown(&file, uid, gid);
+            // (not permitted unless root: a new config stays the caller's;
+            // a move to the services' group that is not permitted keeps
+            // the old group, its world bits dropped all the same; one that
+            // would lose the old one's owner or group is refused)
+            if std::os::unix::fs::fchown(&file, uid, gid).is_err() && gid != old_gid {
+                gid = old_gid;
+                let _ = std::os::unix::fs::fchown(&file, uid, gid);
+            }
             let now = file.metadata()?;
             if uid.is_some_and(|u| u != now.uid())
                 || (uid.is_some() && gid.is_some_and(|g| g != now.gid()))
@@ -2351,6 +2381,27 @@ mod tests {
             toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(loaded.admin.api_key.is_some());
         assert!(!dir.path().join("config.toml.corevpn-tmp").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_group_move_not_permitted_keeps_the_old_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("config.toml");
+        let staged = dir.path().join("config.toml.staged");
+        std::fs::write(&existing, "").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.admin.api_key = Some(SecretString::new("k".into()));
+        // (root's group, which a user cannot give a file)
+        config.write_staged(&existing, &staged, Some(0)).unwrap();
+        let meta = std::fs::metadata(&staged).unwrap();
+        assert_eq!(meta.gid(), std::fs::metadata(&existing).unwrap().gid());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o640);
     }
 
     #[cfg(unix)]
