@@ -260,38 +260,60 @@ env_value() {
             sub(/^[ \t\r\f\v]+/, "", w)
             sub(/^export[ \t\r\f\v]+/, "", w)
             beside = (w ~ /^(\.|source)([ \t\r\f\v]|$)/)
+            # (as setup reads it: an assignment of it as another word, one
+            # in an expansion, e.g. `${VAR:=x}`, even in double quotes, or
+            # a mention with a command that may set or clear it: `eval`,
+            # `unset`, `read`, `getopts`; never text inside another value,
+            # a bare name, e.g. `export VAR`, or a read, e.g. `$VAR`)
             q = ""
             ws = 1
             prev = ""
             lv = length(var)
+            word = ""
+            invalue = 0
+            mentioned = 0
+            setter = 0
             for (k = 1; k <= length(w) && !beside; k++) {
                 c = substr(w, k, 1)
+                if (prev !~ /^[A-Za-z0-9_]$/ && substr(w, k, lv) == var \
+                    && substr(w, k + lv, 1) !~ /^[A-Za-z0-9_]$/) {
+                    mentioned = 1
+                    nx = substr(w, k + lv, 2)
+                    if (prev == "{" && q != "\047" \
+                        && (nx == ":=" || substr(nx, 1, 1) == "=")) { beside = 1 }
+                    if (q == "" && !invalue && k > 1 && substr(nx, 1, 1) == "=") { beside = 1 }
+                }
                 if (q != "") {
                     if (c == q) {
                         q = ""
                     } else if (q == "\"" && c == "\\") {
                         k++
                     }
+                    word = word c
                     prev = c
                     continue
                 }
                 if (c == "#" && ws) { break }
-                # (only a mention that can assign it: `VAR=` other than
-                # opening the line, or `${VAR:=`; never a bare name, e.g.
-                # `export VAR`, or a read, e.g. `$VAR`)
-                if (prev !~ /^[A-Za-z0-9_]$/ && substr(w, k, lv) == var) {
-                    nx = substr(w, k + lv, 1)
-                    if (k > 1 && nx == "=") { beside = 1 }
-                    if (prev == "{" && substr(w, k + lv, 2) == ":=") { beside = 1 }
+                if (c ~ /[ \t\r\f\v;&|]/) {
+                    if (word ~ /^(eval|unset|read|getopts)$/) { setter = 1 }
+                    word = ""
+                    invalue = 0
+                    ws = 1
+                    prev = c
+                    continue
                 }
+                if (c == "=" && !invalue && word ~ /^[A-Za-z_][A-Za-z0-9_]*$/) { invalue = 1 }
+                word = word c
                 if (c == "\\") {
                     k++
                 } else if (c == "\"" || c == "\047") {
                     q = c
                 }
-                ws = (c ~ /[ \t\r\f\v]/)
+                ws = 0
                 prev = c
             }
+            if (word ~ /^(eval|unset|read|getopts)$/) { setter = 1 }
+            if (mentioned && setter) { beside = 1 }
             if (beside) {
                 last = w
                 sub(/[ \t\r\f\v]+$/, "", last)
@@ -1030,7 +1052,10 @@ clear_stale_rev_files() {
     # link leads only to its own files); also in an instance's directory)
     # (each under its lock, taken without waiting: one held, e.g. by a
     # `corevpn-server revoke` running now or a web UI started otherwise, is
-    # left as it is, and said; the lists first, their locks after)
+    # left as it is, and said; the lists first, their locks after. A list
+    # with no lock yet gets one, private, as the web UI makes it: a revoke
+    # starting meanwhile then waits for it, never has its change copied
+    # over)
     for rev_file in "${REV_ROOT}"/*.json "${REV_ROOT}"/*/*.json \
         "${REV_ROOT}"/*.json.lock "${REV_ROOT}"/*/*.json.lock; do
         if [ ! -f "${rev_file}" ] || [ -L "${rev_file}" ] \
@@ -1049,8 +1074,11 @@ clear_stale_rev_files() {
         as_user "${WEB_USER}" '
             if [ -e "$1" ]; then
                 exec 8<"$1" || exit 1
-                flock -n 8 || exit 1
+            else
+                (umask 077 && : >>"$1") || exit 1
+                exec 8<"$1" || exit 1
             fi
+            flock -n 8 || exit 1
             case "$0" in
                 *.json.lock) rm -f -- "$0" ;;
                 *) umask 022; t="$0.corevpn-tmp"; rm -f -- "$t" \
