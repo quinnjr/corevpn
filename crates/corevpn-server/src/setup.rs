@@ -955,8 +955,7 @@ mod tests {
         let fresh = dir.path().join("none.toml.corevpn-new");
         stage_config(&config, &dir.path().join("none.toml"), &fresh).unwrap();
         let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
-        let group = crate::server::service_group().is_some();
-        assert_eq!(mode, if group { 0o640 } else { 0o644 });
+        assert_eq!(mode, if can_give { 0o640 } else { 0o644 });
     }
 
     #[test]

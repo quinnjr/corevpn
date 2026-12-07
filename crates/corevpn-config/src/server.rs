@@ -1162,6 +1162,21 @@ impl ServerConfig {
     /// never left readable by all: one the services read as others (e.g.
     /// root:root 0644) moves to `group` instead.
     pub fn write_staged(&self, existing: &Path, staged: &Path, group: Option<u32>) -> Result<()> {
+        let written = self.write_staged_unguarded(existing, staged, group);
+        // (a part-written or refused copy never stays: it may hold a
+        // secret, and setup takes one left as an interrupted run's)
+        if written.is_err() {
+            let _ = std::fs::remove_file(staged);
+        }
+        written
+    }
+
+    fn write_staged_unguarded(
+        &self,
+        existing: &Path,
+        staged: &Path,
+        group: Option<u32>,
+    ) -> Result<()> {
         use std::io::Write;
         let text = self.to_toml()?;
         // (one made afresh gets the mode below, which reopening an
@@ -1230,6 +1245,19 @@ impl ServerConfig {
                 )));
             }
             let now = file.metadata()?;
+            // (a new config the services' group could not be given, e.g. by
+            // a user outside it: readable by all if it holds no secret, as
+            // with no such group; refused if it does)
+            if uid.is_none() && gid.is_some_and(|g| g != now.gid()) {
+                if secret {
+                    return Err(crate::ConfigError::ValidationError(format!(
+                        "{} would hold a secret, and this user cannot give it the \
+                         corevpn group the services read it as: save it as root",
+                        existing.display()
+                    )));
+                }
+                mode = 0o644;
+            }
             if uid.is_some_and(|u| u != now.uid())
                 || (uid.is_some() && gid.is_some_and(|g| g != now.gid()))
             {
@@ -2376,8 +2404,13 @@ mod tests {
         // (new: 0640 for the corevpn group, else 0644 without a secret)
         config.save(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        let group = group_named("corevpn").is_some();
-        assert_eq!(mode, if group { 0o640 } else { 0o644 });
+        // (whether this user can give a file the corevpn group)
+        let can_give = group_named("corevpn").is_some_and(|g| {
+            nix::unistd::geteuid().is_root()
+                || nix::unistd::getgroups()
+                    .is_ok_and(|groups| groups.contains(&nix::unistd::Gid::from_raw(g)))
+        });
+        assert_eq!(mode, if can_give { 0o640 } else { 0o644 });
         // (an audit sink may hold credentials)
         let mut sink = config.clone();
         assert!(!sink.holds_secrets());
@@ -2394,12 +2427,6 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
         config.admin.api_key = Some(SecretString::new("k".into()));
-        // (whether this user can give a file the corevpn group)
-        let can_give = group_named("corevpn").is_some_and(|g| {
-            nix::unistd::geteuid().is_root()
-                || nix::unistd::getgroups()
-                    .is_ok_and(|groups| groups.contains(&nix::unistd::Gid::from_raw(g)))
-        });
         if can_give {
             config.save(&path).unwrap();
         } else {
@@ -2456,6 +2483,26 @@ mod tests {
         // (root's group, which a user cannot give a file: the services,
         // reading it as others, would lose it)
         assert!(config.write_staged(&existing, &staged, Some(0)).is_err());
+        assert!(!staged.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_secret_config_the_group_cannot_be_given_is_refused_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("config.toml.staged");
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        let none = dir.path().join("config.toml");
+        // (no secret: readable by all instead)
+        config.write_staged(&none, &staged, Some(0)).unwrap();
+        let mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        config.admin.api_key = Some(SecretString::new("k".into()));
+        assert!(config.write_staged(&none, &staged, Some(0)).is_err());
         assert!(!staged.exists());
     }
 

@@ -949,7 +949,13 @@ pub fn initialize_pki_with_ca_key(
                 if moved[j] && !lost.contains(&j) {
                     continue;
                 }
-                if lost.contains(&j) {
+                if lost.contains(&j) && !existed[j] {
+                    // (new, with no old copy to point to)
+                    kept.push(format!(
+                        "{} (new, and could not be removed)",
+                        path.display()
+                    ));
+                } else if lost.contains(&j) {
                     kept.push(format!(
                         "{} (in {})",
                         path.display(),

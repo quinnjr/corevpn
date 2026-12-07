@@ -113,7 +113,11 @@ impl CertificateAuthority {
         // (only the one certificate checked against the key, re-encoded:
         // never other blocks or text the file holds, e.g. another CA a
         // writer of ca.crt appended, which client configs would trust)
-        let cert_pem = pem::encode(&pem::Pem::new("CERTIFICATE", der.contents()));
+        // (with LF line endings, as the rest of a client config)
+        let cert_pem = pem::encode_config(
+            &pem::Pem::new("CERTIFICATE", der.contents()),
+            pem::EncodeConfig::new().set_line_ending(pem::LineEnding::LF),
+        );
 
         Certificate {
             cert_pem: cert_pem.clone(),
@@ -659,6 +663,7 @@ mod tests {
             pem::parse(ca.certificate_pem()).unwrap().contents()
         );
         assert!(!loaded.certificate_pem().contains("trailing"));
+        assert!(!loaded.certificate_pem().contains('\r'));
     }
 
     #[test]
