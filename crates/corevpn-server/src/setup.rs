@@ -173,6 +173,11 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
 /// container image alike): `revoke` and `client` would act on files the
 /// servers never read. Setup writes it absolute.
 pub fn check_data_dir_is_clear(config: &corevpn_config::ServerConfig) -> Result<()> {
+    // (an absolute one names one place from anywhere: the current
+    // directory, which may be gone, is never read for it)
+    if config.server.data_dir.is_absolute() {
+        return Ok(());
+    }
     let cwd = std::env::current_dir().context("Failed to read the current directory")?;
     data_dir_clear_from(&config.server.data_dir, &cwd)
 }
@@ -2550,6 +2555,25 @@ mod tests {
             !other.contains("NAME=value") && !other.contains("root"),
             "{other}"
         );
+    }
+
+    #[test]
+    fn an_absolute_data_dir_never_reads_the_current_directory() {
+        // (one that is gone: an absolute data_dir goes on, a relative one
+        // is refused, as where it names cannot be told)
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        std::fs::create_dir(&gone).unwrap();
+        std::env::set_current_dir(&gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        let mut config = corevpn_config::ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = PathBuf::from("/var/lib/corevpn");
+        let absolute = check_data_dir_is_clear(&config);
+        config.server.data_dir = PathBuf::from("var/lib/corevpn");
+        let relative = check_data_dir_is_clear(&config);
+        std::env::set_current_dir(dir.path()).unwrap();
+        absolute.unwrap();
+        assert!(relative.is_err());
     }
 
     #[test]

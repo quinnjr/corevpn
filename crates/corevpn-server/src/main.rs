@@ -222,13 +222,25 @@ async fn main() -> Result<()> {
 /// Why client configs cannot be issued from the CA certificate at `path`,
 /// if it is there and cannot be: e.g. an intermediate CA's, which this
 /// version no longer issues from
-fn ca_certificate_problem(path: &std::path::Path) -> Option<String> {
-    // (none: nothing said here, the CA key's check says it; one this user
-    // cannot read, or no regular text file, said, as every issue fails on
-    // it too)
+fn ca_certificate_problem(path: &std::path::Path, key: &std::path::Path) -> Option<String> {
+    // (none: said where the CA key is there, as every issue fails on it,
+    // else left to the CA key's check, which says none is there; one this
+    // user cannot read, or no regular text file, said, as every issue fails
+    // on it too)
     let text = match corevpn_config::generator::read_regular_file(path, 1 << 20) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(key).is_err() {
+                return None;
+            }
+            return Some(format!(
+                "No CA certificate at {}, beside the CA key {}: client configs cannot be \
+                 issued until it is there (check what is mounted there, or restore it \
+                 from a backup)",
+                path.display(),
+                key.display()
+            ));
+        }
         Err(e) => {
             return Some(format!(
                 "Cannot read the CA certificate {}: {e}. Client configs cannot be issued \
@@ -432,7 +444,7 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
     // (and the CA certificate, public, read: one it cannot issue from, e.g.
     // an intermediate CA's an older version issued from, said at once,
     // never only as a failure of each request)
-    if let Some(problem) = ca_certificate_problem(&config.ca_cert_path()) {
+    if let Some(problem) = ca_certificate_problem(&config.ca_cert_path(), &ca_key) {
         error!("{problem}");
     }
 
@@ -652,21 +664,27 @@ mod tests {
     fn a_ca_certificate_nothing_can_be_issued_from_is_said_at_the_web_uis_start() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ca.crt");
-        // (none: nothing said here, the CA key's check says it)
-        assert_eq!(super::ca_certificate_problem(&path), None);
+        let key = dir.path().join("ca.key");
+        let problem = |path: &std::path::Path| super::ca_certificate_problem(path, &key);
+        // (none, nor a CA key: nothing said here, the CA key's check says it)
+        assert_eq!(problem(&path), None);
+        // (none beside a CA key: said)
+        std::fs::write(&key, "k").unwrap();
+        let said = problem(&path).unwrap();
+        assert!(said.contains("No CA certificate"), "{said}");
         let ca = corevpn_crypto::CertificateAuthority::new("CA", "Org", 30).unwrap();
         std::fs::write(&path, ca.certificate_pem()).unwrap();
-        assert_eq!(super::ca_certificate_problem(&path), None);
+        assert_eq!(problem(&path), None);
         let relabelled = ca
             .certificate_pem()
             .replace("CERTIFICATE-----", "TRUSTED CERTIFICATE-----");
         std::fs::write(&path, relabelled).unwrap();
-        let said = super::ca_certificate_problem(&path).unwrap();
+        let said = problem(&path).unwrap();
         assert!(said.contains("run setup"), "{said}");
         // (a directory there: said too, never silently)
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        let said = super::ca_certificate_problem(&path).unwrap();
+        let said = problem(&path).unwrap();
         assert!(said.contains("Cannot read"), "{said}");
     }
 }
