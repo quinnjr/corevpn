@@ -155,8 +155,8 @@ impl RevocationList {
         if sticky && no_list && nix::unistd::geteuid().is_root() {
             return Err(ConfigError::ValidationError(format!(
                 "{} is in a sticky directory and does not exist yet: whoever writes \
-                 it first owns it there, so root does not; revoke from the web UI \
-                 (or as its user) first",
+                 it (or its lock) first owns it there, so root does not; issue or \
+                 revoke once from the web UI (or as its user) first",
                 path.display()
             )));
         }

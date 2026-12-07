@@ -1621,9 +1621,10 @@ impl ServerConfig {
     pub fn client_ta_key(&self) -> std::io::Result<Option<String>> {
         let path = self.ta_key_path();
         // (read before taking the lock: a slow read, e.g. on NFS, never
-        // holds up every other download; a request that read none while
-        // another read the key may take the lock first, which at worst
-        // logs the warning below once more)
+        // holds up every other download. A read while ta.key is being
+        // replaced, before any request has read a key, may find none and
+        // issue without tls-auth, as the server, started meanwhile, would
+        // run; once one was read, none is an error below)
         let key = self.client_ta_key_now()?;
         let mut seen = ta_keys_seen().lock().unwrap_or_else(|e| e.into_inner());
         if key.is_some() {

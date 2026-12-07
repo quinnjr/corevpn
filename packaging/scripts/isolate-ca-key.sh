@@ -877,10 +877,18 @@ pause_web() {
             web_paused=systemd
         fi
     elif [ -d /run/openrc ] && command -v rc-service >/dev/null 2>&1; then
-        if rc-service corevpn-web status >/dev/null 2>&1 \
-            && rc-service corevpn-web stop >/dev/null 2>&1; then
-            web_paused=openrc
-        fi
+        # (and each copy, corevpn-web.NAME, for an instance's config: as
+        # "openrc SERVICE...")
+        for pw_script in /etc/init.d/corevpn-web /etc/init.d/corevpn-web.*; do
+            if [ ! -e "${pw_script}" ]; then
+                continue
+            fi
+            pw_svc="${pw_script##*/}"
+            if rc-service "${pw_svc}" status >/dev/null 2>&1 \
+                && rc-service "${pw_svc}" stop >/dev/null 2>&1; then
+                web_paused="${web_paused:-openrc} ${pw_svc}"
+            fi
+        done
     fi
     trap 'resume_web done' EXIT
     # (dash and BusyBox sh skip the EXIT trap on a signal: an interrupted
@@ -986,14 +994,21 @@ resume_web() {
         # it as its own user, never an older one still in place, e.g. on
         # Alpine before the openrc subpackage's upgrade, which then starts
         # it with --restart-running; see start_paused_web)
-        openrc)
-            if grep -q "^command_user=\"${WEB_USER}:" /etc/init.d/corevpn-web 2>/dev/null; then
-                rc-service corevpn-web start >/dev/null 2>&1 9>&- || true
-            elif printf 'openrc\n' > "${WEB_PAUSED_MARK}" 2>/dev/null; then
+        # (each service paused; a copy, corevpn-web.NAME, is a link to the
+        # same script; an older mark, "openrc" alone, the main one)
+        openrc*)
+            rw_svcs="${web_paused#openrc}"
+            if [ -z "${rw_svcs}" ]; then
+                rw_svcs=corevpn-web
+            fi
+            if grep -q "^command_user=\"${WEB_USER}:" /etc/init.d/corevpn-web 2>/dev/null \
+                || ! printf '%s\n' "${web_paused}" > "${WEB_PAUSED_MARK}" 2>/dev/null; then
+                for rw_svc in ${rw_svcs}; do
+                    rc-service "${rw_svc}" start >/dev/null 2>&1 9>&- || true
+                done
+            else
                 warn "the web UI stays stopped until its new init script is" \
                      "installed (corevpn-server-openrc), which starts it"
-            else
-                rc-service corevpn-web start >/dev/null 2>&1 9>&- || true
             fi
             ;;
     esac
@@ -1145,6 +1160,13 @@ restart_running() {
         if [ -z "${rr_main}" ]; then
             rc-service --ifstarted corevpn-web restart >/dev/null 2>&1 9>&- || true
         fi
+        # (each web UI copy, corevpn-web.NAME, for an instance's config,
+        # too: with the new script, as its own user)
+        for script in /etc/init.d/corevpn-web.*; do
+            if [ -e "${script}" ]; then
+                rc-service --ifstarted "${script##*/}" restart >/dev/null 2>&1 9>&- || true
+            fi
+        done
         # Instances (corevpn-server.NAME, linked to the server's script, its
         # config named by COREVPN_CONFIG in its conf.d file), whose key and
         # list this run moved like the main config's: restarted to follow

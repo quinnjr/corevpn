@@ -110,12 +110,21 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
             env_files.push(PathBuf::from("/etc/conf.d/corevpn-web"));
         }
         let mut lists = Vec::new();
+        // (a relative value from its data directory, as the services take it)
+        let data_dir = ServerConfig::data_dir_and_ca_key_of(config)
+            .ok()
+            .flatten()
+            .map(|(dir, _)| dir);
         for file in &env_files {
             if let Ok(Some(list)) =
                 corevpn_config::server::env_file_value(file, "COREVPN_REVOCATION_LIST")
             {
                 if !list.is_empty() {
-                    lists.push(PathBuf::from(list));
+                    let list = PathBuf::from(list);
+                    lists.push(match &data_dir {
+                        Some(dir) => dir.join(list),
+                        None => list,
+                    });
                 }
             }
         }
@@ -1039,6 +1048,21 @@ mod tests {
             check_key_is_no_other_file(dir.path(), &dir.path().join("ca").join("ca.key")).is_ok()
         );
         assert!(check_key_is_no_other_file(dir.path(), &lists.join("other.json")).is_ok());
+        // (a relative one, from its data directory, as the services take it)
+        let lab = dir.path().join("lab");
+        let lab_data = dir.path().join("lab-data");
+        std::fs::create_dir_all(&lab).unwrap();
+        std::fs::write(
+            lab.join("config.toml"),
+            format!("[server]\ndata_dir = \"{}\"\n", lab_data.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            lab.join("environment"),
+            "COREVPN_REVOCATION_LIST=lab.json\n",
+        )
+        .unwrap();
+        assert!(check_key_is_no_other_file(dir.path(), &lab_data.join("lab.json")).is_err());
     }
 
     #[test]
