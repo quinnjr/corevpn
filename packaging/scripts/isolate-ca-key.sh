@@ -160,7 +160,10 @@ web_write() {
 }
 
 # The value of VAR in environment file FILE (the last assignment, quotes
-# removed), or nothing
+# removed), or nothing. One kept as written (one the services read
+# otherwise, or, under OpenRC, a file outside the plain form): with MARK,
+# printed after \001, its line number and \001; without it, nothing, and
+# status 3
 env_value() {
     if [ ! -f "$1" ]; then
         return 0
@@ -505,6 +508,9 @@ env_value() {
                 kept = 1
                 at = badat
             }
+            # (without MARK, one kept as written is never printed, the
+            # text of a refused line maybe holding a secret: status 3)
+            if (kept && last != "" && mark == "") { exit 3 }
             if (last != "") { print ((mark != "" && kept) ? "\001" at "\001" : "") last }
         }
     ' mark="${3:-}" "$1"
@@ -1634,9 +1640,15 @@ restart_running() {
             fi
             svc="${script##*/}"
             # (else the server's conf.d's, which OpenRC loads for it too)
-            conf="$(env_value "/etc/conf.d/${svc}" COREVPN_CONFIG)"
-            if [ -z "${conf}" ]; then
-                conf="$(env_value /etc/conf.d/corevpn-server COREVPN_CONFIG)"
+            # (one setup would refuse: which config it runs is unclear, so
+            # it is left alone)
+            if ! conf="$(env_value "/etc/conf.d/${svc}" COREVPN_CONFIG)" \
+                || { [ -z "${conf}" ] \
+                    && ! conf="$(env_value /etc/conf.d/corevpn-server COREVPN_CONFIG)"; }; then
+                warn "/etc/conf.d/${svc} or /etc/conf.d/corevpn-server is not plain" \
+                     "NAME=value lines, so which config ${svc} runs is unclear: it was" \
+                     "not restarted; fix the file (run $0 to see the line), then restart it"
+                continue
             fi
             if [ -z "${conf}" ]; then
                 conf=/etc/corevpn/config.toml
@@ -2534,6 +2546,41 @@ case "${1:-}" in
     --start-enabled) start_enabled; exit 0 ;;
     --unmask-held) unmask_held; exit 0 ;;
 esac
+
+# Under OpenRC, whether every file the services source is in the plain
+# form setup reads (see env_value), giving the values it reads as the
+# services do: else each is named, by its line's number, never its text,
+# which may hold a secret, and nothing is done, as setup refuses it
+openrc_files_clear() {
+    if [ ! -d /run/openrc ]; then
+        return 0
+    fi
+    ofc_status=0
+    ofc_soh="$(printf '\001')"
+    for ofc_file in /etc/corevpn/environment /etc/corevpn/*/environment \
+        /etc/conf.d/corevpn-server /etc/conf.d/corevpn-web /etc/conf.d/corevpn-server.*; do
+        if [ ! -f "${ofc_file}" ]; then
+            continue
+        fi
+        for ofc_var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST COREVPN_USER COREVPN_CONFIG; do
+            ofc_v="$(env_value "${ofc_file}" "${ofc_var}" mark)"
+            case "${ofc_v}" in
+                "${ofc_soh}"*)
+                    ofc_v="${ofc_v#?}"
+                    warn "${ofc_file} (line ${ofc_v%%"${ofc_soh}"*}) is not a plain" \
+                         "NAME=value line, or sets ${ofc_var} in a way the services read" \
+                         "otherwise (e.g. a command, or text after a closing quote): nothing" \
+                         "was changed; write plain NAME=value lines there and run $0 again"
+                    ofc_status=1
+                    break
+                    ;;
+            esac
+        done
+    done
+    return "${ofc_status}"
+}
+
+openrc_files_clear || exit 1
 
 # The roots, in /var/lib (root's): created and owned by root's hand.
 # Everything inside them is done as the web UI's user.

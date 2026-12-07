@@ -2082,13 +2082,29 @@ impl ServerConfig {
     /// after turning tls-auth off by removing ta.key (rather than with
     /// `security.tls_auth = false`), restart the web UI after the server.
     pub fn client_ta_key(&self) -> std::io::Result<Option<String>> {
-        let path = self.ta_key_path();
         // (read before taking the lock: a slow read, e.g. on NFS, never
         // holds up every other download. A read while ta.key is being
         // replaced, before any request has read a key, may find none and
         // issue without tls-auth, as the server, started meanwhile, would
         // run; once one was read, none is an error below)
-        let key = self.client_ta_key_now()?;
+        self.client_ta_key_from(self.client_ta_key_now()?)
+    }
+
+    /// As [`client_ta_key`](Self::client_ta_key), given what this request
+    /// read first: one refused against what another request recorded
+    /// meanwhile, which may have read the file after this one did, is read
+    /// once more, so a stale read is never an error
+    fn client_ta_key_from(&self, key: Option<String>) -> std::io::Result<Option<String>> {
+        match self.record_ta_key(key) {
+            Err(_) => self.record_ta_key(self.client_ta_key_now()?),
+            recorded => recorded,
+        }
+    }
+
+    /// Records `key`, as this request read it, against the keys read
+    /// earlier (see [`client_ta_key`](Self::client_ta_key))
+    fn record_ta_key(&self, key: Option<String>) -> std::io::Result<Option<String>> {
+        let path = self.ta_key_path();
         let mut seen = ta_keys_seen().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(key) = &key {
             use sha2::Digest as _;
@@ -3333,6 +3349,27 @@ mod tests {
         sync_parent_dir(Path::new("config.toml"));
         sync_parent_dir(&dir.path().join("gone").join("config.toml"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+    }
+
+    #[test]
+    fn a_stale_read_of_no_ta_key_after_another_recorded_one_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.path().to_path_buf();
+        config.security.tls_auth = true;
+        let key =
+            corevpn_crypto::cert::format_static_key(&corevpn_crypto::cert::generate_static_key());
+        std::fs::write(dir.path().join("ta.key"), &key).unwrap();
+        // (another request read the key and recorded it; this one read
+        // before the key was written, and found none)
+        assert_eq!(
+            config.client_ta_key().unwrap().as_deref(),
+            Some(key.as_str())
+        );
+        assert_eq!(
+            config.client_ta_key_from(None).unwrap().as_deref(),
+            Some(key.as_str())
+        );
     }
 
     #[test]
