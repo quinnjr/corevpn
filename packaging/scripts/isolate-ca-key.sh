@@ -543,7 +543,21 @@ env_overrides() {
         "${soh}"*) as_written=1 value="${value#?}" aw_line="${value%%"${soh}"*}" \
             value="${value#*"${soh}"}" ;;
     esac
-    if [ -z "${value}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
+    if [ -z "${value}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ] \
+        && [ "$3" = COREVPN_CA_KEY ]; then
+        # (the CA key is the web UI's alone, as its script and setup take
+        # it: the server's conf.d, which the server never reads it from,
+        # need not agree)
+        value="$(env_value /etc/conf.d/corevpn-web "$3" mark)"
+        file=/etc/conf.d/corevpn-web
+        case "${value}" in
+            "${soh}"*) as_written=1 value="${value#?}" aw_line="${value%%"${soh}"*}" \
+                value="${value#*"${soh}"}" ;;
+        esac
+        if [ -n "${value}" ]; then
+            env_files=/etc/conf.d/corevpn-web
+        fi
+    elif [ -z "${value}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
         server_value="$(env_value /etc/conf.d/corevpn-server "$3" mark)"
         web_value="$(env_value /etc/conf.d/corevpn-web "$3" mark)"
         file=/etc/conf.d/corevpn-server
@@ -1868,7 +1882,12 @@ effective() {
         v=""
     fi
     if [ -z "${v}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
-        v="$(env_value /etc/conf.d/corevpn-server "$5")"
+        # (the CA key as the web UI takes it, the list as the server does)
+        if [ "$5" = COREVPN_CA_KEY ]; then
+            v="$(env_value /etc/conf.d/corevpn-web "$5")"
+        else
+            v="$(env_value /etc/conf.d/corevpn-server "$5")"
+        fi
     fi
     case "${v}" in
         "") resolved "$1" "$2" "$3" "$4" ;;

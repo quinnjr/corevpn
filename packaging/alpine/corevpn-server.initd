@@ -136,7 +136,9 @@ start_pre() {
                     . /etc/conf.d/corevpn-web
                 fi
                 eval "printf '%s' \"\${${var}:-}\"")"
-            if [ "${value}" != "${other}" ]; then
+            # (the revocation list alone: the CA key is the web UI's, which
+            # this server never reads)
+            if [ "${var}" = COREVPN_REVOCATION_LIST ] && [ "${value}" != "${other}" ]; then
                 eerror "/etc/conf.d/corevpn-server and /etc/conf.d/corevpn-web set ${var}"
                 eerror "differently: make them the same (or set it in ${env_file})"
                 return 1

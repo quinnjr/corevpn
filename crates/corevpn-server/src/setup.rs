@@ -702,19 +702,23 @@ fn openrc_service_environment(
         }
     }
     let server_confd = confd.join("corevpn-server");
-    let server_runs = named(&server_confd);
-    match &server_runs {
-        Ok(runs) => {
-            let main_runs = runs.clone().unwrap_or_else(|| main_config.clone());
-            if same_place(&main_runs, config_path) {
-                return Ok(Some(ServiceEnvironment {
-                    files: vec![beside(&main_runs), server_confd],
-                    last_wins: false,
-                    settings: Vec::new(),
-                }));
-            }
+    // (`None` where it cannot be told: its error kept as it is, its kind
+    // telling what to do about it)
+    let server_runs = match named(&server_confd) {
+        Ok(runs) => Some(runs.unwrap_or_else(|| main_config.clone())),
+        Err(e) => {
+            note(e);
+            None
         }
-        Err(e) => note(anyhow::anyhow!("{e:#}")),
+    };
+    if let Some(main_runs) = &server_runs {
+        if same_place(main_runs, config_path) {
+            return Ok(Some(ServiceEnvironment {
+                files: vec![beside(main_runs), server_confd],
+                last_wins: false,
+                settings: Vec::new(),
+            }));
+        }
     }
     let scripts = std::fs::read_dir(initd).into_iter().flatten().flatten();
     for script in scripts {
@@ -728,8 +732,8 @@ fn openrc_service_environment(
         let runs = match named(&confd.join(&name)) {
             Ok(Some(runs)) => runs,
             Ok(None) => match &server_runs {
-                Ok(runs) => runs.clone().unwrap_or_else(|| main_config.clone()),
-                Err(_) => continue,
+                Some(runs) => runs.clone(),
+                None => continue,
             },
             Err(e) => {
                 note(e);
@@ -2460,7 +2464,7 @@ mod tests {
                 &anyhow::Error::new(std::io::Error::new(kind, "x")).context("Cannot tell"),
             )
         };
-        assert!(problem(std::io::ErrorKind::InvalidData).contains("NAME=value"));
+        assert!(problem(std::io::ErrorKind::InvalidData).contains("isolate-ca-key requires"));
         assert!(problem(std::io::ErrorKind::PermissionDenied).contains("root"));
         let other = problem(std::io::ErrorKind::Other);
         assert!(
@@ -2619,9 +2623,13 @@ mod tests {
             "COREVPN_CONFIG=\"/srv/a\"/config.toml\n",
         )
         .unwrap();
-        assert!(
+        let err =
             openrc_service_environment(&cm.join("config.toml"), Role::Server, &etc, &confd, &initd)
-                .is_err()
+                .unwrap_err();
+        // (its kind kept, for the advice)
+        assert!(
+            environment_problem(&err).contains("isolate-ca-key requires"),
+            "{err:#}"
         );
         assert_eq!(files(&site2), Some(vec![etc.join("site2/environment")]));
     }

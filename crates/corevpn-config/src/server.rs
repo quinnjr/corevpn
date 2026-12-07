@@ -2757,7 +2757,6 @@ where
     }
 }
 
-/// The id of the group `name`, as the system's name service (NSS) gives it
 /// Whether a file with `mode` and group `gid` is readable by others than
 /// the services (group `services`) and root: by all, or by another group
 #[cfg(unix)]
@@ -2777,6 +2776,7 @@ fn a_secret_is_exposed_by_all_or_another_group() {
     assert!(!mode_exposes(0o600, 100, Some(990)));
 }
 
+/// The id of the group `name`, as the system's name service (NSS) gives it
 fn group_named(name: &str) -> Option<u32> {
     #[cfg(unix)]
     {
