@@ -157,15 +157,21 @@ read_pid() {
     fi
 }
 
-# old_processes: while the pidfile older scripts shared remains (root's,
-# as start-stop-daemon wrote it: never one the service user put there),
-# the processes on this host running this program's subcommand that no
-# service's pidfile names, one of which may be this service's, started
-# before the upgrade; once there are none, that pidfile is removed
+# old_processes: while older scripts' processes may run (the pidfile they
+# shared remains, root's as start-stop-daemon wrote it, or the note of it
+# the upgrade, or an earlier call, left in root's /run, which the service
+# user cannot remove), the processes on this host running this program's
+# subcommand that no service's pidfile names, one of which may be this
+# service's, started before the upgrade; once there are none, the pidfile
+# and the note are removed
 old_processes() {
     opr_legacy="/run/corevpn/${RC_SVCNAME%%.*}.pid"
-    if [ ! -f "${opr_legacy}" ] || [ -L "${opr_legacy}" ] \
-        || [ "$(stat -c %u "${opr_legacy}" 2>/dev/null)" != 0 ]; then
+    opr_note="/run/corevpn-old-${RC_SVCNAME%%.*}"
+    if [ -f "${opr_legacy}" ] && [ ! -L "${opr_legacy}" ] \
+        && [ "$(stat -c %u "${opr_legacy}" 2>/dev/null)" = 0 ]; then
+        : > "${opr_note}"
+    fi
+    if [ ! -f "${opr_note}" ]; then
         return 0
     fi
     opr_nl='
@@ -191,7 +197,7 @@ old_processes() {
         esac
     done
     if [ -z "${opr_loose}" ]; then
-        rm -f "${opr_legacy}"
+        rm -f "${opr_legacy}" "${opr_note}"
     fi
     printf '%s' "${opr_loose# }"
 }

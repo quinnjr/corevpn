@@ -1221,10 +1221,26 @@ restart_running() {
         # (restarting the main server restarts the web UI, which needs it,
         # with it: never a second time)
         rr_main=""
+        # (the pidfiles the older scripts shared, while they remain, noted
+        # in root's /run, where the service user cannot remove the note:
+        # the new scripts then tell the processes those started, see
+        # old_processes there)
+        for rr_prog in corevpn-server corevpn-web; do
+            if [ -f "/run/corevpn/${rr_prog}.pid" ] && [ ! -L "/run/corevpn/${rr_prog}.pid" ] \
+                && [ "$(stat -c %u "/run/corevpn/${rr_prog}.pid" 2>/dev/null)" = 0 ]; then
+                : > "/run/corevpn-old-${rr_prog}"
+            fi
+        done
         if ! { [ -f "${HOLD}" ] && grep -qxF corevpn-server.service "${HOLD}"; } \
-            && rc-service corevpn-server status >/dev/null 2>&1 9>&- \
-            && rc-service corevpn-server restart >/dev/null 2>&1 9>&-; then
-            rr_main=1
+            && rc-service corevpn-server status >/dev/null 2>&1 9>&-; then
+            if rc-service corevpn-server restart >/dev/null 2>&1 9>&-; then
+                rr_main=1
+            else
+                warn "could not restart corevpn-server, which keeps watching its" \
+                     "revocation list's old place until it is: run \`rc-service" \
+                     "corevpn-server restart\` to see why (e.g. an instance running" \
+                     "the main config too: stop that one first)"
+            fi
         fi
         if [ -z "${rr_main}" ]; then
             rc-service --ifstarted corevpn-web restart >/dev/null 2>&1 9>&- || true

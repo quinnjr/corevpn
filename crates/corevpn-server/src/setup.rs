@@ -464,6 +464,10 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
 
 /// Run interactive CLI setup
 pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
+    // (absolute, as saved in the config: the services resolve a relative
+    // one against their own working directory, /, never setup's)
+    let data_dir =
+        &std::path::absolute(data_dir).context("Failed to resolve the data directory")?;
     let term = Term::stdout();
     term.clear_screen()?;
 
