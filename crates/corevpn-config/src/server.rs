@@ -216,13 +216,96 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
     env_text_value_as_written(text, var, openrc).0
 }
 
+/// What an environment file's `line` leaves open for the next, given what
+/// the lines before it left open (`open`): a quote (`'` or `"`), a
+/// trailing backslash (`\\`), or nothing. Under OpenRC as the shell reads
+/// it (quotes anywhere, `#` at a word's start a comment); else as systemd
+/// does (quotes only at a value's start, `#` or `;` lines comments)
+fn env_line_leaves_open(line: &str, open: Option<char>, openrc: bool) -> Option<char> {
+    // (a trailing backslash only carries its line on)
+    let mut open = open.filter(|c| *c != '\\');
+    let mut chars = line.chars().peekable();
+    if !openrc && open.is_none() {
+        let t = line.trim_start();
+        if t.starts_with(['#', ';']) {
+            return None;
+        }
+        let Some((_, value)) = line.split_once('=') else {
+            return None;
+        };
+        let value = value.trim_start();
+        chars = value.chars().peekable();
+        if let Some(q) = value.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            chars.next();
+            open = Some(q);
+        }
+    }
+    let mut word_start = true;
+    while let Some(c) = chars.next() {
+        match open {
+            Some('\'') => {
+                if c == '\'' {
+                    open = None;
+                }
+            }
+            Some('"') => {
+                if c == '\\' {
+                    if chars.next().is_none() {
+                        return Some('"');
+                    }
+                } else if c == '"' {
+                    open = None;
+                }
+            }
+            _ => {
+                if c == '\\' {
+                    if chars.next().is_none() {
+                        return Some('\\');
+                    }
+                } else if openrc && (c == '"' || c == '\'') {
+                    open = Some(c);
+                } else if openrc && c == '#' && word_start {
+                    return None;
+                }
+                word_start = c.is_whitespace();
+                continue;
+            }
+        }
+        word_start = false;
+    }
+    open
+}
+
 /// The value environment file `text` gives `var` (as `env_text_value`
 /// reads it), and whether it was kept as written (outside OpenRC, a quoted
 /// value followed by other text, which systemd reads otherwise)
 fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<String>, bool) {
     let mut value = None;
     let mut as_written = false;
+    // (a quote or a trailing backslash an earlier line left open, which
+    // carries that value on to the lines after it)
+    let mut open = None;
     for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let was_open = open;
+        open = env_line_leaves_open(line, open, openrc);
+        if was_open.is_some() {
+            // (part of another value, never an assignment: one that looks
+            // like this variable's is kept as written, for the caller to
+            // refuse, never guessed)
+            let t = line.trim_start();
+            let t = t
+                .strip_prefix("export")
+                .filter(|rest| rest.starts_with(char::is_whitespace))
+                .map_or(t, str::trim_start);
+            if t.strip_prefix(var)
+                .is_some_and(|r| r.trim_start().starts_with('='))
+            {
+                value = Some(line.trim().to_string());
+                as_written = true;
+            }
+            continue;
+        }
         let line = line.trim();
         // (`export` and any blank, as a shell reads it)
         let line = line
@@ -2795,6 +2878,38 @@ mod tests {
             env_text_value_as_written("COREVPN_CA_KEY=/x/ca.key\n", "COREVPN_CA_KEY", true);
         assert!(!as_written);
         assert_eq!(value.as_deref(), Some("/x/ca.key"));
+    }
+
+    #[test]
+    fn a_line_another_value_carries_on_is_no_assignment() {
+        for openrc in [true, false] {
+            for text in [
+                "OTHER=\"a\nCOREVPN_CA_KEY=/var/lib/corevpn-ca/ca.key\"\n",
+                "OTHER=foo \\\nCOREVPN_CA_KEY=/var/lib/corevpn-ca/ca.key\n",
+                "OTHER='a\nb\nCOREVPN_CA_KEY=/x'\n",
+            ] {
+                let (value, as_written) = env_text_value_as_written(text, "COREVPN_CA_KEY", openrc);
+                assert!(as_written, "{text:?} (openrc: {openrc})");
+                assert!(value.is_some());
+            }
+            // (closed, or a comment's quote: read as usual)
+            for text in [
+                "OTHER=\"a\nb\"\nCOREVPN_CA_KEY=/k\n",
+                "# it's a comment\nCOREVPN_CA_KEY=/k\n",
+                "OTHER=1\nCOREVPN_CA_KEY=/k\n",
+            ] {
+                let (value, as_written) = env_text_value_as_written(text, "COREVPN_CA_KEY", openrc);
+                assert!(!as_written, "{text:?} (openrc: {openrc})");
+                assert_eq!(value.as_deref(), Some("/k"), "{text:?} (openrc: {openrc})");
+            }
+        }
+        // (a quote inside an unquoted value: the shell's, never systemd's)
+        let text = "OTHER=it's\nCOREVPN_CA_KEY=/k\n";
+        assert!(env_text_value_as_written(text, "COREVPN_CA_KEY", true).1);
+        assert_eq!(
+            env_text_value_as_written(text, "COREVPN_CA_KEY", false),
+            (Some("/k".to_string()), false)
+        );
     }
 
     #[test]

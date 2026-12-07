@@ -399,7 +399,10 @@ fn is_stream_path(path: &Path) -> bool {
 }
 
 /// Whose ownership a service file written for `like` (in `dir`) takes: the
-/// file it replaces, if it is a regular file, else the directory's.
+/// file it replaces, if it is a regular file, else the directory's; none
+/// (the writer's, e.g. root's) for one that may not yield to the
+/// directory's owner, e.g. the CA key in the server's data directory,
+/// whose owner is the server's user.
 #[cfg(unix)]
 fn owner_of(like: &Path, dir: &Path, root_yields: bool) -> Option<std::fs::Metadata> {
     let file = std::fs::symlink_metadata(like)
@@ -418,7 +421,7 @@ fn owner_of(like: &Path, dir: &Path, root_yields: bool) -> Option<std::fs::Metad
             }
         }
     }
-    file.or(dir)
+    file.or_else(|| dir.filter(|_| root_yields))
 }
 
 /// Whether a file owned by `file_uid` in a directory owned by `dir_uid` is
@@ -1984,6 +1987,13 @@ mod tests {
         assert_eq!(
             ino(owner_of(&link, dir.path(), true)),
             ino(std::fs::metadata(dir.path()).ok())
+        );
+        // (a new CA key in the server's data directory: never the
+        // directory's owner, the server's user, but the writer's)
+        assert!(owner_of(&dir.path().join("new.key"), dir.path(), false).is_none());
+        assert_eq!(
+            ino(owner_of(&key, dir.path(), false)),
+            ino(std::fs::metadata(&key).ok())
         );
     }
 

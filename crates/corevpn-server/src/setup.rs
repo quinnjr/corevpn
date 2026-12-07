@@ -176,19 +176,51 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Gives `dir`, a data directory setup just made, to the packaged
-/// services' user and group (`corevpn`), mode 0750, when setup runs as root
-/// and that user exists; changed only through a handle to it, never
-/// through a link put at its name. Whether it was given.
-fn give_to_service_user(dir: &Path) -> std::io::Result<bool> {
+/// The user the VPN server runs as, as its init system says: OpenRC's
+/// `COREVPN_USER` in /etc/conf.d/corevpn-server, systemd's `User=` (a
+/// drop-in's included), else the packages' `corevpn`
+fn server_user() -> String {
+    if Path::new("/run/openrc").is_dir() {
+        if let Ok(Some((_, user))) = service_env_value(
+            &[PathBuf::from("/etc/conf.d/corevpn-server")],
+            "COREVPN_USER",
+        ) {
+            return user;
+        }
+    } else if Path::new("/run/systemd/system").is_dir() {
+        let shown = std::process::Command::new("systemctl")
+            .args(["show", "-p", "User", "--value", "corevpn-server.service"])
+            .stderr(std::process::Stdio::null())
+            .output();
+        if let Ok(out) = shown {
+            let user = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if out.status.success() && !user.is_empty() {
+                return user;
+            }
+        }
+    }
+    "corevpn".to_string()
+}
+
+/// Gives `dir`, a data directory setup just made, to the VPN server's user
+/// ([`server_user`]) and the `corevpn` group, mode 0750, when setup runs as
+/// root and that user exists and is not root; changed only through a
+/// handle to it, never through a link put at its name. The user it was
+/// given to, if any.
+fn give_to_service_user(dir: &Path, user: &str) -> std::io::Result<Option<String>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         if !nix::unistd::geteuid().is_root() {
-            return Ok(false);
+            return Ok(None);
         }
-        let Some(user) = nix::unistd::User::from_name("corevpn").ok().flatten() else {
-            return Ok(false);
+        // (a name, or a uid, as COREVPN_USER may give)
+        let found = match user.parse::<u32>() {
+            Ok(uid) => nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid)),
+            Err(_) => nix::unistd::User::from_name(user),
+        };
+        let Some(user) = found.ok().flatten().filter(|u| !u.uid.is_root()) else {
+            return Ok(None);
         };
         let gid = crate::server::service_group().unwrap_or(user.gid.as_raw());
         let handle = std::fs::OpenOptions::new()
@@ -197,13 +229,44 @@ fn give_to_service_user(dir: &Path) -> std::io::Result<bool> {
             .open(dir)?;
         std::os::unix::fs::fchown(&handle, Some(user.uid.as_raw()), Some(gid))?;
         handle.set_permissions(std::fs::Permissions::from_mode(0o750))?;
-        Ok(true)
+        Ok(Some(user.name))
     }
     #[cfg(not(unix))]
     {
-        let _ = dir;
-        Ok(false)
+        let _ = (dir, user);
+        Ok(None)
     }
+}
+
+/// Refuses a config path setup could not save to, whatever the answers: a
+/// link to nothing yet (e.g. one configuration management owns), refused
+/// as ServerConfig::save refuses it, never replaced by a file of its own
+/// with the target left unwritten; or a config mounted on its own, which
+/// is rewritten in place, that cannot be written
+fn check_config_path(config_path: &Path) -> Result<()> {
+    if config_path.is_symlink() && !config_path.exists() {
+        anyhow::bail!(
+            "{} is a link to {}, which does not exist: create it first (or remove \
+             the link), then run setup again",
+            config_path.display(),
+            std::fs::read_link(config_path)
+                .unwrap_or_default()
+                .display()
+        );
+    }
+    if config_path.is_file() && corevpn_config::server::is_mount_point(config_path) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(config_path)
+            .with_context(|| {
+                format!(
+                    "{} is mounted on its own, so setup rewrites it in place, and \
+                     cannot write it",
+                    config_path.display()
+                )
+            })?;
+    }
+    Ok(())
 }
 
 /// `dir` and those of its ancestors that do not exist yet, deepest first
@@ -507,6 +570,9 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     // refused) before any question is asked
     let locations = new_pki_locations(Path::new("/etc/corevpn"), data_dir)?;
     check_no_staged_config(Path::new("/etc/corevpn/config.toml"))?;
+    // (and a config that cannot be saved, as far as known before the
+    // answers: checked again, with them, before anything is written)
+    check_config_path(Path::new("/etc/corevpn/config.toml"))?;
 
     let theme = ColorfulTheme::default();
 
@@ -694,16 +760,7 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     // (a link to nothing yet, e.g. one configuration management owns:
     // refused, as ServerConfig::save refuses it, never replaced by a file
     // of its own with the target left unwritten)
-    if config_path.is_symlink() && !config_path.exists() {
-        anyhow::bail!(
-            "{} is a link to {}, which does not exist: create it first (or remove \
-             the link), then run setup again",
-            config_path.display(),
-            std::fs::read_link(&config_path)
-                .unwrap_or_default()
-                .display()
-        );
-    }
+    check_config_path(&config_path)?;
     let staged_config = staged_config_of(&config_path);
     let config_path = std::fs::canonicalize(&config_path).unwrap_or(config_path);
     // (one mounted on its own is rewritten in place: refused now, if that
@@ -728,7 +785,22 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
             // /var/lib/corevpn is, so the PKI files in it, which take its
             // owner, are the server's to read, never root's alone)
             if made.iter().any(|d| d == data_dir) {
-                give_to_service_user(data_dir).context("Failed to set up the data directory")?;
+                let user = server_user();
+                match give_to_service_user(data_dir, &user)
+                    .context("Failed to set up the data directory")?
+                {
+                    Some(given) => println!(
+                        "  {} is new: given to {given} (group corevpn), the VPN \
+                         server's user",
+                        data_dir.display()
+                    ),
+                    None if nix::unistd::geteuid().is_root() => println!(
+                        "  {} is new and stays root's: give it to the user the VPN \
+                         server runs as ({user} was not found, or is root)",
+                        data_dir.display()
+                    ),
+                    None => {}
+                }
             }
             Ok(())
         });
@@ -1241,13 +1313,25 @@ mod tests {
         let data = dir.path().join("data");
         std::fs::create_dir(&data).unwrap();
         let before = std::fs::metadata(&data).unwrap();
-        let given = give_to_service_user(&data).unwrap();
+        let given = give_to_service_user(&data, "corevpn").unwrap();
         if !nix::unistd::geteuid().is_root() {
-            assert!(!given);
+            assert!(given.is_none());
             use std::os::unix::fs::MetadataExt as _;
             let after = std::fs::metadata(&data).unwrap();
             assert_eq!((before.uid(), before.mode()), (after.uid(), after.mode()));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_nothing_refuses_setup_before_anything_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        assert!(check_config_path(&config).is_ok(), "none yet");
+        std::os::unix::fs::symlink(dir.path().join("managed.toml"), &config).unwrap();
+        assert!(check_config_path(&config).is_err(), "a link to nothing");
+        std::fs::write(dir.path().join("managed.toml"), "").unwrap();
+        assert!(check_config_path(&config).is_ok(), "a link to a file");
     }
 
     #[test]

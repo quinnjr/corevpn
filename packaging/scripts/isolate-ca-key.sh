@@ -172,7 +172,76 @@ env_value() {
         openrc=1
     fi
     awk -v var="$2" -v openrc="${openrc}" '
+        # (what line s leaves open for the next, given what the lines
+        # before it left open: a quote, a trailing backslash, or nothing;
+        # under OpenRC as the shell reads it, else as systemd does, as
+        # setup reads it)
+        function open_after(s, open,    i, n, c, t, ws) {
+            if (open == "\\") { open = "" }
+            n = length(s)
+            i = 1
+            if (openrc != 1 && open == "") {
+                t = s
+                sub(/^[ \t\r\f\v]+/, "", t)
+                if (t ~ /^[#;]/) { return "" }
+                i = index(s, "=")
+                if (i == 0) { return "" }
+                i++
+                while (i <= n && substr(s, i, 1) ~ /[ \t\r\f\v]/) { i++ }
+                c = substr(s, i, 1)
+                if (c == "\"" || c == "\047") { open = c; i++ }
+            }
+            ws = 1
+            for (; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (open == "\047") {
+                    if (c == "\047") { open = "" }
+                    ws = 0
+                    continue
+                }
+                if (open == "\"") {
+                    if (c == "\\") {
+                        if (i == n) { return "\"" }
+                        i++
+                    } else if (c == "\"") {
+                        open = ""
+                    }
+                    ws = 0
+                    continue
+                }
+                if (c == "\\") {
+                    if (i == n) { return "\\" }
+                    i++
+                    ws = 0
+                    continue
+                }
+                if (openrc == 1 && (c == "\"" || c == "\047")) {
+                    open = c
+                    ws = 0
+                    continue
+                }
+                if (openrc == 1 && c == "#" && ws) { return "" }
+                ws = (c ~ /[ \t\r\f\v]/)
+            }
+            return open
+        }
         { sub(/\r$/, "") }
+        # (a line another value carries on is part of it, never an
+        # assignment: one that looks like this one is kept as written, as
+        # setup keeps it)
+        {
+            was = state
+            state = open_after($0, state)
+            if (was != "") {
+                if ($0 ~ ("^[ \t\r\f\v]*(export[ \t\r\f\v]+)?" var "[ \t\r\f\v]*=")) {
+                    last = $0
+                    sub(/^[ \t\r\f\v]+/, "", last)
+                    sub(/[ \t\r\f\v]+$/, "", last)
+                    kept = 1
+                }
+                next
+            }
+        }
         $0 ~ ("^[ \t\r\f\v]*(export[ \t\r\f\v]+)?" var "[ \t\r\f\v]*=") {
             v = $0
             # (under OpenRC, where the shell reads it, `VAR =` is no
