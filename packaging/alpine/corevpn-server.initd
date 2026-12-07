@@ -166,19 +166,26 @@ own_pidfile() {
     op_args() {
         { tr '\0' '\n' < "/proc/$1/cmdline"; } 2>/dev/null
     }
-    # (this service's own pidfile, new in this release, names its process
-    # even after conf.d changed its arguments; only the main server's has
-    # the name the pidfile every instance shared had before)
+    # (a pidfile this script wrote, starting the service (see start_post),
+    # names its process even after conf.d changed its arguments, as long
+    # as it runs this program's subcommand; one a script before this
+    # release wrote may be another instance's, shared: only its whole
+    # command line counts)
     op_pid="$(cat "${pidfile}" 2>/dev/null)"
     op_nl='
 '
+    # (the program and its subcommand, `run` or `web`)
+    op_kind="${command}${op_nl}${command_args%% *}"
     case "${op_pid}" in
         "" | *[!0-9]*) ;;
         *)
             op_have="$(op_args "${op_pid}")"
             if [ "${op_have}" = "${op_want}" ] \
-                || { [ "${pidfile}" != /run/corevpn/corevpn-server.pid ] \
-                    && [ "${op_have%%"${op_nl}"*}" = "${command}" ]; }; then
+                || { [ "$(service_get_value own_pidfile 2>/dev/null)" = 1 ] \
+                    && case "${op_have}" in
+                        "${op_kind}" | "${op_kind}${op_nl}"*) true ;;
+                        *) false ;;
+                    esac; }; then
                 return 0
             fi
             ;;
@@ -258,7 +265,13 @@ stop() {
     eend $?
 }
 
+# (its pidfile is this script's own: see own_pidfile)
+start_post() {
+    service_set_value own_pidfile 1
+}
+
 stop_post() {
+    service_set_value own_pidfile ""
     # Clean up runtime files
     rm -f "${pidfile}"
 }
