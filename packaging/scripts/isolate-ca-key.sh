@@ -959,15 +959,25 @@ restarted_since() {
     rs_mark="$(cat /run/corevpn-restart-mark 2>/dev/null)"
     # (in UTC, never a local zone's abbreviation, which date may misread;
     # to the microsecond where systemd can, else to the second)
-    rs_when="$(TZ=UTC systemctl show --timestamp=us+utc -p ActiveEnterTimestamp --value \
-        "$1" 2>/dev/null)" \
-        || rs_when="$(TZ=UTC systemctl show -p ActiveEnterTimestamp --value "$1" 2>/dev/null)"
+    if rs_when="$(TZ=UTC systemctl show --timestamp=us+utc -p ActiveEnterTimestamp \
+        --value "$1" 2>/dev/null)"; then
+        rs_at="$(TZ=UTC date -d "${rs_when}" +%s%6N 2>/dev/null)"
+    else
+        # (an older systemd, to the second: compared in seconds, a start in
+        # the mark's own second counting as after it)
+        rs_when="$(TZ=UTC systemctl show -p ActiveEnterTimestamp --value "$1" 2>/dev/null)"
+        rs_at="$(TZ=UTC date -d "${rs_when}" +%s 2>/dev/null)"
+        rs_mark="${rs_mark%??????}"
+    fi
     [ -n "${rs_when}" ] || return 1
-    rs_at="$(TZ=UTC date -d "${rs_when}" +%s%6N 2>/dev/null)"
     case "${rs_mark}${rs_at}" in
         "" | *[!0-9]*) return 1 ;;
     esac
-    [ "${rs_at}" -gt "${rs_mark}" ]
+    if [ "${#rs_at}" -lt 12 ]; then
+        [ "${rs_at}" -ge "${rs_mark}" ]
+    else
+        [ "${rs_at}" -gt "${rs_mark}" ]
+    fi
 }
 
 restart_running() {

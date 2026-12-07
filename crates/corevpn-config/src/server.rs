@@ -1078,10 +1078,51 @@ impl ServerConfig {
         Ok(toml::to_string_pretty(self)?)
     }
 
-    /// Save to TOML file
+    /// Save to TOML file: written beside it (beside the file a link leads
+    /// to), private while written, then renamed over it, with the old
+    /// file's mode (a new one 0600), never readable by all while it holds
+    /// a secret (the OAuth client secret, the admin API key)
     pub fn save(&self, path: &Path) -> Result<()> {
-        let content = toml::to_string_pretty(self)?;
-        std::fs::write(path, content)?;
+        let content = self.to_toml()?;
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".corevpn-tmp");
+        let temp = path.with_file_name(name);
+        match std::fs::remove_file(&temp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let written = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = options.open(&temp)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut mode = match std::fs::metadata(&path) {
+                    Ok(old) => old.permissions().mode() & 0o7777,
+                    Err(_) => 0o600,
+                };
+                if self.oauth.is_some() || self.admin.api_key.is_some() {
+                    mode &= !0o007;
+                }
+                file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            }
+            std::fs::rename(&temp, &path)
+        })();
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -2181,6 +2222,32 @@ mod tests {
         let plain = ServerConfig::default_config("vpn.example.com");
         let loaded: ServerConfig = toml::from_str(&plain.to_toml().unwrap()).unwrap();
         assert!(loaded.admin.api_key.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_config_with_a_secret_is_never_readable_by_all() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        // (new: 0600)
+        config.save(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // (an old 0644 kept without a secret, not with one)
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        config.save(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        config.admin.api_key = Some(SecretString::new("k".into()));
+        config.save(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        let loaded: ServerConfig =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(loaded.admin.api_key.is_some());
+        assert!(!dir.path().join("config.toml.corevpn-tmp").exists());
     }
 
     #[test]

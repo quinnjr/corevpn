@@ -85,7 +85,7 @@ fn stage_config(config: &ServerConfig, existing: &Path, staged: &Path) -> Result
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let (uid, gid, mode) = match std::fs::metadata(existing) {
+        let (uid, mut gid, mode) = match std::fs::metadata(existing) {
             Ok(old) => (Some(old.uid()), Some(old.gid()), old.mode() & 0o7777),
             // (a new one: the packages' 0640 for the corevpn group; with no
             // such group, readable by all unless it holds a secret)
@@ -98,7 +98,18 @@ fn stage_config(config: &ServerConfig, existing: &Path, staged: &Path) -> Result
         // (a config holding a secret, e.g. the OAuth client secret, is
         // never left readable by all, whatever the old one's mode)
         let has_secret = config.oauth.is_some() || config.admin.api_key.is_some();
-        let mode = if has_secret { mode & !0o007 } else { mode };
+        let mut mode = mode;
+        if has_secret && mode & 0o007 != 0 {
+            // (the services read it as others, e.g. Arch's root:root 0644:
+            // now as the corevpn group, which both services' users are in)
+            if mode & 0o004 != 0
+                && let Some(group) = crate::server::service_group()
+            {
+                gid = Some(group);
+                mode |= 0o040;
+            }
+            mode &= !0o007;
+        }
         // (not permitted unless root, as setup runs on a packaged host)
         let _ = std::os::unix::fs::fchown(&file, uid, gid);
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
@@ -547,7 +558,8 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     stage_config(&config, &config_path, &staged_config).context("Failed to save configuration")?;
 
     print!("  Generating PKI (certificates)... ");
-    io::stdout().flush()?;
+    // (progress only: a closed stdout never stops setup between steps)
+    let _ = io::stdout().flush();
     let made = initialize_pki_with_ca_key(data_dir, &config.ca_key_path(), &public_host, "CoreVPN");
     if let Err(e) = made {
         let _ = std::fs::remove_file(&staged_config);
@@ -560,7 +572,8 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
 
     // Save config
     print!("  Saving configuration... ");
-    io::stdout().flush()?;
+    // (progress only: a closed stdout never stops setup between steps)
+    let _ = io::stdout().flush();
     std::fs::rename(&staged_config, &config_path).with_context(|| {
         format!(
             "Failed to save configuration: the new PKI is in place, and its config is \
