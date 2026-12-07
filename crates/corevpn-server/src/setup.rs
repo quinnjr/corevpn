@@ -735,8 +735,14 @@ fn openrc_service_environment(
         // (its own conf.d's, else the one OpenRC loads for it from the
         // server's; its places from its environment file alone, as its
         // script reads them)
+        // (an empty one there, sourced after the server's, empties it:
+        // the script's default, the main config, never the server's)
+        let own = corevpn_config::server::env_file_assignment(&confd.join(&name), "COREVPN_CONFIG")
+            .map(|v| v.filter(String::is_empty).map(|_| main_config.clone()))
+            .unwrap_or(None);
         let runs = match named(&confd.join(&name)) {
             Ok(Some(runs)) => runs,
+            Ok(None) if own.is_some() => main_config.clone(),
             Ok(None) => match &server_runs {
                 Some(runs) => runs.clone(),
                 None => continue,
@@ -2609,6 +2615,25 @@ mod tests {
             .is_err()
         );
         std::fs::remove_file(confd.join("corevpn-server.a")).unwrap();
+        // (an instance's own empty COREVPN_CONFIG: the main config, as
+        // OpenRC sources its conf.d after the server's, never the server's)
+        let alt = dir.path().join("alt.toml");
+        std::fs::write(&alt, "").unwrap();
+        std::fs::write(
+            confd.join("corevpn-server"),
+            format!("COREVPN_CONFIG={}\n", alt.display()),
+        )
+        .unwrap();
+        std::fs::write(initd.join("corevpn-server.office"), "").unwrap();
+        std::fs::write(confd.join("corevpn-server.office"), "COREVPN_CONFIG=\"\"\n").unwrap();
+        // (office runs the main config, its environment file alone)
+        assert_eq!(
+            files(&cm.join("config.toml")),
+            Some(vec![etc.join("environment")])
+        );
+        std::fs::write(confd.join("corevpn-server"), "").unwrap();
+        std::fs::remove_file(initd.join("corevpn-server.office")).unwrap();
+        std::fs::remove_file(confd.join("corevpn-server.office")).unwrap();
         // (a relative COREVPN_CONFIG from `/`, as openrc-run runs it)
         let site2 = etc.join("site2/config.toml");
         std::fs::write(

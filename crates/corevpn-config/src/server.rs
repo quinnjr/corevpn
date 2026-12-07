@@ -86,12 +86,18 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
 /// open for the next line, as setup reads it: a trailing backslash outside
 /// a comment, or a quote (under OpenRC a comment ending in a backslash
 /// carries nothing on)
+#[cfg(test)]
 fn text_leaves_open(text: &str, openrc: bool) -> bool {
-    text.lines()
-        .fold(None, |open, line| {
-            env_line_leaves_open(line.strip_suffix('\r').unwrap_or(line), open, openrc)
-        })
+    text.split_inclusive('\n')
+        .fold(None, |open, line| line_leaves_open(line, open, openrc))
         .is_some()
+}
+
+/// What `line` (with its line end, if any) leaves open for the next, given
+/// what the lines before left `open`: see [`env_line_leaves_open`]
+fn line_leaves_open(line: &str, open: Option<char>, openrc: bool) -> Option<char> {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    env_line_leaves_open(line.strip_suffix('\r').unwrap_or(line), open, openrc)
 }
 
 /// As [`env_file_value`], an empty value included (`VAR=`): systemd passes
@@ -120,9 +126,17 @@ pub fn env_file_assignment(file: &Path, var: &str) -> std::io::Result<Option<Str
     // is skipped, as the services' shell reads the file byte by byte; only
     // one that may set `var` is an error)
     let mut text = String::with_capacity(bytes.len());
+    // (what the lines so far leave open for the next, kept up to date line
+    // by line: never a rescan of them all, which a file of many such lines
+    // would make take hours)
+    let openrc = Path::new("/run/openrc").is_dir();
+    let mut open = None;
     for line in bytes.split_inclusive(|&b| b == b'\n') {
         match std::str::from_utf8(line) {
-            Ok(line) => text.push_str(line),
+            Ok(line) => {
+                text.push_str(line);
+                open = line_leaves_open(line, open, openrc);
+            }
             Err(_) => {
                 // (one assigning `var`, or continuing the line before,
                 // which may: a comment or another variable is skipped)
@@ -138,7 +152,7 @@ pub fn env_file_assignment(file: &Path, var: &str) -> std::io::Result<Option<Str
                 // (the lines before leave a value open, as setup reads them:
                 // a trailing backslash outside a comment, or a quote; a
                 // comment ending in one, under OpenRC, carries nothing on)
-                let continues = text_leaves_open(&text, Path::new("/run/openrc").is_dir());
+                let continues = open.is_some();
                 if assigns || continues {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -148,14 +162,14 @@ pub fn env_file_assignment(file: &Path, var: &str) -> std::io::Result<Option<Str
                         ),
                     ));
                 }
-                // (kept, with U+FFFD for its bytes: never a quote or a
-                // backslash, so what it leaves open for the next line,
-                // e.g. a trailing backslash, still counts)
+                // (kept, each invalid byte U+FFFD, its ASCII as it is:
+                // its quotes and backslashes still count, e.g. `PASS="caf<E9>`
+                // opening a quote the next line carries on)
                 text.push_str(&lossy);
+                open = line_leaves_open(&lossy, open, openrc);
             }
         }
     }
-    let openrc = Path::new("/run/openrc").is_dir();
     // (systemd may ignore an `export` line: which value the units get is
     // unclear, so the caller is told, never left to guess)
     if !openrc && exports(&text, var) {
@@ -317,6 +331,26 @@ fn a_comment_ending_in_a_backslash_carries_no_line_on_under_openrc() {
     assert!(text_leaves_open("A=x\\\n", true));
     assert!(text_leaves_open("A=\"x\n", true));
     assert!(!text_leaves_open("A=\"x\nB=y\"\n", true));
+}
+
+#[cfg(test)]
+#[test]
+fn many_lines_that_are_not_utf8_are_read_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("environment");
+    // (about half a million: read line by line, never each rescanning all)
+    std::fs::write(&file, b"\xff\n".repeat(500_000)).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(env_file_value(&file, "COREVPN_CA_KEY").unwrap(), None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    // (one opening a quote: the next line carried on, may set it)
+    std::fs::write(&file, b"PASS=\"caf\xe9\nCOREVPN_CA_KEY=/k\"\n").unwrap();
+    let read = env_file_value(&file, "COREVPN_CA_KEY");
+    assert!(!matches!(read, Ok(Some(ref v)) if v == "/k"), "{read:?}");
+    // (and another line that is not UTF-8 inside that quote: part of the
+    // value it carries on, which may be this one's, refused)
+    std::fs::write(&file, b"PASS=\"caf\xe9\nx\xff\n\"\n").unwrap();
+    assert!(env_file_value(&file, "COREVPN_CA_KEY").is_err());
 }
 
 #[cfg(test)]

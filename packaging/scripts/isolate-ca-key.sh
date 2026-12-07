@@ -1079,7 +1079,9 @@ server_user_of() {
             fi
             su_conf="/etc/conf.d/${su_script##*/}"
             su_config="$(env_value "${su_conf}" COREVPN_CONFIG)"
-            if [ -z "${su_config}" ]; then
+            # (its own, even empty, sourced after the server's: an empty
+            # one runs the main config, never the server's)
+            if [ -z "${su_config}" ] && ! env_assigns "${su_conf}" COREVPN_CONFIG; then
                 su_config="$(env_value /etc/conf.d/corevpn-server COREVPN_CONFIG)"
             fi
             if [ -n "${su_config}" ] && [ "${su_config}" -ef "$1" ]; then
@@ -1682,8 +1684,10 @@ restart_running() {
             # (else the server's conf.d's, which OpenRC loads for it too)
             # (one setup would refuse: which config it runs is unclear, so
             # it is left alone)
+            # (its own, even empty, sourced after the server's: an empty
+            # one runs the main config, never the server's)
             if ! conf="$(env_value "/etc/conf.d/${svc}" COREVPN_CONFIG)" \
-                || { [ -z "${conf}" ] \
+                || { [ -z "${conf}" ] && ! env_assigns "/etc/conf.d/${svc}" COREVPN_CONFIG \
                     && ! conf="$(env_value /etc/conf.d/corevpn-server COREVPN_CONFIG)"; }; then
                 warn "/etc/conf.d/${svc} or /etc/conf.d/corevpn-server is not plain" \
                      "NAME=value lines, so which config ${svc} runs is unclear: it was" \
@@ -2598,6 +2602,13 @@ isolate() {
     # (one in place already may be another user's, e.g. a recreated
     # corevpn-web's old uid)
     web_can_use "${new_key}" key
+}
+
+# env_assigns FILE VAR: whether FILE has a line assigning VAR, an empty
+# value included (env_value gives nothing for both; the plain lines
+# env_files_clear allows are each an assignment or a comment)
+env_assigns() {
+    [ -f "$1" ] && grep -Eq "^[[:space:]]*(export[[:space:]]+)?$2=" "$1"
 }
 
 # unit_env_clear UNIT ENV_FILE: whether loaded systemd UNIT sets the CA
