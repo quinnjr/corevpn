@@ -87,6 +87,24 @@ as_user() {
     su -s /bin/sh -c "${c}" "${u}" "$@" 9>&-
 }
 
+# as_server USER CMD [ARG...]: as as_user, but in group GROUP too, as the
+# services run their user (systemd's Group=corevpn, OpenRC's USER:corevpn),
+# where setpriv can; else as as_user, in that user's own groups only
+as_server() {
+    asv_uid="$(uid_of "$1")"
+    asv_gid="$(awk -F: -v g="${GROUP}" '$1 == g { print $3; exit }' /etc/group 2>/dev/null)"
+    if [ -n "${asv_uid}" ] && [ -n "${asv_gid}" ] && command -v setpriv >/dev/null 2>&1 \
+        && setpriv --reuid "${asv_uid}" --regid "${asv_gid}" --init-groups true \
+            >/dev/null 2>&1 9>&-; then
+        asv_c="$2"
+        shift 2
+        setpriv --reuid "${asv_uid}" --regid "${asv_gid}" --init-groups \
+            sh -c "${asv_c}" "$@" 9>&-
+    else
+        as_user "$@"
+    fi
+}
+
 # uid_of USER: USER's uid (USER itself if a number: BusyBox id takes only
 # a name)
 uid_of() {
@@ -603,7 +621,7 @@ tls_auth_off() {
 ta_key_malformed() {
     [ -f "$2/ta.key" ] && ! tls_auth_off "$1" \
         && [ "$(stat -L -c %s "$2/ta.key")" -le 65536 ] \
-        && as_user "$(server_user_of "$1")" 'timeout 10 cat -- "$0" </dev/null' "$2/ta.key" \
+        && as_server "$(server_user_of "$1")" 'timeout 10 cat -- "$0" </dev/null' "$2/ta.key" \
             2>/dev/null | od -An -v -tx1 | awk '
             # Every byte as two hex digits, so a NUL or any other byte is
             # data, never the end of a record (as in some awks)
@@ -708,7 +726,7 @@ ta_key_malformed() {
 ta_key_unreadable() {
     [ -e "$2/ta.key" ] && ! tls_auth_off "$1" \
         && as_user "$(server_user_of "$1")" true 2>/dev/null \
-        && ! as_user "$(server_user_of "$1")" 'test -r "$0"' "$2/ta.key"
+        && ! as_server "$(server_user_of "$1")" 'test -r "$0"' "$2/ta.key"
 }
 
 # server_user_of CONFIG: the user CONFIG's VPN server runs as (under
@@ -1148,6 +1166,7 @@ restarted_since() {
 }
 
 restart_running() {
+    main_restarted="" rr_instances=""
     if [ -d /run/systemd/system ]; then
         # (with --since-mark, not a unit restarted since the mark: one
         # restart per upgrade, never two)
@@ -1206,6 +1225,22 @@ restart_running() {
             if [ -z "${conf}" ]; then
                 conf=/etc/corevpn/config.toml
             fi
+            # (only a config this helper checks, and moved the key and list
+            # of: the main one or /etc/corevpn/NAME/config.toml; another
+            # may not start again, e.g. with a ta.key it cannot read)
+            case "${conf}" in
+                /etc/corevpn/config.toml | /etc/corevpn/*/config.toml) ;;
+                *)
+                    if rc-service "${svc}" status >/dev/null 2>&1 9>&-; then
+                        warn "${svc} runs ${conf}, which this helper does not handle" \
+                             "(only /etc/corevpn/config.toml and /etc/corevpn/NAME/config.toml):" \
+                             "its CA key was not moved out of its reach, and it was not" \
+                             "restarted; move it to /etc/corevpn/NAME/config.toml (and" \
+                             "COREVPN_CONFIG with it), run $0, then restart it"
+                    fi
+                    continue
+                    ;;
+            esac
             if [ -f "${HOLD}" ] && grep -qxF "$(unit_of "${conf}")" "${HOLD}"; then
                 continue
             fi
