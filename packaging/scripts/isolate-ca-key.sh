@@ -1151,7 +1151,9 @@ note_upgrade() {
         # (the program wherever installed, e.g. install.sh's /usr/local)
         if [ -z "${nu_own}" ] && [ ! -e "/run/corevpn-old-${nu_prog}" ] \
             && pgrep -f "(^|/)corevpn-server ${nu_sub}( |$)" >/dev/null 2>&1; then
-            : > "/run/corevpn-old-${nu_prog}"
+            # (when, in seconds since boot to the hundredth, as the new
+            # scripts compare a process's start)
+            cut -d' ' -f1 /proc/uptime > "/run/corevpn-old-${nu_prog}"
         fi
     done
 }
@@ -1270,6 +1272,15 @@ restart_running() {
         # with it: never a second time)
         rr_main=""
         note_upgrade
+        # (the web UIs running now: a server restart that fails stops
+        # those that need it first, and starts them again only on
+        # success; started again below if so)
+        rr_webs=""
+        for rr_script in /etc/init.d/corevpn-web /etc/init.d/corevpn-web.*; do
+            if [ -e "${rr_script}" ] && rc_running "${rr_script##*/}"; then
+                rr_webs="${rr_webs} ${rr_script##*/}"
+            fi
+        done
         # (a held one left running, as an older script started it, names
         # its process in its new pidfile: never taken for another service's)
         if [ -f "${HOLD}" ] && grep -qxF corevpn-server.service "${HOLD}"; then
@@ -1319,8 +1330,21 @@ restart_running() {
             # (only a config this helper checks, and moved the key and list
             # of: the main one or /etc/corevpn/NAME/config.toml; another
             # may not start again, e.g. with a ta.key it cannot read)
+            # (one level down only, as the full run checks them: `*` in a
+            # case pattern matches a slash too)
+            conf="$(norm "${conf}")"
+            rr_handled=""
             case "${conf}" in
-                /etc/corevpn/config.toml | /etc/corevpn/*/config.toml) ;;
+                /etc/corevpn/config.toml) rr_handled=1 ;;
+                /etc/corevpn/*/config.toml)
+                    case "${conf#/etc/corevpn/}" in
+                        */*/*) ;;
+                        *) rr_handled=1 ;;
+                    esac
+                    ;;
+            esac
+            case "${rr_handled}" in
+                1) ;;
                 *)
                     if rc_running "${svc}"; then
                         warn "${svc} runs ${conf}, which this helper does not handle" \
@@ -1362,6 +1386,13 @@ restart_running() {
                 continue
             fi
             rc-service --ifstarted "${script##*/}" restart >/dev/null 2>&1 9>&- || true
+        done
+        for rr_web in ${rr_webs}; do
+            if ! rc_running "${rr_web}" \
+                && ! rc-service "${rr_web}" start >/dev/null 2>&1 9>&-; then
+                warn "${rr_web} was running and is stopped now (a VPN server it needs" \
+                     "could not be restarted): start it once that server runs"
+            fi
         done
     fi
     # (a web UI the run before left stopped for this: started now, once)

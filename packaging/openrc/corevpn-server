@@ -105,6 +105,19 @@ start_pre() {
                 . "${conf_file}"
             fi
             eval "printf '%s' \"\${${var}:-}\"")"
+            # (the web UI's conf.d must agree, or it records revocations
+            # where this server never looks: refused, as setup and the
+            # upgrade refuse it)
+            other="$(unset "${var}"
+                if [ -f /etc/conf.d/corevpn-web ]; then
+                    . /etc/conf.d/corevpn-web
+                fi
+                eval "printf '%s' \"\${${var}:-}\"")"
+            if [ "${value}" != "${other}" ]; then
+                eerror "/etc/conf.d/corevpn-server and /etc/conf.d/corevpn-web set ${var}"
+                eerror "differently: make them the same (or set it in ${env_file})"
+                return 1
+            fi
         fi
         # (the inherited value, from the server's conf.d, is not this
         # instance's)
@@ -183,7 +196,9 @@ upgrade_note() {
     un_note="/run/corevpn-old-${RC_SVCNAME%%.*}"
     if [ -f "${un_legacy}" ] && [ ! -L "${un_legacy}" ] \
         && [ "$(stat -c %u "${un_legacy}" 2>/dev/null)" = 0 ] && [ ! -e "${un_note}" ]; then
-        : > "${un_note}"
+        # (when, in seconds since boot to the hundredth, as before_upgrade
+        # compares a process's start)
+        cut -d' ' -f1 /proc/uptime > "${un_note}"
     fi
     if [ -f "${un_note}" ]; then
         printf '%s' "${un_note}"
@@ -194,10 +209,9 @@ upgrade_note() {
 # the clock rate, read once for before_upgrade's calls in one scan
 upgrade_times() {
     bu_note="$(upgrade_note)"
-    bu_noted="" bu_boot="" bu_hz=""
+    bu_noted="" bu_hz=""
     if [ -n "${bu_note}" ]; then
-        bu_noted="$(stat -c %Y "${bu_note}" 2>/dev/null)"
-        bu_boot="$(awk '$1 == "btime" { print $2 }' /proc/stat 2>/dev/null)"
+        bu_noted="$(head -c 32 "${bu_note}" 2>/dev/null)"
         bu_hz="$(getconf CLK_TCK 2>/dev/null)"
     fi
 }
@@ -210,11 +224,15 @@ before_upgrade() {
         return 1
     fi
     bu_at="$(started_at "$1")"
-    # (both times whole seconds, rounded down: one started in the note's
-    # second, or the one before, e.g. restarted just after the upgrade
-    # made it, counts as after it)
-    if [ -n "${bu_at}" ] && [ -n "${bu_noted}" ] && [ -n "${bu_boot}" ] && [ -n "${bu_hz}" ] \
-        && [ $((bu_boot + bu_at / bu_hz + 1)) -ge "${bu_noted}" ]; then
+    # (both in seconds since boot, to the hundredth or the clock tick:
+    # one started after the note, e.g. restarted just after the upgrade
+    # made it, is no older script's)
+    case "${bu_noted}" in
+        "" | *[!0-9.]*) return 0 ;;
+    esac
+    if [ -n "${bu_at}" ] && [ -n "${bu_hz}" ] \
+        && awk -v at="${bu_at}" -v hz="${bu_hz}" -v noted="${bu_noted}" \
+            'BEGIN { exit !(at / hz > noted) }'; then
         return 1
     fi
     return 0
@@ -266,10 +284,18 @@ own_pidfile() {
     # shellcheck disable=SC2086
     # (split as OpenRC runs command_args, through eval: quotes removed,
     # never a glob expanded)
-    op_want="$(set -f; eval "set -- ${command_args}"; printf '%s\n' "${command}" "$@")"
+    # (one that does not parse, e.g. an unbalanced quote in conf.d's
+    # arguments: refused, never matching every process with no command
+    # line, as kernel threads have)
+    if ! op_want="$(set -f; eval "set -- ${command_args}" && printf '%s\n' "${command}" "$@")" \
+        || [ -z "${op_want}" ]; then
+        eerror "${RC_SVCNAME}: its arguments (${command_args}) do not parse: fix conf.d"
+        return 2
+    fi
     # (and, for a process an older script started, its command line,
     # which had none of conf.d's later additions)
-    op_old="$(set -f; eval "set -- ${command_args_old}"; printf '%s\n' "${command}" "$@")"
+    op_old="$(set -f; eval "set -- ${command_args_old}" && printf '%s\n' "${command}" "$@")" \
+        || op_old="${op_want}"
     op_args() {
         { tr '\0' '\n' < "/proc/$1/cmdline"; } 2>/dev/null
     }
