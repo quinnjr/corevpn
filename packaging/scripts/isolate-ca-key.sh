@@ -1601,9 +1601,18 @@ restart_running() {
         # (a file the services source that setup and this helper refuse:
         # nothing was checked or changed, so nothing is restarted, whatever
         # the hold list says, e.g. one from an earlier run)
-        if ! openrc_files_clear; then
+        # (each server held, as a run refusing them holds it, its pidfile
+        # claimed; a web UI paused for this started again)
+        if ! env_files_clear; then
             warn "no CoreVPN service was restarted: fix the files named above," \
                  "run $0, then restart the services"
+            note_upgrade
+            for rr_script in /etc/init.d/corevpn-server /etc/init.d/corevpn-server.*; do
+                if [ -e "${rr_script}" ]; then
+                    rc-service "${rr_script##*/}" claim >/dev/null 2>&1 9>&- || true
+                fi
+            done
+            start_paused_web
             return 0
         fi
         # (restarting the main server restarts the web UI, which needs it,
@@ -2544,41 +2553,75 @@ isolate() {
     web_can_use "${new_key}" key
 }
 
-# (the service controls need neither root below: one failing to be made
-# must not keep a held server masked, or the web UI on its old unit)
-# Under OpenRC, whether every file the services source is in the plain
-# form setup reads (see env_value), giving the values it reads as the
-# services do: else each is named, by its line's number, never its text,
-# which may hold a secret, and nothing is done, as setup refuses it
-openrc_files_clear() {
-    if [ ! -d /run/openrc ]; then
-        return 0
+# Whether every environment file a CoreVPN service reads is one setup
+# reads as the services do: the one beside each config (its CA key and
+# revocation list kept as written, e.g. text after a closing quote, or
+# under systemd on an `export` line, which it may ignore), and under
+# OpenRC, which sources them, each service's conf.d file too, each in the
+# plain form (see env_value). Else each is named, by its line's number,
+# never its text, which may hold a secret, and nothing is done, as setup
+# refuses it: never a place read as unset that the services read otherwise
+env_files_clear() {
+    efc_status=0
+    efc_soh="$(printf '\001')"
+    efc_files=""
+    for efc_config in /etc/corevpn/config.toml /etc/corevpn/*/config.toml; do
+        if [ -f "${efc_config}" ]; then
+            efc_files="${efc_files}$(dirname "${efc_config}")/environment
+"
+        fi
+    done
+    efc_vars="COREVPN_CA_KEY COREVPN_REVOCATION_LIST"
+    if [ -d /run/openrc ]; then
+        efc_vars="${efc_vars} COREVPN_USER COREVPN_CONFIG"
+        # (only those OpenRC runs: a service's own, never a backup beside it)
+        for efc_script in /etc/init.d/corevpn-server /etc/init.d/corevpn-server.* \
+            /etc/init.d/corevpn-web /etc/init.d/corevpn-web.*; do
+            if [ -e "${efc_script}" ]; then
+                efc_files="${efc_files}/etc/conf.d/${efc_script##*/}
+"
+            fi
+        done
     fi
-    ofc_status=0
-    ofc_soh="$(printf '\001')"
-    for ofc_file in /etc/corevpn/environment /etc/corevpn/*/environment \
-        /etc/conf.d/corevpn-server /etc/conf.d/corevpn-web /etc/conf.d/corevpn-server.*; do
-        if [ ! -f "${ofc_file}" ]; then
+    efc_ifs="${IFS}"
+    IFS='
+'
+    for efc_file in ${efc_files}; do
+        IFS="${efc_ifs}"
+        if [ ! -f "${efc_file}" ]; then
             continue
         fi
-        for ofc_var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST COREVPN_USER COREVPN_CONFIG; do
-            ofc_v="$(env_value "${ofc_file}" "${ofc_var}" mark)"
-            case "${ofc_v}" in
-                "${ofc_soh}"*)
-                    ofc_v="${ofc_v#?}"
-                    warn "${ofc_file} (line ${ofc_v%%"${ofc_soh}"*}) is not a plain" \
-                         "NAME=value line, or sets ${ofc_var} in a way the services read" \
-                         "otherwise (e.g. a command, or text after a closing quote): nothing" \
-                         "was changed; write plain NAME=value lines there and run $0 again"
-                    ofc_status=1
+        for efc_var in ${efc_vars}; do
+            efc_v="$(env_value "${efc_file}" "${efc_var}" mark)"
+            case "${efc_v}" in
+                "${efc_soh}"*)
+                    efc_v="${efc_v#?}"
+                    warn "${efc_file} (line ${efc_v%%"${efc_soh}"*}) sets ${efc_var} in a" \
+                         "way the services read otherwise (e.g. text after a closing" \
+                         "quote), or under OpenRC is not a plain NAME=value line (e.g. a" \
+                         "command): nothing was changed; write plain NAME=value lines" \
+                         "there and run $0 again"
+                    efc_status=1
                     break
                     ;;
             esac
+            if [ ! -d /run/openrc ] \
+                && grep -Eq "^[[:space:]]*export[[:space:]]+${efc_var}[[:space:]]*=" \
+                    "${efc_file}"; then
+                warn "${efc_file} sets ${efc_var} on an \`export\` line, which systemd" \
+                     "may ignore: nothing was changed; remove \`export\` there and run" \
+                     "$0 again"
+                efc_status=1
+                break
+            fi
         done
     done
-    return "${ofc_status}"
+    IFS="${efc_ifs}"
+    return "${efc_status}"
 }
 
+# (the service controls need neither root below: one failing to be made
+# must not keep a held server masked, or the web UI on its old unit)
 case "${1:-}" in
     --restart-running) restart_running "${2:-}"; exit 0 ;;
     --mark-restart) mark_restart; exit 0 ;;
@@ -2590,7 +2633,7 @@ esac
 
 # (nothing is changed, and no server restarted after this, none having
 # been checked)
-if ! openrc_files_clear; then
+if ! env_files_clear; then
     rm -f "${HOLD}"
     printf '%s\n' corevpn-server.service >> "${HOLD}"
     for config in /etc/corevpn/*/config.toml; do
