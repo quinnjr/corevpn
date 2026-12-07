@@ -395,9 +395,13 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
             ),
             // (the server makes its own ta.key readable by the group as it
             // starts, maybe just after this: issuing is checked again then)
-            Err(e) => warn!(
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => warn!(
                 "Cannot read {} yet: {e}. The VPN server shares it with the corevpn group \
                  as it starts; until this user can read it, client configs cannot be issued",
+                config.ta_key_path().display()
+            ),
+            Err(e) => error!(
+                "Cannot read {}: {e}. No client config can be issued until it can be read",
                 config.ta_key_path().display()
             ),
         }

@@ -39,6 +39,9 @@ STAGE_ROOT=/var/lib
 # `--restart-running` leaves them running, as they would not start again
 # until it is fixed)
 HOLD=/run/corevpn-hold-servers
+# the web UI a run left stopped for --restart-running to start (see
+# resume_web)
+WEB_PAUSED_MARK=/run/corevpn-web-paused
 SERVER_USER=corevpn
 WEB_USER=corevpn-web
 GROUP=corevpn
@@ -810,7 +813,7 @@ pause_web() {
             web_paused=openrc
         fi
     fi
-    trap resume_web EXIT
+    trap 'resume_web done' EXIT
     # (dash and BusyBox sh skip the EXIT trap on a signal: an interrupted
     # upgrade must not leave the web UI stopped)
     trap on_signal INT TERM HUP
@@ -892,6 +895,16 @@ interrupted() {
 }
 
 resume_web() {
+    # (a run done, whose caller restarts the servers next, with
+    # COREVPN_WEB_RESTART_NEXT=1: the web UI is left for --restart-running
+    # to start once the servers have restarted, never started and then
+    # restarted again with the server it is bound to)
+    if [ "${1:-}" = done ] && [ "${COREVPN_WEB_RESTART_NEXT:-}" = 1 ] \
+        && [ -n "${web_paused:-}" ] \
+        && printf '%s\n' "${web_paused}" > "${WEB_PAUSED_MARK}" 2>/dev/null; then
+        web_paused=""
+        return 0
+    fi
     case "${web_paused:-}" in
         # (with the unit a package upgrade just installed, which runs it as
         # the user that can read the moved CA key: the package scripts
@@ -945,7 +958,22 @@ unhold() {
 # suspended), for `--restart-running --since-mark` to skip a unit an older
 # package's scriptlet already restarted since
 mark_restart() {
-    date -u +%s%6N > /run/corevpn-restart-mark 2>/dev/null || true
+    mr_now="$(date -u +%s%6N 2>/dev/null)"
+    case "${mr_now}" in
+        # (a date without %N: to the second, compared as such below)
+        "" | *[!0-9]*) mr_now="$(date -u +%s)000000" ;;
+    esac
+    printf '%s\n' "${mr_now}" > /run/corevpn-restart-mark 2>/dev/null || true
+}
+
+# start_paused_web: starts the web UI a run done with
+# COREVPN_WEB_RESTART_NEXT=1 left stopped (see resume_web)
+start_paused_web() {
+    [ -f "${WEB_PAUSED_MARK}" ] || return 0
+    spw_kind="$(cat "${WEB_PAUSED_MARK}" 2>/dev/null)"
+    rm -f "${WEB_PAUSED_MARK}"
+    web_paused="${spw_kind}"
+    resume_web
 }
 
 # restarted_since UNIT: whether UNIT (re)started after the mark, or is
@@ -1025,6 +1053,8 @@ restart_running() {
             rc-service --ifstarted corevpn-web restart >/dev/null 2>&1 9>&- || true
         fi
     fi
+    # (a web UI the run before left stopped for this: started now, once)
+    start_paused_web
 }
 
 # web_can_use PATH key|list: warns unless the web UI's user, which issues

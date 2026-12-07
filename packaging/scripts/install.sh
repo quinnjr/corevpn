@@ -160,7 +160,12 @@ fi
 # the VPN server's reach, for the main config and each instance (moves a
 # key from an older install; idempotent). Run once the units and scripts
 # above are in place, so a web UI it pauses comes back with the new one.
-"${PREFIX}/lib/corevpn/isolate-ca-key" || true
+if [[ "${INSTALL_SYSTEMD}" == "true" || "${INSTALL_OPENRC}" == "true" ]]; then
+    # (a web UI it pauses is started after the servers restart below, once)
+    COREVPN_WEB_RESTART_NEXT=1 "${PREFIX}/lib/corevpn/isolate-ca-key" || true
+else
+    "${PREFIX}/lib/corevpn/isolate-ca-key" || true
+fi
 if [[ "${INSTALL_SYSTEMD}" == "true" || "${INSTALL_OPENRC}" == "true" ]]; then
     # Running services restart with the new units or scripts: the web UI as
     # its own user (it alone reads the moved CA key), the servers to follow

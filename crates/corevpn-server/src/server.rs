@@ -589,7 +589,10 @@ impl VpnServer {
     /// every client it issues with it.
     ///
     /// Deliberate, also on upgrade: a root-only ta.key from an older install
-    /// stops the server (isolate-ca-key warns with the commands to fix it)
+    /// stops a server that starts as its own user, as the packaged units do
+    /// (isolate-ca-key warns with the commands to fix it); one started as
+    /// root, as in a container, reads it before dropping privileges, and
+    /// the web UI then needs read access of its own
     /// rather than have it run without the tls-auth its clients use. The
     /// upgrade never chowns it as root: the server's user could have put a
     /// hard link to any root file at that name.

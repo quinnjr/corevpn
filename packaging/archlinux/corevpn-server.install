@@ -4,7 +4,9 @@ isolate_ca_key() {
     # Keep the CA private key where only the web UI's user can open it, out of
     # the VPN server's reach, for the main config and each instance (moves a
     # key from an older install; idempotent)
-    /usr/lib/corevpn/isolate-ca-key || true
+    # (after an upgrade, which restarts the servers next, a web UI it
+    # pauses is started after them, once)
+    COREVPN_WEB_RESTART_NEXT="${1:-}" /usr/lib/corevpn/isolate-ca-key || true
 }
 
 post_install() {
@@ -52,7 +54,7 @@ post_upgrade() {
     # release), before the services restart
     systemd-sysusers
     systemd-tmpfiles --create
-    isolate_ca_key
+    isolate_ca_key 1
 
     # Restart running services, the instances too: the servers follow the
     # revocation list to its new place, the web UI runs as its own user
