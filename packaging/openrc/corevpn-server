@@ -11,9 +11,11 @@ command_args="run --config ${COREVPN_CONFIG:-/etc/corevpn/config.toml}"
 command_user="${COREVPN_USER:-corevpn}:corevpn"
 command_background=true
 
-pidfile="/run/corevpn/corevpn-server.pid"
-output_log="/var/log/corevpn/server.log"
-error_log="/var/log/corevpn/server.err"
+# (one each for an instance, corevpn-server.NAME, a link to this script:
+# never another's process to stop)
+pidfile="/run/corevpn/${RC_SVCNAME}.pid"
+output_log="/var/log/corevpn/server${RC_SVCNAME#corevpn-server}.log"
+error_log="/var/log/corevpn/server${RC_SVCNAME#corevpn-server}.err"
 
 # Additional options
 extra_started_commands="reload"

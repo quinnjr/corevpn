@@ -12,9 +12,11 @@ command_user="corevpn-web:corevpn"
 command_background=true
 
 # Its own directories, writable by its user
-pidfile="/run/corevpn-web/corevpn-web.pid"
-output_log="/var/log/corevpn-web/web.log"
-error_log="/var/log/corevpn-web/web.err"
+# (one each for a copy, corevpn-web.NAME, a link to this script: never
+# another's process to stop)
+pidfile="/run/corevpn-web/${RC_SVCNAME}.pid"
+output_log="/var/log/corevpn-web/web${RC_SVCNAME#corevpn-web}.log"
+error_log="/var/log/corevpn-web/web${RC_SVCNAME#corevpn-web}.err"
 
 # Additional options
 extra_started_commands="reload"
@@ -102,8 +104,10 @@ reload() {
 }
 
 stop_pre() {
-    # A web UI started before the upgrade that moved the pidfile
-    if [ ! -f "${pidfile}" ] && [ -f /run/corevpn/corevpn-web.pid ]; then
+    # A web UI started before the upgrade that moved the pidfile (the
+    # main one's only: a copy's is never the main one's)
+    if [ "${RC_SVCNAME}" = corevpn-web ] && [ ! -f "${pidfile}" ] \
+        && [ -f /run/corevpn/corevpn-web.pid ]; then
         pidfile=/run/corevpn/corevpn-web.pid
     fi
     return 0

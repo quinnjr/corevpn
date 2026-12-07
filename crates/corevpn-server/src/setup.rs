@@ -111,24 +111,25 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
         }
         let mut lists = Vec::new();
         // (a relative value from its data directory, as the services take it)
+        // (one that cannot be told is refused: it may be the key's place)
         let data_dir = ServerConfig::data_dir_and_ca_key_of(config)
-            .ok()
-            .flatten()
-            .map(|(dir, _)| dir);
+            .map_err(anyhow::Error::msg)?
+            .map_or_else(
+                || ServerConfig::default_config("").server.data_dir,
+                |(dir, _)| dir,
+            );
+        // (each file's: the server and web UI may take it from different
+        // ones)
         for file in &env_files {
-            if let Ok(Some(list)) =
-                corevpn_config::server::env_file_value(file, "COREVPN_REVOCATION_LIST")
+            if let Some((_, list)) =
+                service_env_value(std::slice::from_ref(file), "COREVPN_REVOCATION_LIST")?
             {
                 if !list.is_empty() {
-                    let list = PathBuf::from(list);
-                    lists.push(match &data_dir {
-                        Some(dir) => dir.join(list),
-                        None => list,
-                    });
+                    lists.push(data_dir.join(list));
                 }
             }
         }
-        lists.extend(ServerConfig::revocation_list_of(config));
+        lists.extend(ServerConfig::revocation_list_of(config).map_err(anyhow::Error::msg)?);
         for list in lists {
             if is_key(&list) || is_key(&list.with_extension("json.lock")) {
                 anyhow::bail!(
@@ -1063,6 +1064,16 @@ mod tests {
         )
         .unwrap();
         assert!(check_key_is_no_other_file(dir.path(), &lab_data.join("lab.json")).is_err());
+        // (one that cannot be told, e.g. a quoted value with text after it:
+        // refused, as it may be the key's place)
+        std::fs::write(
+            lab.join("environment"),
+            "COREVPN_REVOCATION_LIST=\"lab.json\" # lab\n",
+        )
+        .unwrap();
+        if !std::path::Path::new("/run/openrc").is_dir() {
+            assert!(check_key_is_no_other_file(dir.path(), &dir.path().join("ca.key")).is_err());
+        }
     }
 
     #[test]

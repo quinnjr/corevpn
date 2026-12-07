@@ -1161,12 +1161,15 @@ restart_running() {
             rc-service --ifstarted corevpn-web restart >/dev/null 2>&1 9>&- || true
         fi
         # (each web UI copy, corevpn-web.NAME, for an instance's config,
-        # too: with the new script, as its own user)
-        for script in /etc/init.d/corevpn-web.*; do
-            if [ -e "${script}" ]; then
-                rc-service --ifstarted "${script##*/}" restart >/dev/null 2>&1 9>&- || true
-            fi
-        done
+        # too: with the new script, as its own user; like the main one,
+        # restarted already with the main server it needs)
+        if [ -z "${rr_main}" ]; then
+            for script in /etc/init.d/corevpn-web.*; do
+                if [ -e "${script}" ]; then
+                    rc-service --ifstarted "${script##*/}" restart >/dev/null 2>&1 9>&- || true
+                fi
+            done
+        fi
         # Instances (corevpn-server.NAME, linked to the server's script, its
         # config named by COREVPN_CONFIG in its conf.d file), whose key and
         # list this run moved like the main config's: restarted to follow

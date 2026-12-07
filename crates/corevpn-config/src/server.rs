@@ -2008,10 +2008,31 @@ impl ServerConfig {
 
     /// The revocation list the config file at `path` names (its
     /// `security.revocation_list`, resolved against its data directory, or
-    /// the default there), or `None` if it is missing, blank or unreadable
-    pub fn revocation_list_of(path: &Path) -> Option<PathBuf> {
-        let content = std::fs::read_to_string(path).ok()?;
-        let value = toml::from_str::<toml::Value>(&content).ok()?;
+    /// the default there), or `None` if it is missing or blank; an
+    /// unreadable or invalid one is an error (it may name any place)
+    pub fn revocation_list_of(path: &Path) -> std::result::Result<Option<PathBuf>, String> {
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "Cannot read {}, which may name a revocation list: run setup as a \
+                     user that can (e.g. root) ({e})",
+                    path.display()
+                ));
+            }
+        };
+        let value = match toml::from_str::<toml::Value>(&content) {
+            Ok(value) => value,
+            Err(_) if is_blank_config(&content) => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "{} is not valid TOML ({e}), and may name a revocation list: fix it, \
+                     then run setup again",
+                    path.display()
+                ));
+            }
+        };
         let data_dir = value
             .get("server")
             .and_then(|s| s.get("data_dir"))
@@ -2023,7 +2044,7 @@ impl ServerConfig {
             .and_then(|l| l.as_str())
             .filter(|l| !l.is_empty())
             .unwrap_or("revoked-clients.json");
-        Some(data_dir.join(list))
+        Ok(Some(data_dir.join(list)))
     }
 
     /// Get DH parameters path (for compatibility)
