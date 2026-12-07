@@ -58,6 +58,31 @@ fn check_list_dir(list: &Path, data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The name setup stages the config at `config` under (beside the file a
+/// linked config leads to)
+fn staged_config_of(config: &Path) -> PathBuf {
+    let config = std::fs::canonicalize(config).unwrap_or_else(|_| config.to_path_buf());
+    let mut name = config.file_name().unwrap_or_default().to_os_string();
+    name.push(".corevpn-new");
+    config.with_file_name(name)
+}
+
+/// Refuses to run while a staged config an interrupted setup left is
+/// there: it may hold the config for a PKI already put in place
+fn check_no_staged_config(config: &Path) -> Result<()> {
+    let staged = staged_config_of(config);
+    if staged.exists() {
+        anyhow::bail!(
+            "{} is left from an interrupted setup. If that setup replaced the PKI \
+             (ca.crt changed since), it is the config for it: move it over {}. \
+             Otherwise delete it. Then run setup again",
+            staged.display(),
+            config.display()
+        );
+    }
+    Ok(())
+}
+
 /// Writes `config` to `staged`, as the config at `existing` will be (see
 /// `ServerConfig::write_staged`), with the corevpn group if there is one
 fn stage_config(config: &ServerConfig, existing: &Path, staged: &Path) -> Result<()> {
@@ -311,6 +336,7 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     // Where the new PKI's CA key and revocation list go, decided (or
     // refused) before any question is asked
     let locations = new_pki_locations(Path::new("/etc/corevpn"), data_dir)?;
+    check_no_staged_config(Path::new("/etc/corevpn/config.toml"))?;
 
     let theme = ColorfulTheme::default();
 
@@ -499,12 +525,8 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     // (beside the file a linked config leads to, which it replaces; with
     // the old one's owner and mode, e.g. the packages' root:corevpn 0640,
     // never root's umask: it may hold the OAuth client secret)
+    let staged_config = staged_config_of(&config_path);
     let config_path = std::fs::canonicalize(&config_path).unwrap_or(config_path);
-    let staged_config = {
-        let mut name = config_path.file_name().unwrap_or_default().to_os_string();
-        name.push(".corevpn-new");
-        config_path.with_file_name(name)
-    };
     stage_config(&config, &config_path, &staged_config).context("Failed to save configuration")?;
 
     print!("  Generating PKI (certificates)... ");
@@ -877,6 +899,16 @@ mod tests {
         // (the data directory by another spelling, made by setup)
         let cwd = std::env::current_dir().unwrap();
         assert!(check_list_dir(&cwd.join("rel-data/list.json"), Path::new("rel-data")).is_ok());
+    }
+
+    #[test]
+    fn a_staged_config_left_behind_stops_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "").unwrap();
+        assert!(check_no_staged_config(&config).is_ok());
+        std::fs::write(dir.path().join("config.toml.corevpn-new"), "").unwrap();
+        assert!(check_no_staged_config(&config).is_err());
     }
 
     #[cfg(unix)]

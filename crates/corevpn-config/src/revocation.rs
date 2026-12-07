@@ -167,6 +167,18 @@ impl RevocationList {
                 .unwrap_or(false);
             let mode = if group { 0o660 } else { 0o600 };
             let _ = lock.set_permissions(std::fs::Permissions::from_mode(mode));
+            // (an existing lock another user owns, e.g. the VPN server's from
+            // an older install whose web UI ran as it, goes to the
+            // directory's owner, so that user can no longer hold it; only
+            // root can, and only a file with no other name, never a link
+            // to another file planted here)
+            use std::os::unix::fs::MetadataExt as _;
+            if let (Ok(now), Ok(owner)) = (lock.metadata(), std::fs::metadata(dir))
+                && now.nlink() == 1
+                && (now.uid(), now.gid()) != (owner.uid(), owner.gid())
+            {
+                let _ = std::os::unix::fs::fchown(&lock, Some(owner.uid()), Some(owner.gid()));
+            }
         }
         // Bounded wait: a stuck holder (e.g. a stale NFS lock) must not hang
         // every config download and revocation forever
@@ -317,11 +329,19 @@ fn share_like_existing(file: &std::fs::File, path: &Path) -> std::io::Result<()>
         .map_or(0o644, |m| (m.mode() & 0o755) | 0o444);
     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
 
-    let owner = existing.or_else(|| {
-        path.parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .and_then(|d| std::fs::metadata(d).ok())
-    });
+    // (the directory's owner, the user that manages the list, before the
+    // old file's: a list an older install's other user wrote moves to it)
+    let owner = path
+        .parent()
+        .map(|d| {
+            if d.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                d
+            }
+        })
+        .and_then(|d| std::fs::metadata(d).ok())
+        .or(existing);
     if let Some(owner) = owner {
         // Only root can give a file away; for anyone else this is a no-op
         // (the file is already theirs) or not permitted, which is fine.

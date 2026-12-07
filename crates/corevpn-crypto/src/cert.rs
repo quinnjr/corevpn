@@ -110,17 +110,19 @@ impl CertificateAuthority {
 
         let issuer = Issuer::from_ca_cert_pem(cert_pem, key).map_err(cert_err)?;
 
+        // (only the one certificate checked against the key, re-encoded:
+        // never other blocks or text the file holds, e.g. another CA a
+        // writer of ca.crt appended, which client configs would trust)
+        let cert_pem = pem::encode(&pem::Pem::new("CERTIFICATE", der.contents()));
+
         Certificate {
-            cert_pem: cert_pem.to_string(),
+            cert_pem: cert_pem.clone(),
             key_pem: String::new(),
-            ca_pem: cert_pem.to_string(),
+            ca_pem: cert_pem.clone(),
         }
         .validate_expiration()?;
 
-        Ok(Self {
-            issuer,
-            cert_pem: cert_pem.to_string(),
-        })
+        Ok(Self { issuer, cert_pem })
     }
 
     /// Get CA certificate in PEM format
@@ -633,6 +635,31 @@ pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ca_file_carries_only_its_own_certificate() {
+        let ca = CertificateAuthority::new("CoreVPN CA", "CoreVPN", 365).unwrap();
+        let other = CertificateAuthority::new("Other CA", "Other", 365).unwrap();
+        // (another CA appended, and text around it)
+        let text = format!(
+            "{}{}trailing\n",
+            ca.certificate_pem(),
+            other.certificate_pem()
+        );
+        let loaded = CertificateAuthority::from_pem(&text, &ca.private_key_pem()).unwrap();
+        assert_eq!(
+            loaded
+                .certificate_pem()
+                .matches("BEGIN CERTIFICATE")
+                .count(),
+            1
+        );
+        assert_eq!(
+            pem::parse(loaded.certificate_pem()).unwrap().contents(),
+            pem::parse(ca.certificate_pem()).unwrap().contents()
+        );
+        assert!(!loaded.certificate_pem().contains("trailing"));
+    }
 
     #[test]
     fn certificates_are_valid_for_hosts_with_lagging_clocks() {
