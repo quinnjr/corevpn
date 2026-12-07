@@ -12,6 +12,14 @@ chmod 750 /var/lib/corevpn
 /usr/lib/corevpn/isolate-ca-key || true
 
 # (corevpn-server-openrc's post-upgrade restarts running services, once
-# their new init scripts are in place)
+# their new init scripts are in place; without it, e.g. in a container or
+# under another supervisor, nothing here can restart them)
+if [ ! -x /etc/init.d/corevpn-server ]; then
+    echo "If CoreVPN is running, restart its server(s) and web UI now: the CA key"
+    echo "and revocation list may have moved, and a running server would keep"
+    echo "watching the list's old place. The web UI must now run as corevpn-web"
+    echo "(group corevpn): only that user can read the moved CA key and write"
+    echo "the revocation list"
+fi
 
 exit 0

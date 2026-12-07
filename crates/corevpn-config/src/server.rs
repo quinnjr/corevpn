@@ -1606,8 +1606,11 @@ impl ServerConfig {
     /// `security.tls_auth = false`), restart the web UI after the server.
     pub fn client_ta_key(&self) -> std::io::Result<Option<String>> {
         let path = self.ta_key_path();
-        let key = self.client_ta_key_now()?;
+        // (read while holding the lock: a request that read none, e.g.
+        // while setup rewrote ta.key in place, never records it after
+        // another read the key)
         let mut seen = ta_keys_seen().lock().unwrap_or_else(|e| e.into_inner());
+        let key = self.client_ta_key_now()?;
         if key.is_some() {
             // (a key that appeared after this process found none: a VPN
             // server started meanwhile runs without it until restarted, and

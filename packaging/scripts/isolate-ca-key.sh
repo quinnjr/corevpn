@@ -1127,6 +1127,28 @@ restart_running() {
         if [ -z "${rr_main}" ]; then
             rc-service --ifstarted corevpn-web restart >/dev/null 2>&1 9>&- || true
         fi
+        # Instances (corevpn-server.NAME, linked to the server's script, its
+        # config named by COREVPN_CONFIG in its conf.d file), whose key and
+        # list this run moved like the main config's: restarted to follow
+        # them, unless held (as the unit systemd would run it as)
+        for script in /etc/init.d/corevpn-server.*; do
+            if [ ! -e "${script}" ]; then
+                continue
+            fi
+            svc="${script##*/}"
+            conf="$(env_value "/etc/conf.d/${svc}" COREVPN_CONFIG)"
+            if [ -z "${conf}" ]; then
+                conf=/etc/corevpn/config.toml
+            fi
+            if [ -f "${HOLD}" ] && grep -qxF "$(unit_of "${conf}")" "${HOLD}"; then
+                continue
+            fi
+            if rc-service "${svc}" status >/dev/null 2>&1 9>&- \
+                && ! rc-service "${svc}" restart >/dev/null 2>&1 9>&-; then
+                warn "could not restart ${svc}: restart it, or it keeps watching" \
+                     "its revocation list's old place"
+            fi
+        done
     fi
     # (a web UI the run before left stopped for this: started now, once)
     start_paused_web
