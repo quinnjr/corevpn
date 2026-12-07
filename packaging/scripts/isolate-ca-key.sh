@@ -469,7 +469,7 @@ env_value() {
                         # shell syntax joined, e.g. `"x";`, as setup refuses
                         # them too)
                         if ((q == "\"" && substr(v, 2, end - 1) ~ /[$`\\]/) \
-                            || tail ~ /[\\;&|<>()$`"\047*?[]/) { last = v; kept = 1; at = NR; next }
+                            || tail ~ /[\\;&|<>()$`"\047*?[]/ || tail ~ /:~/) { last = v; kept = 1; at = NR; next }
                         last = substr(v, 2, end - 1) tail
                         kept = 0; at = NR
                         next
@@ -498,7 +498,7 @@ env_value() {
                 sub(/[ \t]+#.*$/, "", v)
                 # (an escape or other shell syntax, which the shell reads
                 # otherwise, as setup refuses it: kept as written)
-                if (v ~ /[\\;&|<>()$`"\047*?[]/ || v ~ /^~/) { last = v; kept = 1; at = NR; next }
+                if (v ~ /[\\;&|<>()$`"\047*?[]/ || v ~ /^~/ || v ~ /:~/) { last = v; kept = 1; at = NR; next }
                 # (`VAR=x cmd`, which may set VAR for cmd alone or, e.g.
                 # with `:`, for the shell too: kept as written, as setup
                 # keeps it)
@@ -693,7 +693,7 @@ set_env() {
     # OpenRC scripts' shell reads (they source the file as root) would
     # change its meaning, or run as a command: the ones env_value refuses)
     case "$2" in
-        *\"* | *\'* | *\\* | *[[:space:]]* | *[\;\&\|\<\>\(\)\$\`\*\?\[]* | \~*)
+        *\"* | *\'* | *\\* | *[[:space:]]* | *[\;\&\|\<\>\(\)\$\`\*\?\[]* | \~* | *:\~*)
             warn "not naming $2 for $1 in ${env_files}: a quote, backslash, blank or" \
                  "other shell syntax in the path"
             return 1
@@ -867,7 +867,7 @@ clear_old_backup() {
 move_env_item() {
     # (refused before anything moves, as set_env would refuse it after)
     case "$3" in
-        *\"* | *\'* | *\\* | *[[:space:]]* | *[\;\&\|\<\>\(\)\$\`\*\?\[]* | \~*)
+        *\"* | *\'* | *\\* | *[[:space:]]* | *[\;\&\|\<\>\(\)\$\`\*\?\[]* | \~* | *:\~*)
             warn "not naming $3 in ${env_files}: a quote, backslash, blank or" \
                  "other shell syntax in the path"
             return 1

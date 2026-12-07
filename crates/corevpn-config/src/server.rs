@@ -414,6 +414,43 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
 
 #[cfg(test)]
 #[test]
+fn a_tilde_the_shell_expands_after_a_colon_is_kept_as_written() {
+    // (under OpenRC: after an unquoted `:`, as at the start)
+    for text in [
+        "COREVPN_CA_KEY=/srv/a:~web/ca.key\n",
+        "COREVPN_CA_KEY=\"/srv/a\":~web/ca.key\n",
+        "COREVPN_CA_KEY=~web/ca.key\n",
+    ] {
+        assert!(env_text_scan(text, "COREVPN_CA_KEY", true).1, "{text}");
+    }
+    // (quoted, or not after a colon: as written)
+    for (text, value) in [
+        (
+            "COREVPN_CA_KEY=\"/srv/a:~web/ca.key\"\n",
+            "/srv/a:~web/ca.key",
+        ),
+        ("COREVPN_CA_KEY=/srv/a~web/ca.key\n", "/srv/a~web/ca.key"),
+    ] {
+        assert_eq!(
+            env_text_scan(text, "COREVPN_CA_KEY", true),
+            (Some(value.to_string()), false, Some(1)),
+            "{text}"
+        );
+    }
+    // (systemd expands no tilde)
+    assert_eq!(
+        env_text_value(
+            "COREVPN_CA_KEY=/srv/a:~web/ca.key\n",
+            "COREVPN_CA_KEY",
+            false
+        )
+        .as_deref(),
+        Some("/srv/a:~web/ca.key")
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn only_the_shells_blanks_start_a_comment() {
     // (U+00A0 is part of the word to the shell: the value is not cut
     // there, and is refused as one setup cannot read as the shell does)
@@ -893,6 +930,7 @@ fn env_text_scan(text: &str, var: &str, openrc: bool) -> (Option<String>, bool, 
                             '\\', ';', '&', '|', '<', '>', '(', ')', '$', '`', '"', '\'', '*', '?',
                             '[',
                         ])
+                        || tail.contains(":~")
                     {
                         value = Some(rest.to_string());
                         as_written = true;
@@ -942,6 +980,9 @@ fn env_text_scan(text: &str, var: &str, openrc: bool) -> (Option<String>, bool, 
             if rest.contains([
                 '\\', ';', '&', '|', '<', '>', '(', ')', '$', '`', '"', '\'', '*', '?', '[',
             ]) || rest.starts_with('~')
+                // (as after each unquoted `:` in an assignment, where the
+                // shell expands a tilde too)
+                || rest.contains(":~")
             {
                 value = Some(rest.to_string());
                 as_written = true;

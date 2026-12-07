@@ -680,6 +680,21 @@ pub fn check_ca_certificate(cert_pem: &str) -> Result<()> {
                 .into(),
         ));
     }
+    // (nor one another key signed under the same name, e.g. a root
+    // re-signed by its predecessor: its authority key identifier, where it
+    // and its subject key identifier are both given, names another key, so
+    // OpenSSL looks for that issuer, as for an intermediate's)
+    if let Some((akid, skid)) = key_identifiers(&parsed) {
+        if akid != skid {
+            return Err(CryptoError::CertificateError(
+                "the CA certificate is signed by another key than its own (its authority \
+                 key identifier is not its subject key identifier): CoreVPN issues from a \
+                 self-signed root CA only, whose certificate is the whole chain client \
+                 configs carry"
+                    .into(),
+            ));
+        }
+    }
     // (current: an expired one, or one not valid yet, issues nothing)
     Certificate {
         cert_pem: pem::encode(&der),
@@ -689,11 +704,35 @@ pub fn check_ca_certificate(cert_pem: &str) -> Result<()> {
     .validate_expiration()
 }
 
+/// The key identifiers of `cert`'s authority and subject, where both are
+/// given (as OpenSSL compares them only then)
+fn key_identifiers(cert: &X509Certificate) -> Option<(Vec<u8>, Vec<u8>)> {
+    use x509_cert::der::oid::AssociatedOid;
+    use x509_cert::ext::pkix::{AuthorityKeyIdentifier, SubjectKeyIdentifier};
+    let extensions = cert.tbs_certificate.extensions.as_ref()?;
+    let value = |oid| {
+        extensions
+            .iter()
+            .find(|e| e.extn_id == oid)
+            .map(|e| e.extn_value.as_bytes())
+    };
+    let akid = AuthorityKeyIdentifier::from_der(value(AuthorityKeyIdentifier::OID)?).ok()?;
+    let skid = SubjectKeyIdentifier::from_der(value(SubjectKeyIdentifier::OID)?).ok()?;
+    Some((
+        akid.key_identifier?.as_bytes().to_vec(),
+        skid.0.as_bytes().to_vec(),
+    ))
+}
+
+/// An attribute of a name in canonical form: its OID's bytes, then its
+/// folded text, or else its tag and bytes
+type CanonicalAttribute = (Vec<u8>, Option<String>, u8, Vec<u8>);
+
 /// Whether `a` and `b` are one name however their strings are encoded:
 /// the same attributes, by OID and decoded text (a PrintableString, an
 /// IA5String, a UTF8String or a BMPString), folded as OpenSSL compares
-/// names (ASCII case, and runs of ASCII blanks), RDN by RDN, each of as many
-/// attributes; any other value the same bytes
+/// names (ASCII case, and runs of ASCII blanks), RDN by RDN, each holding
+/// the same attributes one to one; any other value the same bytes
 fn same_name(a: &x509_cert::name::Name, b: &x509_cert::name::Name) -> bool {
     use x509_cert::der::Tagged;
     // (as OpenSSL decodes them to compare: by universal tag number; a
@@ -730,23 +769,62 @@ fn same_name(a: &x509_cert::name::Name, b: &x509_cert::name::Name) -> bool {
             .to_ascii_lowercase()
     };
     let text = |any: &x509_cert::der::Any| text(any).map(fold);
-    let same = |x: &x509_cert::attr::AttributeTypeAndValue,
-                y: &x509_cert::attr::AttributeTypeAndValue| {
-        x.oid == y.oid
-            && (x.value == y.value
-                || matches!((text(&x.value), text(&y.value)), (Some(p), Some(q)) if p == q))
+    // (each RDN as OpenSSL compares it: its attributes in canonical form,
+    // OID and folded text (or, for any other value, its tag and bytes),
+    // sorted, duplicates kept: matched one to one)
+    let canonical = |rdn: &x509_cert::name::RelativeDistinguishedName| {
+        let mut attrs: Vec<CanonicalAttribute> = rdn
+            .0
+            .iter()
+            .map(|x| {
+                let oid = x.oid.as_bytes().to_vec();
+                match text(&x.value) {
+                    Some(t) => (oid, Some(t), 0, Vec::new()),
+                    None => (oid, None, u8::from(x.value.tag()), x.value.value().to_vec()),
+                }
+            })
+            .collect();
+        attrs.sort();
+        attrs
     };
     a.0.len() == b.0.len()
-        && a.0.iter().zip(b.0.iter()).all(|(r, q)| {
-            r.0.len() == q.0.len()
-                && r.0.iter().all(|x| q.0.iter().any(|y| same(x, y)))
-                && q.0.iter().all(|y| r.0.iter().any(|x| same(x, y)))
-        })
+        && a.0
+            .iter()
+            .zip(b.0.iter())
+            .all(|(r, q)| canonical(r) == canonical(q))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_root_signed_by_another_key_under_its_name_is_refused() {
+        let (own, other) = (
+            KeyPair::generate_for(ISSUANCE_ALGORITHM).unwrap(),
+            KeyPair::generate_for(ISSUANCE_ALGORITHM).unwrap(),
+        );
+        let params = || {
+            let mut params = CertificateParams::new(vec![]).unwrap();
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, "CoreVPN CA");
+            params.distinguished_name = dn;
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.use_authority_key_identifier_extension = true;
+            let now = SystemTime::now();
+            params.not_before = (now - CLOCK_SKEW_MARGIN).into();
+            params.not_after = (now + days(30)).into();
+            params
+        };
+        let resigned = params()
+            .signed_by(&own, &Issuer::new(params(), &other))
+            .unwrap();
+        let said = check_ca_certificate(&resigned.pem()).unwrap_err();
+        assert!(said.to_string().contains("another key"), "{said}");
+        // (its own: taken, key identifiers and all)
+        let own_cert = params().self_signed(&own).unwrap();
+        check_ca_certificate(&own_cert.pem()).unwrap();
+    }
 
     #[test]
     fn an_expired_ca_is_said_without_its_key() {
@@ -861,10 +939,37 @@ mod tests {
         let printable =
             x509_cert::der::Any::encode_from(&PrintableStringRef::new("a").unwrap()).unwrap();
         let utf8 = x509_cert::der::Any::encode_from(&Utf8StringRef::new("a").unwrap()).unwrap();
-        let rdn = SetOfVec::try_from(vec![atv(printable), atv(utf8)]).unwrap();
+        let rdn = SetOfVec::try_from(vec![atv(printable.clone()), atv(utf8.clone())]).unwrap();
         let twice =
             x509_cert::name::RdnSequence(vec![x509_cert::name::RelativeDistinguishedName(rdn)]);
         assert!(!same_name(&twice, &once));
+        // (matched one to one: {a, a, b} is never {a, b, b})
+        let cn_b = x509_cert::name::Name::from_str("CN=b").unwrap().0[0]
+            .0
+            .as_slice()[0]
+            .clone();
+        let rdn = |values: Vec<x509_cert::attr::AttributeTypeAndValue>| {
+            x509_cert::name::RdnSequence(vec![x509_cert::name::RelativeDistinguishedName(
+                SetOfVec::try_from(values).unwrap(),
+            )])
+        };
+        let printable_b =
+            x509_cert::der::Any::encode_from(&PrintableStringRef::new("b").unwrap()).unwrap();
+        let aab = rdn(vec![
+            atv(printable.clone()),
+            atv(utf8.clone()),
+            cn_b.clone(),
+        ]);
+        let abb = rdn(vec![atv(utf8.clone()), cn_b, atv(printable_b)]);
+        assert!(!same_name(&aab, &abb));
+        assert!(same_name(&aab, &aab));
+        // (one name whose encodings order its RDN otherwise: still one)
+        let utf8_b = x509_cert::der::Any::encode_from(&Utf8StringRef::new("b").unwrap()).unwrap();
+        let printable_b =
+            x509_cert::der::Any::encode_from(&PrintableStringRef::new("b").unwrap()).unwrap();
+        let first = rdn(vec![atv(printable.clone()), atv(utf8_b)]);
+        let second = rdn(vec![atv(utf8.clone()), atv(printable_b)]);
+        assert!(same_name(&first, &second));
         // (one name in other string types, a vertical tab among its blanks)
         let typed = |tag: u8, bytes: &[u8]| {
             let value = x509_cert::der::Any::new(
