@@ -105,6 +105,37 @@ impl RevocationList {
     }
 
     fn lock_within(path: &Path, timeout: std::time::Duration) -> Result<std::fs::File> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let lock = Self::lock_until(path, timeout, deadline)?;
+            // (still the file at the lock's name: one removed or replaced
+            // while this waited, e.g. a stale lock the upgrade cleared,
+            // would let another process lock the new one at once)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let held = lock.metadata()?;
+                let named = std::fs::symlink_metadata(path.with_extension("json.lock"));
+                if !named.is_ok_and(|n| n.dev() == held.dev() && n.ino() == held.ino()) {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(ConfigError::ValidationError(format!(
+                            "{} kept changing while it was locked (waited {:?})",
+                            path.with_extension("json.lock").display(),
+                            timeout
+                        )));
+                    }
+                    continue;
+                }
+            }
+            return Ok(lock);
+        }
+    }
+
+    fn lock_until(
+        path: &Path,
+        timeout: std::time::Duration,
+        deadline: std::time::Instant,
+    ) -> Result<std::fs::File> {
         let lock_path = path.with_extension("json.lock");
         let lock = match std::fs::OpenOptions::new()
             .write(true)
@@ -209,7 +240,6 @@ impl RevocationList {
         }
         // Bounded wait: a stuck holder (e.g. a stale NFS lock) must not hang
         // every config download and revocation forever
-        let deadline = std::time::Instant::now() + timeout;
         loop {
             match fs4::FileExt::try_lock(&lock) {
                 Ok(()) => return Ok(lock),
@@ -395,6 +425,32 @@ fn in_process_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_removed_while_waited_for_is_taken_afresh() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        let lock_path = path.with_extension("json.lock");
+        let held = std::fs::File::create(&lock_path).unwrap();
+        fs4::FileExt::try_lock(&held).unwrap();
+        // (removed, then let go, while the other waits: as the upgrade
+        // clears a stale lock)
+        let remover = std::thread::spawn({
+            let lock_path = lock_path.clone();
+            move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                std::fs::remove_file(&lock_path).unwrap();
+                drop(held);
+            }
+        });
+        let lock = RevocationList::lock_within(&path, std::time::Duration::from_secs(5)).unwrap();
+        remover.join().unwrap();
+        let named = std::fs::metadata(&lock_path).unwrap();
+        let locked = lock.metadata().unwrap();
+        assert_eq!((named.dev(), named.ino()), (locked.dev(), locked.ino()));
+    }
 
     #[cfg(unix)]
     #[test]

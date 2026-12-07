@@ -29,7 +29,14 @@ case "$1" in
         echo ""
         ;;
 
-    remove|upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+    abort-install|abort-upgrade)
+        # (a failed unpack: dpkg runs this, then the old package's postinst,
+        # never this package's: preinst's note must not start, at a later
+        # upgrade, a service stopped since)
+        rm -f /run/corevpn-stopped-for-upgrade
+        ;;
+
+    remove|upgrade|failed-upgrade|disappear)
         ;;
 
     *)
