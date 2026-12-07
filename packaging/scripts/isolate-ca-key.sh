@@ -276,10 +276,13 @@ env_value() {
                     continue
                 }
                 if (c == "#" && ws) { break }
+                # (only a mention that can assign it: `VAR=` other than
+                # opening the line, or `${VAR:=`; never a bare name, e.g.
+                # `export VAR`, or a read, e.g. `$VAR`)
                 if (prev !~ /^[A-Za-z0-9_]$/ && substr(w, k, lv) == var) {
                     nx = substr(w, k + lv, 1)
-                    if (nx !~ /^[A-Za-z0-9_]$/ \
-                        && !(k == 1 && nx ~ /^[= \t\r\f\v]$/)) { beside = 1 }
+                    if (k > 1 && nx == "=") { beside = 1 }
+                    if (prev == "{" && substr(w, k + lv, 2) == ":=") { beside = 1 }
                 }
                 if (c == "\\") {
                     k++
@@ -1379,7 +1382,7 @@ restarted_since() {
         rs_at="$(TZ=UTC date -d "${rs_when}" +%s%6N 2>/dev/null)"
     else
         # (an older systemd, to the second: compared in seconds, a start in
-        # the mark's own second counting as after it)
+        # the mark's own second counting as before it, so restarted again)
         rs_when="$(TZ=UTC systemctl show -p ActiveEnterTimestamp --value "$1" 2>/dev/null)"
         rs_at="$(TZ=UTC date -d "${rs_when}" +%s 2>/dev/null)"
     fi
@@ -1723,6 +1726,12 @@ norm() {
 # The data directory CONFIG names (normalized), or the default
 data_dir_of() {
     d="$(toml_value "$1" server data_dir)"
+    # (a relative one as the services resolve it, and setup: against /,
+    # never this script's working directory)
+    case "${d}" in
+        /*) ;;
+        ?*) d="/${d}" ;;
+    esac
     norm "${d:-/var/lib/corevpn}"
 }
 

@@ -101,7 +101,15 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
                 let assigns = rest
                     .strip_prefix(var)
                     .is_some_and(|r| r.trim_start().starts_with('='));
-                let continues = text.trim_end_matches(['\n', '\r']).ends_with('\\');
+                // (an odd number of backslashes: `\\\\` is an escaped one)
+                let continues = text
+                    .trim_end_matches(['\n', '\r'])
+                    .chars()
+                    .rev()
+                    .take_while(|c| *c == '\\')
+                    .count()
+                    % 2
+                    == 1;
                 if assigns || continues {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -221,9 +229,10 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
 
 /// Whether `line` (blanks and `export` stripped), as the shell reads it,
 /// may set `var` other than as a plain `var=` assignment opening it: it
-/// sources another file (`.` or `source`), or names `var` anywhere else
+/// sources another file (`.` or `source`), or assigns `var` anywhere else
 /// outside quotes and before a comment, e.g. `A=1 VAR=x`, `X=1;VAR=x`,
-/// `: ${VAR:=x}` (never text inside another value, e.g. `X="a VAR=b"`)
+/// `: ${VAR:=x}` (never text inside another value, e.g. `X="a VAR=b"`, a
+/// bare name, e.g. `export VAR`, or a read, e.g. `$VAR`)
 fn mentions_otherwise(line: &str, var: &str) -> bool {
     let first = line.split_whitespace().next().unwrap_or_default();
     if first == "." || first == "source" {
@@ -248,15 +257,14 @@ fn mentions_otherwise(line: &str, var: &str) -> bool {
             break;
         }
         if !prev.is_some_and(ident) {
+            // (only a mention that can assign it: `VAR=` other than opening
+            // the line, or `${VAR:=`; never a bare name, e.g. `export VAR`,
+            // or a read, e.g. `$VAR`)
             if let Some(after) = line[at..].strip_prefix(var) {
-                let next = after.chars().next();
-                if !next.is_some_and(ident) {
-                    // (the plain assignment opening the line, or a command
-                    // named so, which sets nothing)
-                    let plain = at == 0 && next.is_some_and(|n| n == '=' || n.is_whitespace());
-                    if !plain {
-                        return true;
-                    }
+                if (at > 0 && after.starts_with('='))
+                    || (prev == Some('{') && after.starts_with(":="))
+                {
+                    return true;
                 }
             }
         }
@@ -2998,6 +3006,20 @@ mod tests {
                     assert!(as_written, "{text:?}");
                     assert!(value.is_some());
                 }
+                // (a bare name or a read sets nothing: as usual)
+                for text in [
+                    "COREVPN_CA_KEY=/k\nexport COREVPN_CA_KEY\n",
+                    "COREVPN_CA_KEY=/k\nexport COREVPN_CA_KEY \n",
+                    "COREVPN_CA_KEY=/k\nreadonly COREVPN_CA_KEY\n",
+                    "COREVPN_CA_KEY=/k\nOTHER=--key=$COREVPN_CA_KEY\n",
+                    "COREVPN_CA_KEY=/k\nX=/srv/${COREVPN_CA_KEY}/y\n",
+                ] {
+                    assert_eq!(
+                        env_text_value_as_written(text, "COREVPN_CA_KEY", openrc),
+                        (Some("/k".to_string()), false),
+                        "{text:?}"
+                    );
+                }
                 // (a mention in a comment, or inside another value: as usual)
                 assert_eq!(
                     env_text_value_as_written(
@@ -3157,6 +3179,16 @@ mod tests {
                 String::from_utf8_lossy(carried)
             );
         }
+        // (after an escaped backslash, `\\\\`, which carries nothing on: read)
+        std::fs::write(
+            &file,
+            b"WIN_PATH=C:\\\\\nCOREVPN_ADMIN_PASSWORD=caf\xe9\nCOREVPN_CA_KEY=/k\n",
+        )
+        .unwrap();
+        assert_eq!(
+            env_file_value(&file, "COREVPN_CA_KEY").unwrap().as_deref(),
+            Some("/k")
+        );
         // (the line setting it, not UTF-8: an error)
         bytes.extend_from_slice(b"COREVPN_CA_KEY=/k/\xe9\n");
         std::fs::write(&file, &bytes).unwrap();
