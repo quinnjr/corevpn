@@ -241,7 +241,9 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
 /// may set anything (e.g. `. file`, `unset VAR`, `if …; then`, `{`), as is
 /// any `;`, `&`, `|`, `(`, `)`, `<`, `>` or backquote outside quotes and
 /// `$(…)`. Within that form `var` may appear only as the name of the
-/// assignment opening the line (after `export`), and else only as a read
+/// assignment opening the line (after `export`), as a bare name after
+/// `export` (never `readonly`, after which the shell refuses a later
+/// assignment this reading would take), and else only as a read
 /// (`$VAR`, `${VAR}`): any other mention, e.g. `A=1 VAR=x`, `readonly
 /// VAR=x`, `X="a VAR=b"` or `X=$((VAR=1))`, is unclear too. That opening
 /// assignment's own value is the caller's to read.
@@ -309,7 +311,9 @@ fn openrc_line_unclear(line: &str, var: &str) -> bool {
         if c == '#' && !in_word {
             break;
         }
-        if c.is_whitespace() {
+        // (blanks as the shell splits on them: space, tab and newline,
+        // never other spaces, e.g. U+00A0, which are part of a word)
+        if matches!(c, ' ' | '\t' | '\n') {
             if in_word {
                 words.push(std::mem::take(&mut word));
                 in_word = false;
@@ -344,6 +348,11 @@ fn openrc_line_unclear(line: &str, var: &str) -> bool {
     }
     for (n, w) in words.iter().enumerate() {
         let (name, value) = w.split_once('=').unwrap_or((w.as_str(), ""));
+        // (`readonly` naming it, bare or not: the shell then refuses any
+        // later assignment, which this reading would take)
+        if name == var && words[0] == "readonly" {
+            return true;
+        }
         if name == var {
             // (only as the assignment opening the line, never `readonly`'s,
             // or as a bare name after `export` or `readonly`)
@@ -3185,6 +3194,8 @@ mod tests {
                     "X='${COREVPN_CA_KEY:=/x}'\n",
                     "COREVPN_EXTRA_ARGS=\"--note COREVPN_CA_KEY=/x\"\n",
                     "readonly COREVPN_CA_KEY=/x\n",
+                    "readonly COREVPN_CA_KEY\n",
+                    "readonly A COREVPN_CA_KEY\n",
                     // (any command: it may set anything)
                     "unset OTHER\n",
                     "echo eval . source\n",
@@ -3229,11 +3240,13 @@ mod tests {
                     "COREVPN_CA_KEY=/k\nA=1 B='x; y' C=\"$(date)\"\n",
                     "COREVPN_CA_KEY=/k\nX=$(cat /etc/x)\n",
                     "COREVPN_CA_KEY=/k\nexport A B=1\n",
+                    "COREVPN_CA_KEY=/k\nreadonly OTHER\n",
+                    "COREVPN_CA_KEY=/k\nCOREVPN_ADMIN_PASSWORD=pass\u{a0}word\n",
+                    "COREVPN_CA_KEY=/k\nA=1\u{c}B=2\n",
                     "COREVPN_CA_KEY=/k\nX=\"a\nb ; . c\"\n",
                     "COREVPN_CA_KEY=/k\nX=a \\\nb=c\n",
                     "COREVPN_CA_KEY=/k\nexport COREVPN_CA_KEY\n",
                     "COREVPN_CA_KEY=/k\nexport COREVPN_CA_KEY \n",
-                    "COREVPN_CA_KEY=/k\nreadonly COREVPN_CA_KEY\n",
                     "COREVPN_CA_KEY=/k\nOTHER=--key=$COREVPN_CA_KEY\n",
                     "COREVPN_CA_KEY=/k\nX=/srv/${COREVPN_CA_KEY}/y\n",
                 ] {

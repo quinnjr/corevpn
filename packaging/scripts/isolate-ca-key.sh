@@ -293,7 +293,9 @@ env_value() {
                     continue
                 }
                 if (c == "#" && !inw) { break }
-                if (c ~ /[ \t\r\f\v\n]/) {
+                # (blanks as the shell splits on them: space, tab and
+                # newline only)
+                if (c ~ /[ \t\n]/) {
                     if (inw) {
                         words[++nw] = w
                         w = ""
@@ -329,10 +331,12 @@ env_value() {
                     name = words[k]
                     val = ""
                 }
+                # (readonly naming it, bare or not: the shell then refuses
+                # any later assignment, which this reading would take)
+                if (name == var && words[1] == "readonly") { return 1 }
                 if (name == var && eq > 0) {
-                    # (only as the assignment opening the line, never one
-                    # after readonly)
-                    if (k != st || words[1] == "readonly") { return 1 }
+                    # (only as the assignment opening the line)
+                    if (k != st) { return 1 }
                     continue
                 }
                 off = 0
@@ -519,6 +523,7 @@ env_overrides() {
     file="$(dirname "$1")/environment"
     env_files="${file}"
     value="$(env_value "${file}" "$3" mark)"
+    env_file="${file}"
     as_written=""
     aw_line=""
     soh="$(printf '\001')"
@@ -544,7 +549,7 @@ env_overrides() {
         if [ "${server_value}" != "${web_value}" ]; then
             warn "/etc/conf.d/corevpn-server and /etc/conf.d/corevpn-web give the" \
                  "server and the web UI different $3 values: make them the same (or" \
-                 "set it in ${file}) and run $0 again"
+                 "set it in ${env_file}) and run $0 again"
             return 3
         fi
         value="${server_value}"
