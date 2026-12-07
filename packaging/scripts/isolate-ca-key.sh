@@ -943,8 +943,14 @@ resume_web() {
 # that list, which then stays where it is
 main_list_held() {
     for held_config in /etc/corevpn/*/config.toml; do
-        if [ ! -f "${held_config}" ] || table_elsewhere "${held_config}" server; then
+        if [ ! -f "${held_config}" ]; then
             continue
+        fi
+        # (one whose data directory cannot be read here may read the main
+        # list: it stays where it is, as for a held server)
+        if table_elsewhere "${held_config}" server; then
+            unit_of "${held_config}"
+            return 0
         fi
         held_dir="$(data_dir_of "${held_config}")"
         held_list="$(effective "${held_config}" "${held_dir}" revocation_list revoked-clients.json \
@@ -1623,20 +1629,22 @@ isolate() {
     main_ca_cert="${5:-}"
     new_key="${ca_dir}/ca.key"
 
-    if [ ! -f "${config}" ]; then
-        return 0
-    fi
-    data_dir="$(data_dir_of "${config}")"
-
     # (under OpenRC the server may run another config, which this run on
-    # the main one does not check)
+    # the main one does not check: it is not restarted after this, also
+    # when the main one does not exist)
     if [ "${config}" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
         runs="$(env_value /etc/conf.d/corevpn-server COREVPN_CONFIG)"
         if [ -n "${runs}" ] && [ "${runs}" != "${config}" ] && ! [ "${runs}" -ef "${config}" ]; then
             warn "corevpn-server runs ${runs} (COREVPN_CONFIG in /etc/conf.d/" \
-                 "corevpn-server), not ${config}: run $0 ${runs} for it too"
+                 "corevpn-server), not ${config}: run $0 ${runs} for it, then" \
+                 "restart corevpn-server (not restarted now)"
+            printf '%s\n' corevpn-server.service >> "${HOLD}"
         fi
     fi
+    if [ ! -f "${config}" ]; then
+        return 0
+    fi
+    data_dir="$(data_dir_of "${config}")"
     # (first: every config's server is checked, also one skipped below)
     # The web UI reads ta.key through the group (only the corevpn group, as
     # the server does). chmod runs as the server's user, who owns the file:
@@ -1875,6 +1883,32 @@ chmod 0700 "${CA_ROOT}"
 install -d -m 0750 -o "${WEB_USER}" -g "${GROUP}" "${REV_ROOT}" || exit 1
 chown "${WEB_USER}:${GROUP}" "${REV_ROOT}"
 chmod 0750 "${REV_ROOT}"
+# (a lock or list an older install left there, its web UI then running as
+# the server's user, which could still hold the lock or rewrite the list:
+# a lock goes, made afresh by the web UI; a list with no other name goes to
+# the web UI's user; nobody else can rename files in the directory now)
+# (also in an instance's directory there, once it is the web UI's own)
+for rev_file in "${REV_ROOT}"/*.json.lock "${REV_ROOT}"/*.json \
+    "${REV_ROOT}"/*/*.json.lock "${REV_ROOT}"/*/*.json; do
+    rev_in="$(dirname "${rev_file}")"
+    if [ "${rev_in}" != "${REV_ROOT}" ] \
+        && { [ -L "${rev_in}" ] || [ "$(stat -c %U "${rev_in}" 2>/dev/null)" != "${WEB_USER}" ]; }; then
+        continue
+    fi
+    if [ ! -f "${rev_file}" ] || [ -L "${rev_file}" ] \
+        || [ "$(stat -c %U "${rev_file}" 2>/dev/null)" = "${WEB_USER}" ]; then
+        continue
+    fi
+    case "${rev_file}" in
+        *.json.lock) rm -f "${rev_file}" ;;
+        *)
+            if [ "$(stat -c %h "${rev_file}")" = 1 ]; then
+                chown -h "${WEB_USER}:${GROUP}" "${rev_file}" 2>/dev/null \
+                    || warn "could not give ${rev_file} to ${WEB_USER}: chown it yourself"
+            fi
+            ;;
+    esac
+done
 
 if [ "$#" -gt 0 ]; then
     # (resolved first: a relative path, e.g. `config.toml` run from an
@@ -1947,8 +1981,15 @@ status=0
 # (a run over every config says afresh which servers are held)
 rm -f "${HOLD}"
 # (the main data directory, which every instance is compared with, must be
-# readable: else nothing is done)
+# readable: else nothing is done, and no server is restarted after this,
+# none having been checked)
 if server_unclear /etc/corevpn/config.toml; then
+    printf '%s\n' corevpn-server.service >> "${HOLD}"
+    for config in /etc/corevpn/*/config.toml; do
+        if [ -f "${config}" ]; then
+            unit_of "${config}" >> "${HOLD}"
+        fi
+    done
     exit 1
 fi
 pause_web
@@ -1982,7 +2023,9 @@ if [ -f /etc/corevpn/config.toml ]; then
     main_key="${MAIN_NEW_KEY}"
 fi
 for config in /etc/corevpn/*/config.toml; do
+    # (not checked, so not restarted after this either)
     if [ -f "${config}" ] && server_unclear "${config}"; then
+        unit_of "${config}" >> "${HOLD}"
         status=1
         continue
     fi
