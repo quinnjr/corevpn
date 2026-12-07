@@ -1124,8 +1124,10 @@ impl ServerConfig {
         use std::io::Write;
         let text = self.to_toml()?;
         // (the old text first, written back if the rewrite fails, e.g. on a
-        // full disk; never truncated before the new text is written, so a
-        // process killed between the two leaves text, never an empty file)
+        // full disk; the new text is written padded with blank lines to the
+        // old one's length, and synced, before the file is cut to it, so a
+        // process killed at any point leaves the old text or the new one,
+        // never an empty file or the new text with the old one's tail)
         let old = zeroize::Zeroizing::new(std::fs::read(&path)?);
         let mut options = std::fs::OpenOptions::new();
         options.write(true);
@@ -1135,8 +1137,13 @@ impl ServerConfig {
             options.custom_flags(libc::O_NOFOLLOW);
         }
         let mut file = options.open(&path)?;
+        let mut padded = zeroize::Zeroizing::new(text.clone().into_bytes());
+        if padded.len() < old.len() {
+            padded.resize(old.len(), b'\n');
+        }
         let rewritten = file
-            .write_all(text.as_bytes())
+            .write_all(&padded)
+            .and_then(|()| file.sync_all())
             .and_then(|()| file.set_len(text.len() as u64))
             .and_then(|()| file.sync_all());
         if let Err(e) = rewritten {

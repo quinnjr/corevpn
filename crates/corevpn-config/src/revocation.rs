@@ -121,15 +121,15 @@ impl RevocationList {
                         .unwrap_or(Path::new("."));
                     // (the directory's owner manages the list; in a sticky
                     // directory, where it may be anyone's, the list's owner
-                    // does, who alone can replace it there)
-                    let owner = std::fs::metadata(dir).ok().map(|d| {
+                    // does, who alone can replace it there; with no list
+                    // yet, the lock stays its creator's)
+                    let owner = std::fs::metadata(dir).ok().and_then(|d| {
                         if d.mode() & 0o1000 != 0 {
                             std::fs::symlink_metadata(path)
                                 .ok()
                                 .filter(|l| l.file_type().is_file())
-                                .unwrap_or(d)
                         } else {
-                            d
+                            Some(d)
                         }
                     });
                     if let Some(owner) = owner {
@@ -371,11 +371,8 @@ fn share_like_existing(file: &std::fs::File, path: &Path) -> std::io::Result<()>
         })
         .and_then(|d| std::fs::metadata(d).ok());
     let sticky = dir.as_ref().is_some_and(|d| d.mode() & 0o1000 != 0);
-    let owner = if sticky {
-        existing.or(dir)
-    } else {
-        dir.or(existing)
-    };
+    // (a new list in a sticky directory stays its creator's)
+    let owner = if sticky { existing } else { dir.or(existing) };
     if let Some(owner) = owner {
         // Only root can give a file away; for anyone else this is a no-op
         // (the file is already theirs) or not permitted, which is fine.

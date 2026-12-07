@@ -1262,10 +1262,24 @@ fn can_rewrite(path: &Path) -> bool {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    // (and this user's own, or root: only then can its mode be set, e.g. a
+    // key's 0600; a file another user owns would fail at that first, and
+    // could keep a key readable by its group)
     options
         .open(path)
         .and_then(|f| f.metadata())
-        .is_ok_and(|m| m.is_file())
+        .is_ok_and(|m| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let me = nix::unistd::geteuid();
+                m.is_file() && (me.is_root() || m.uid() == me.as_raw())
+            }
+            #[cfg(not(unix))]
+            {
+                m.is_file()
+            }
+        })
 }
 
 #[cfg(test)]
