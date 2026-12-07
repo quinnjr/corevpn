@@ -392,6 +392,13 @@ own_pidfile() {
             "" | *[!0-9]*) ;;
             *)
                 op_have="$(op_args "${op_pid}")"
+                # (not the process start_post recorded, e.g. the PID taken
+                # since by another program's process after a crash: stale)
+                op_mark="$(service_get_value own_pidfile 2>/dev/null)"
+                if [ -n "${op_mark}" ] && [ "${op_from}" = "${pidfile}" ] \
+                    && [ "${op_mark}" != "${op_pid}:$(started_at "${op_pid}")" ]; then
+                    op_have=""
+                fi
                 if [ "${op_have%%"${op_nl}"*}" = "${command}" ]; then
                     eerror "${RC_SVCNAME}: ${op_from} names process ${op_pid}, which runs" \
                         "$(printf '%s' "${op_have}" | tr '\n' ' ')" "rather than this service's" \
@@ -437,8 +444,13 @@ claim() {
         return 1
     fi
     # (and as start_post records one it started: trusted after conf.d
-    # changes while it runs)
-    start_post
+    # changes while it runs; never dropping the pidfile older scripts
+    # shared, by which OpenRC still watches this service until it restarts)
+    cl_pid="$(read_pid "${pidfile}")"
+    cl_at="$(started_at "${cl_pid}")"
+    if [ -n "${cl_at}" ]; then
+        service_set_value own_pidfile "${cl_pid}:${cl_at}"
+    fi
     eend 0
 }
 

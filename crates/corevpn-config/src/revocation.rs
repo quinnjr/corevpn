@@ -169,11 +169,17 @@ impl RevocationList {
         deadline: std::time::Instant,
     ) -> Result<Option<std::fs::File>> {
         let lock_path = path.with_extension("json.lock");
-        let lock = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
+        let mut create = std::fs::OpenOptions::new();
+        create.write(true).create_new(true);
+        // (private from the start: one others could open before its mode
+        // is set below would let them hold it, e.g. the VPN server's user
+        // in the directory's group, and block every revocation)
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            create.mode(0o600);
+        }
+        let lock = match create.open(&lock_path) {
             Ok(created) => {
                 #[cfg(unix)]
                 {
