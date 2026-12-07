@@ -713,8 +713,8 @@ pub fn check_ca_certificate(cert_pem: &str) -> Result<()> {
 
 /// Whether `cert`'s authority key identifier names another issuer than
 /// itself, as OpenSSL's X509_check_akid reads it: a key identifier other
-/// than its subject key identifier (both given), or an issuer serial number
-/// other than its own
+/// than its subject key identifier (both given), an issuer serial number
+/// other than its own, or an issuer name other than its own issuer
 fn signed_by_another(cert: &X509Certificate) -> bool {
     use x509_cert::der::oid::AssociatedOid;
     use x509_cert::ext::pkix::{AuthorityKeyIdentifier, SubjectKeyIdentifier};
@@ -742,32 +742,50 @@ fn signed_by_another(cert: &X509Certificate) -> bool {
         .authority_cert_serial_number
         .as_ref()
         .is_some_and(|serial| *serial != cert.tbs_certificate.serial_number);
-    other_key || other_serial
+    // (the first issuer name it gives, as OpenSSL takes it: the issuer's
+    // own issuer, here its own)
+    let other_issuer = akid
+        .authority_cert_issuer
+        .as_ref()
+        .and_then(|names| {
+            names.iter().find_map(|n| match n {
+                x509_cert::ext::pkix::name::GeneralName::DirectoryName(name) => Some(name),
+                _ => None,
+            })
+        })
+        .is_some_and(|name| {
+            *name != cert.tbs_certificate.issuer && !same_name(name, &cert.tbs_certificate.issuer)
+        });
+    other_key || other_serial || other_issuer
 }
 
-/// Whether `cert` is a CA's, as OpenSSL takes one to verify a chain
-/// against: basicConstraints with cA set, and, where key usages are given,
-/// keyCertSign among them
+/// Whether `cert`, self-signed, is a CA's, as OpenSSL's X509_check_ca
+/// takes one: never with key usages that leave out keyCertSign; else as its
+/// basicConstraints' cA says, where it has them; else a v1 certificate (a
+/// self-signed v1 root), or one whose key usages give keyCertSign
 fn is_ca(cert: &X509Certificate) -> bool {
     use x509_cert::der::oid::AssociatedOid;
     use x509_cert::ext::pkix::{BasicConstraints, KeyUsage, KeyUsages};
-    let Some(extensions) = cert.tbs_certificate.extensions.as_ref() else {
-        return false;
-    };
     let value = |oid| {
-        extensions
+        cert.tbs_certificate
+            .extensions
+            .as_ref()?
             .iter()
             .find(|e| e.extn_id == oid)
             .map(|e| e.extn_value.as_bytes())
     };
-    let ca = value(BasicConstraints::OID)
-        .and_then(|v| BasicConstraints::from_der(v).ok())
-        .is_some_and(|b| b.ca);
-    let signs = match value(KeyUsage::OID) {
-        None => true,
-        Some(v) => KeyUsage::from_der(v).is_ok_and(|u| u.0.contains(KeyUsages::KeyCertSign)),
-    };
-    ca && signs
+    let usages = value(KeyUsage::OID)
+        .map(|v| KeyUsage::from_der(v).is_ok_and(|u| u.0.contains(KeyUsages::KeyCertSign)));
+    if usages == Some(false) {
+        return false;
+    }
+    match value(BasicConstraints::OID) {
+        Some(v) => BasicConstraints::from_der(v).is_ok_and(|b| b.ca),
+        None => {
+            cert.tbs_certificate.version == x509_cert::certificate::Version::V1
+                || usages == Some(true)
+        }
+    }
 }
 
 /// An attribute of a name in canonical form: its OID's bytes, then its
@@ -869,11 +887,12 @@ mod tests {
         assert!(said.to_string().contains("another certificate"), "{said}");
         // (an authority key identifier naming its issuer by serial number
         // alone, another than its own: refused; its own: taken)
-        let by_serial = |serial: &[u8]| {
+        let by_serial = |serial: &[u8], issuer: Option<x509_cert::name::Name>| {
             use x509_cert::der::Encode;
             let akid = x509_cert::ext::pkix::AuthorityKeyIdentifier {
                 key_identifier: None,
-                authority_cert_issuer: None,
+                authority_cert_issuer: issuer
+                    .map(|name| vec![x509_cert::ext::pkix::name::GeneralName::DirectoryName(name)]),
                 authority_cert_serial_number: Some(
                     x509_cert::serial_number::SerialNumber::new(serial).unwrap(),
                 ),
@@ -887,8 +906,15 @@ mod tests {
             )];
             params.self_signed(&own).unwrap()
         };
-        assert!(check_ca_certificate(&by_serial(&[0x06]).pem()).is_err());
-        check_ca_certificate(&by_serial(&[0x05]).pem()).unwrap();
+        assert!(check_ca_certificate(&by_serial(&[0x06], None).pem()).is_err());
+        check_ca_certificate(&by_serial(&[0x05], None).pem()).unwrap();
+        // (and by issuer name: another than its own refused, its own taken)
+        use std::str::FromStr;
+        let old = x509_cert::name::Name::from_str("CN=Old Root").unwrap();
+        assert!(check_ca_certificate(&by_serial(&[0x05], Some(old)).pem()).is_err());
+        // (its own however written: case and blanks folded)
+        let own_name = x509_cert::name::Name::from_str("CN=coreVPN  ca").unwrap();
+        check_ca_certificate(&by_serial(&[0x05], Some(own_name)).pem()).unwrap();
         // (its own: taken, key identifiers and all)
         let own_cert = params().self_signed(&own).unwrap();
         check_ca_certificate(&own_cert.pem()).unwrap();
@@ -924,6 +950,32 @@ mod tests {
         check_ca_certificate(&params.self_signed(&key).unwrap().pem()).unwrap();
         params.key_usages = Vec::new();
         check_ca_certificate(&params.self_signed(&key).unwrap().pem()).unwrap();
+        // (re-encoded as OpenSSL would read it: no signature is checked here)
+        let reencoded = |pem: String, change: &dyn Fn(&mut X509Certificate)| {
+            use x509_cert::der::Encode;
+            let mut cert = X509Certificate::from_der(pem::parse(pem).unwrap().contents()).unwrap();
+            change(&mut cert);
+            pem::encode(&pem::Pem::new("CERTIFICATE", cert.to_der().unwrap()))
+        };
+        // (a v1 self-signed root, without extensions: a CA's, as OpenSSL
+        // takes one; a v3 one without them: none)
+        let v1 = reencoded(leaf.pem(), &|c| {
+            c.tbs_certificate.version = x509_cert::certificate::Version::V1;
+            c.tbs_certificate.extensions = None;
+        });
+        check_ca_certificate(&v1).unwrap();
+        let bare = reencoded(leaf.pem(), &|c| c.tbs_certificate.extensions = None);
+        assert!(check_ca_certificate(&bare).is_err());
+        // (no basicConstraints, but keyCertSign among its key usages: a CA's)
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let usages_only = reencoded(params.self_signed(&key).unwrap().pem(), &|c| {
+            use x509_cert::der::oid::AssociatedOid;
+            let oid = x509_cert::ext::pkix::BasicConstraints::OID;
+            if let Some(e) = c.tbs_certificate.extensions.as_mut() {
+                e.retain(|e| e.extn_id != oid);
+            }
+        });
+        check_ca_certificate(&usages_only).unwrap();
     }
 
     #[test]
