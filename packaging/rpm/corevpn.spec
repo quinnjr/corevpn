@@ -124,6 +124,15 @@ else
     %{_prefix}/lib/corevpn/isolate-ca-key || true
 fi
 
+# (without systemd, e.g. in a container, nothing here can restart them)
+if [ "$1" -ge 2 ] && [ ! -d /run/systemd/system ]; then
+    echo "If CoreVPN is running, restart its server(s) and web UI now: the CA key"
+    echo "and revocation list may have moved, and a running server would keep"
+    echo "watching the list's old place. The web UI must now run as corevpn-web"
+    echo "(group corevpn): only that user can read the moved CA key and write"
+    echo "the revocation list"
+fi
+
 # On upgrade, running services restart with the new units, once, in
 # %posttrans: the web UI still runs as the old user, which can no longer
 # read the moved CA key, and the servers still watch the revocation list's

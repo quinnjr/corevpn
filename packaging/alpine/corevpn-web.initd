@@ -27,8 +27,9 @@ depend() {
 start_pre() {
     # The CA key's and revocation list's places, as the server's script
     # takes them: from the environment file beside the config it runs
-    # (/etc/corevpn/environment for the main one), else this service's
-    # conf.d
+    # (/etc/corevpn/environment for the main one), else, for the main web
+    # UI only, its conf.d file (OpenRC loads it for a corevpn-web.NAME
+    # copy too, but its places are the main config's)
     # (an empty value there sets nothing, as the install tools read it)
     env_file="$(dirname "${COREVPN_CONFIG:-/etc/corevpn/config.toml}")/environment"
     for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
@@ -37,9 +38,10 @@ start_pre() {
             . "${env_file}"
         fi
         eval "printf '%s' \"\${${var}:-}\"")"
-        if [ -z "${value}" ]; then
+        if [ -z "${value}" ] && [ "${RC_SVCNAME}" = corevpn-web ]; then
             eval "value=\"\${${var}:-}\""
         fi
+        unset "${var}"
         if [ -n "${value}" ]; then
             export "${var}=${value}"
         fi
@@ -71,8 +73,11 @@ start_pre() {
         fi
         # (the CA key's and revocation list's places chosen above, which
         # sourcing the file may have changed, e.g. to an empty value)
+        # (none chosen: unset, never one the main file set, perhaps on an
+        # `export` line)
         for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
             eval "value=\"\${chosen_${var}}\""
+            unset "${var}"
             if [ -n "${value}" ]; then
                 export "${var}=${value}"
             fi

@@ -37,7 +37,7 @@ services:
           esac
           # (copied, and on disk, before the original goes: the volumes are
           # different filesystems, and a crash must never leave neither)
-          cp -P -p "$$old" "$$new" || exit 1
+          cp -P -p "$$old" "$$new" || { rm -f "$$new"; exit 1; }
           # (a copy always has one link: the original is checked again
           # instead, still the very file, with one link, that was checked)
           if [ -L "$$old" ] || [ -L "$$new" ] || [ ! -f "$$new" ] \
