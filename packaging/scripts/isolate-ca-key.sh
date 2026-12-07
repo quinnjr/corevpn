@@ -970,9 +970,11 @@ restarted_since() {
         rs_mark="${rs_mark%??????}"
     fi
     [ -n "${rs_when}" ] || return 1
-    case "${rs_mark}${rs_at}" in
-        "" | *[!0-9]*) return 1 ;;
-    esac
+    for rs_n in "${rs_mark}" "${rs_at}"; do
+        case "${rs_n}" in
+            "" | *[!0-9]*) return 1 ;;
+        esac
+    done
     if [ "${#rs_at}" -lt 12 ]; then
         [ "${rs_at}" -ge "${rs_mark}" ]
     else
@@ -1011,10 +1013,17 @@ restart_running() {
             rm -f /run/corevpn-restart-mark
         fi
     elif command -v rc-service >/dev/null 2>&1; then
-        if ! { [ -f "${HOLD}" ] && grep -qxF corevpn-server.service "${HOLD}"; }; then
-            rc-service --ifstarted corevpn-server restart >/dev/null 2>&1 9>&- || true
+        # (restarting the main server restarts the web UI, which needs it,
+        # with it: never a second time)
+        rr_main=""
+        if ! { [ -f "${HOLD}" ] && grep -qxF corevpn-server.service "${HOLD}"; } \
+            && rc-service corevpn-server status >/dev/null 2>&1 9>&- \
+            && rc-service corevpn-server restart >/dev/null 2>&1 9>&-; then
+            rr_main=1
         fi
-        rc-service --ifstarted corevpn-web restart >/dev/null 2>&1 9>&- || true
+        if [ -z "${rr_main}" ]; then
+            rc-service --ifstarted corevpn-web restart >/dev/null 2>&1 9>&- || true
+        fi
     fi
 }
 

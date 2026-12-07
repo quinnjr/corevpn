@@ -58,62 +58,12 @@ fn check_list_dir(list: &Path, data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes `config` to `staged`, private while written, then with the owner
-/// and mode of the config at `existing` (a new one: 0640, as the packages
-/// make it, and root's group or the corevpn group if there is one)
+/// Writes `config` to `staged`, as the config at `existing` will be (see
+/// `ServerConfig::write_staged`), with the corevpn group if there is one
 fn stage_config(config: &ServerConfig, existing: &Path, staged: &Path) -> Result<()> {
-    let text = config
-        .to_toml()
-        .context("Failed to serialize configuration")?;
-    // (a leftover from a killed run goes: one made afresh gets the mode
-    // below, which reopening an existing file would not)
-    match std::fs::remove_file(staged) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(staged)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let (uid, mut gid, mode) = match std::fs::metadata(existing) {
-            Ok(old) => (Some(old.uid()), Some(old.gid()), old.mode() & 0o7777),
-            // (a new one: the packages' 0640 for the corevpn group; with no
-            // such group, readable by all unless it holds a secret)
-            Err(_) => match crate::server::service_group() {
-                Some(group) => (None, Some(group), 0o640),
-                None if config.oauth.is_some() => (None, None, 0o600),
-                None => (None, None, 0o644),
-            },
-        };
-        // (a config holding a secret, e.g. the OAuth client secret, is
-        // never left readable by all, whatever the old one's mode)
-        let has_secret = config.oauth.is_some() || config.admin.api_key.is_some();
-        let mut mode = mode;
-        if has_secret && mode & 0o007 != 0 {
-            // (the services read it as others, e.g. Arch's root:root 0644:
-            // now as the corevpn group, which both services' users are in)
-            if mode & 0o004 != 0
-                && let Some(group) = crate::server::service_group()
-            {
-                gid = Some(group);
-                mode |= 0o040;
-            }
-            mode &= !0o007;
-        }
-        // (not permitted unless root, as setup runs on a packaged host)
-        let _ = std::os::unix::fs::fchown(&file, uid, gid);
-        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-    }
+    config
+        .write_staged(existing, staged, crate::server::service_group())
+        .context("Failed to write the configuration")?;
     Ok(())
 }
 

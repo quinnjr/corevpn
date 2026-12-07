@@ -1078,17 +1078,41 @@ impl ServerConfig {
         Ok(toml::to_string_pretty(self)?)
     }
 
+    /// Whether the config holds a secret: the OAuth client secret, the
+    /// admin API key, or an audit sink (whose credentials it may hold)
+    pub fn holds_secrets(&self) -> bool {
+        self.oauth.is_some() || self.admin.api_key.is_some() || !self.audit.sinks.is_empty()
+    }
+
     /// Save to TOML file: written beside it (beside the file a link leads
-    /// to), private while written, then renamed over it, with the old
-    /// file's mode (a new one 0600), never readable by all while it holds
-    /// a secret (the OAuth client secret, the admin API key)
+    /// to) as `write_staged` writes it, with the corevpn group if there is
+    /// one, then renamed over it
     pub fn save(&self, path: &Path) -> Result<()> {
-        let content = self.to_toml()?;
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push(".corevpn-tmp");
         let temp = path.with_file_name(name);
-        match std::fs::remove_file(&temp) {
+        let written = self
+            .write_staged(&path, &temp, group_named("corevpn"))
+            .and_then(|()| Ok(std::fs::rename(&temp, &path)?));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        written
+    }
+
+    /// Writes the config to `staged` (a leftover there is removed first),
+    /// private while written, then with the owner, group and mode of the
+    /// config at `existing`: a new one gets 0640 with `group`, or without
+    /// one 0644 (0600 if it holds a secret). A config holding a secret is
+    /// never left readable by all: one the services read as others (e.g.
+    /// root:root 0644) moves to `group` instead.
+    pub fn write_staged(&self, existing: &Path, staged: &Path, group: Option<u32>) -> Result<()> {
+        use std::io::Write;
+        let text = self.to_toml()?;
+        // (one made afresh gets the mode below, which reopening an
+        // existing file would not)
+        match std::fs::remove_file(staged) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
@@ -1100,29 +1124,36 @@ impl ServerConfig {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let written = (|| -> std::io::Result<()> {
-            use std::io::Write;
-            let mut file = options.open(&temp)?;
-            file.write_all(content.as_bytes())?;
-            file.sync_all()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut mode = match std::fs::metadata(&path) {
-                    Ok(old) => old.permissions().mode() & 0o7777,
-                    Err(_) => 0o600,
-                };
-                if self.oauth.is_some() || self.admin.api_key.is_some() {
-                    mode &= !0o007;
+        let mut file = options.open(staged)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let secret = self.holds_secrets();
+            let (uid, mut gid, mut mode) = match std::fs::metadata(existing) {
+                Ok(old) => (Some(old.uid()), Some(old.gid()), old.mode() & 0o7777),
+                Err(_) => match group {
+                    Some(group) => (None, Some(group), 0o640),
+                    None if secret => (None, None, 0o600),
+                    None => (None, None, 0o644),
+                },
+            };
+            if secret && mode & 0o007 != 0 {
+                if mode & 0o004 != 0
+                    && let Some(group) = group
+                {
+                    gid = Some(group);
+                    mode |= 0o040;
                 }
-                file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                mode &= !0o007;
             }
-            std::fs::rename(&temp, &path)
-        })();
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&temp);
-            return Err(e.into());
+            // (not permitted unless root: then it stays the caller's)
+            let _ = std::os::unix::fs::fchown(&file, uid, gid);
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
+        #[cfg(not(unix))]
+        let _ = (existing, group);
         Ok(())
     }
 
@@ -1781,6 +1812,18 @@ where
     }
 }
 
+/// The id of the group `name`, from /etc/group (none if it has no entry
+/// there)
+fn group_named(name: &str) -> Option<u32> {
+    let groups = std::fs::read_to_string("/etc/group").ok()?;
+    groups.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        (fields.next() == Some(name))
+            .then(|| fields.nth(1).and_then(|gid| gid.parse().ok()))
+            .flatten()
+    })
+}
+
 /// Deserialize a SecretString from a regular string
 fn deserialize_secret_string<'de, D>(deserializer: D) -> std::result::Result<SecretString, D::Error>
 where
@@ -2231,10 +2274,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let mut config = ServerConfig::default_config("vpn.example.com");
-        // (new: 0600)
+        // (new: 0640 for the corevpn group, else 0644 without a secret)
         config.save(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        let group = group_named("corevpn").is_some();
+        assert_eq!(mode, if group { 0o640 } else { 0o644 });
+        // (an audit sink may hold credentials)
+        let mut sink = config.clone();
+        assert!(!sink.holds_secrets());
+        sink.audit.sinks = vec![
+            toml::from_str::<AuditSinkConfig>(
+                "type = \"aws_cloudwatch\"\nregion = \"us-east-1\"\nlog_group = \"g\"\n",
+            )
+            .unwrap(),
+        ];
+        assert!(sink.holds_secrets());
         // (an old 0644 kept without a secret, not with one)
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         config.save(&path).unwrap();
