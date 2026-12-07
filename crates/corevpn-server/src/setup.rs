@@ -58,6 +58,60 @@ fn check_list_dir(list: &Path, data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Refuses `key`, the new PKI's CA key, if it is a file the services read
+/// that is no CA key: a config (the main one or an instance's), its staged
+/// copy or environment file, the OpenRC conf.d files, or another PKI file
+/// in a config's data directory (renamed over, that file would be lost,
+/// and the key left where the services read it)
+fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
+    use corevpn_config::server::same_place;
+    let mut configs = vec![config_dir.join("config.toml")];
+    if let Ok(entries) = std::fs::read_dir(config_dir) {
+        for entry in entries.flatten() {
+            let config = entry.path().join("config.toml");
+            if config.is_file() {
+                configs.push(config);
+            }
+        }
+    }
+    let mut files = vec![
+        PathBuf::from("/etc/conf.d/corevpn-server"),
+        PathBuf::from("/etc/conf.d/corevpn-web"),
+    ];
+    for config in &configs {
+        files.push(config.clone());
+        files.push(staged_config_of(config));
+        files.push(config.parent().unwrap_or(config_dir).join("environment"));
+    }
+    if let Some(file) = files.iter().find(|f| {
+        same_place(f, key)
+            || std::fs::canonicalize(f)
+                .is_ok_and(|f| std::fs::canonicalize(key).is_ok_and(|k| k == f))
+    }) {
+        anyhow::bail!(
+            "The CA key cannot be {}, which is {}: set COREVPN_CA_KEY (or \
+             security.ca_key) to another place",
+            key.display(),
+            file.display()
+        );
+    }
+    for config in &configs {
+        if let Ok(Some((dir, _))) = ServerConfig::data_dir_and_ca_key_of(config)
+            && corevpn_config::generator::clashes_with_pki_file(key, &dir)
+        {
+            anyhow::bail!(
+                "The CA key cannot be {}, a PKI file (or its staged or backup copy) \
+                 of {}'s data directory {}: set COREVPN_CA_KEY (or security.ca_key) \
+                 to another place",
+                key.display(),
+                config.display(),
+                dir.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The name setup stages the config at `config` under (beside the file a
 /// linked config leads to)
 fn staged_config_of(config: &Path) -> PathBuf {
@@ -275,6 +329,7 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
     check_other_instances_key(config_dir, data_dir, &key_path)?;
     // (refused before anything is asked, as initialize_pki_with_ca_key
     // refuses it)
+    check_key_is_no_other_file(config_dir, &key_path)?;
     if corevpn_config::generator::clashes_with_pki_file(&key_path, data_dir) {
         anyhow::bail!(
             "The CA key cannot be {}, another PKI file (or its staged or backup \
@@ -899,6 +954,26 @@ mod tests {
         // (the data directory by another spelling, made by setup)
         let cwd = std::env::current_dir().unwrap();
         assert!(check_list_dir(&cwd.join("rel-data/list.json"), Path::new("rel-data")).is_ok());
+    }
+
+    #[test]
+    fn a_key_at_a_config_or_another_data_directorys_pki_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!("[server]\ndata_dir = \"{}\"\n", old.display()),
+        )
+        .unwrap();
+        assert!(check_key_is_no_other_file(dir.path(), &dir.path().join("config.toml")).is_err());
+        assert!(check_key_is_no_other_file(dir.path(), &dir.path().join("environment")).is_err());
+        assert!(check_key_is_no_other_file(dir.path(), &old.join("ca.crt")).is_err());
+        assert!(check_key_is_no_other_file(dir.path(), &old.join("ta.key")).is_err());
+        // (elsewhere: fine)
+        assert!(
+            check_key_is_no_other_file(dir.path(), &dir.path().join("ca").join("ca.key")).is_ok()
+        );
     }
 
     #[test]
