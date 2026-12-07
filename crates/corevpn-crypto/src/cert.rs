@@ -664,6 +664,15 @@ mod tests {
         );
         assert!(!loaded.certificate_pem().contains("trailing"));
         assert!(!loaded.certificate_pem().contains('\r'));
+        // (a block with more than the certificate in it, e.g. OpenSSL's
+        // TRUSTED CERTIFICATE with its trust data: refused, never passed on)
+        let mut extra = pem::parse(ca.certificate_pem())
+            .unwrap()
+            .contents()
+            .to_vec();
+        extra.extend_from_slice(&[0x30, 0x00]);
+        let trusted = pem::encode(&pem::Pem::new("TRUSTED CERTIFICATE", extra));
+        assert!(CertificateAuthority::from_pem(&trusted, &ca.private_key_pem()).is_err());
     }
 
     #[test]

@@ -42,12 +42,20 @@ case "$1" in
             fi
         fi
 
+        # (an upgrade from another version: not a dpkg-reconfigure, or a
+        # configure run again after a failed one, which restart nothing)
+        upgraded=""
+        if [ -n "${2:-}" ] \
+            && [ "$2" != "$(dpkg-query -W -f='${Version}' corevpn-server 2>/dev/null)" ]; then
+            upgraded=1
+        fi
+
         # Keep the CA private key where only the web UI's user can open it, out of
         # the VPN server's reach, for the main config and each instance (moves a
         # key from an older install; idempotent)
         # (on an upgrade under systemd, which restarts the servers below, a
         # web UI it pauses is started after them, once)
-        if [ -n "${2:-}" ] && [ -d /run/systemd/system ]; then
+        if [ -n "${upgraded}" ] && [ -d /run/systemd/system ]; then
             COREVPN_WEB_RESTART_NEXT=1 /usr/lib/corevpn/isolate-ca-key || true
         else
             /usr/lib/corevpn/isolate-ca-key || true
@@ -56,7 +64,7 @@ case "$1" in
         # On upgrade, restart running services with the new units: the web UI
         # still runs as the old user, which can no longer read the moved CA
         # key, and the servers still watch the revocation list's old place
-        if [ -n "${2:-}" ] && [ -d /run/systemd/system ]; then
+        if [ -n "${upgraded}" ] && [ -d /run/systemd/system ]; then
             systemctl daemon-reload >/dev/null 2>&1 || true
             # (not a server that cannot read its ta.key: it would not start
             # again; isolate-ca-key said how to fix it)

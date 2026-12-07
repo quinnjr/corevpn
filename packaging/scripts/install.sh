@@ -176,7 +176,9 @@ if [[ "${INSTALL_SYSTEMD}" == "true" || "${INSTALL_OPENRC}" == "true" ]]; then
 else
     echo "If CoreVPN is running, restart its server(s) and web UI now: the CA key"
     echo "and revocation list may have moved, and a running server would keep"
-    echo "watching the list's old place"
+    echo "watching the list's old place. The web UI must now run as corevpn-web"
+    echo "(e.g. User=corevpn-web, Group=corevpn in its unit): only that user can"
+    echo "read the moved CA key and write the revocation list"
 fi
 
 # Ensure TUN device
