@@ -22,7 +22,8 @@ error_log="/var/log/corevpn-web/web${RC_SVCNAME#corevpn-web}.err"
 extra_started_commands="reload"
 
 depend() {
-    need net corevpn-server
+    # (a copy, corevpn-web.NAME, needs its own instance, corevpn-server.NAME)
+    need net "corevpn-server${RC_SVCNAME#corevpn-web}"
     use logger
 }
 
@@ -103,46 +104,97 @@ start_pre() {
 }
 
 reload() {
-    own_pidfile
+    if ! own_pidfile; then
+        eerror "${RC_SVCNAME} is not running"
+        return 1
+    fi
     ebegin "Reloading ${name}"
     start-stop-daemon --signal HUP --pidfile "${pidfile}"
     eend $?
 }
 
-# own_pidfile: records in ${pidfile} the process running this service's
-# config when ${pidfile} names none that does: one started before the
-# upgrade gave every instance (or copy) its own pidfile wrote one shared
-# file, which may hold another's process, or none for this service
+# own_pidfile: writes to ${pidfile} the process running this service's
+# command line (one started before the upgrade gave every instance, or
+# copy, its own pidfile may be named in the old shared one, or none);
+# fails (1) when none runs, (2) when that cannot be told
 own_pidfile() {
-    # (the whole command line this script runs, as its words: never
-    # another's that only begins the same)
+    # (its words, as this script runs it)
     # shellcheck disable=SC2086
     op_want="$(printf '%s\n' "${command}" ${command_args})"
-    op_runs() {
-        op_args="$(tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null)" || return 1
-        [ "${op_args}" = "${op_want}" ]
+    # (the same up to the config: e.g. one started with another --listen)
+    # shellcheck disable=SC2086
+    op_head="$(printf '%s\n' "${command}" ${command_args%% --listen *})"
+    op_nl='
+'
+    op_args() {
+        tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null
     }
-    if [ -f "${pidfile}" ] && op_runs "$(cat "${pidfile}" 2>/dev/null)"; then
-        return 0
+    op_found=""
+    if [ -f "${pidfile}" ]; then
+        op_pid="$(cat "${pidfile}" 2>/dev/null)"
+        case "${op_pid}" in
+            "" | *[!0-9]*) ;;
+            *)
+                if [ "$(op_args "${op_pid}")" = "${op_want}" ]; then
+                    op_found="${op_pid}"
+                fi
+                ;;
+        esac
     fi
-    for op_cmdline in /proc/[0-9]*/cmdline; do
-        op_pid="${op_cmdline#/proc/}"
-        op_pid="${op_pid%/cmdline}"
-        if op_runs "${op_pid}"; then
-            mkdir -p "${pidfile%/*}"
-            printf '%s\n' "${op_pid}" > "${pidfile}"
-            return 0
+    if [ -z "${op_found}" ]; then
+        op_near=""
+        for op_cmdline in /proc/[0-9]*/cmdline; do
+            op_pid="${op_cmdline#/proc/}"
+            op_pid="${op_pid%/cmdline}"
+            op_have="$(op_args "${op_pid}")" || continue
+            if [ "${op_have}" = "${op_want}" ]; then
+                op_found="${op_pid}"
+                break
+            fi
+            case "${op_have}" in
+                "${op_head}" | "${op_head}${op_nl}"*) op_near="${op_near} ${op_pid}" ;;
+            esac
+        done
+        # (none exactly: one alone started with this config, say with
+        # another --listen, is it; more cannot be told apart)
+        if [ -z "${op_found}" ] && [ -n "${op_near}" ]; then
+            set -- ${op_near}
+            if [ "$#" -gt 1 ]; then
+                eerror "${RC_SVCNAME}: processes $*, all running ${COREVPN_CONFIG:-/etc/corevpn/config.toml}, cannot be told apart: stop the right one yourself"
+                return 2
+            fi
+            op_found="$1"
         fi
-    done
-    # (none runs it: a pidfile naming another process, e.g. the shared one
-    # holding an instance's, is dropped, never signalled)
-    rm -f "${pidfile}"
+    fi
+    if [ -z "${op_found}" ]; then
+        return 1
+    fi
+    mkdir -p "${pidfile%/*}"
+    printf '%s\n' "${op_found}" > "${pidfile}"
     return 0
 }
 
-stop_pre() {
+# (stopped by the process own_pidfile finds, never by the pidfile OpenRC
+# saved at the start, which a pre-upgrade start shared between instances,
+# nor, with none, by the program's name, which every instance and web UI
+# shares)
+stop() {
+    ebegin "Stopping ${name}"
     own_pidfile
-    return 0
+    case "$?" in
+        0) ;;
+        1)
+            eend 0
+            return 0
+            ;;
+        *)
+            eend 1
+            return 1
+            ;;
+    esac
+    start-stop-daemon --stop --exec "${command}" --pidfile "${pidfile}" \
+        --retry "${retry:-TERM/30/KILL/5}"
+    eend $?
 }
 
 stop_post() {
