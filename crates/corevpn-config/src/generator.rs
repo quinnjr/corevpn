@@ -795,8 +795,24 @@ pub fn initialize_pki_with_ca_key(
         // regular file is renamed into place
         // (a leftover that cannot be removed fails here, rather than being
         // rewritten in place and renamed over a file)
+        // (a leftover that is not a file or link, e.g. a directory, stops
+        // here whatever the error: macOS gives EPERM for one unlink refuses,
+        // which would otherwise read as a directory this user cannot write)
         let removed = match fs::remove_file(&stage) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                if fs::symlink_metadata(&stage)
+                    .is_ok_and(|m| !m.is_file() && !m.file_type().is_symlink())
+                {
+                    remove_staged(&files[..i]);
+                    return Err(std::io::Error::other(format!(
+                        "{} (left by an interrupted setup?) is not a regular file and \
+                         cannot be removed ({e}): nothing was replaced",
+                        stage.display()
+                    ))
+                    .into());
+                }
+                Err(e)
+            }
             _ => Ok(()),
         };
         let written = removed
