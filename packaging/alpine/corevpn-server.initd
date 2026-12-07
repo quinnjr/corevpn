@@ -11,6 +11,8 @@ description_claim="Record the running process in this service's own pidfile"
 
 command="/usr/bin/corevpn-server"
 command_args="run --config ${COREVPN_CONFIG:-/etc/corevpn/config.toml}"
+# (as older scripts ran it, without the additions below: see own_pidfile)
+command_args_old="${command_args}"
 # (conf.d's ghost mode and extra arguments)
 if [ "${COREVPN_GHOST_MODE:-}" = yes ]; then
     command_args="${command_args} --ghost"
@@ -262,7 +264,12 @@ old_processes() {
 own_pidfile() {
     # (its words, as this script runs it)
     # shellcheck disable=SC2086
-    op_want="$(printf '%s\n' "${command}" ${command_args})"
+    # (split as OpenRC runs command_args, through eval: quotes removed,
+    # never a glob expanded)
+    op_want="$(set -f; eval "set -- ${command_args}"; printf '%s\n' "${command}" "$@")"
+    # (and, for a process an older script started, its command line,
+    # which had none of conf.d's later additions)
+    op_old="$(set -f; eval "set -- ${command_args_old}"; printf '%s\n' "${command}" "$@")"
     op_args() {
         { tr '\0' '\n' < "/proc/$1/cmdline"; } 2>/dev/null
     }
@@ -302,7 +309,9 @@ own_pidfile() {
         fi
         # (only one an older script may have started: one started since
         # has its own pidfile, checked above, never a process run by hand)
-        if [ "$(op_args "${op_pid}")" = "${op_want}" ] && before_upgrade "${op_pid}"; then
+        op_have="$(op_args "${op_pid}")"
+        if { [ "${op_have}" = "${op_want}" ] || [ "${op_have}" = "${op_old}" ]; } \
+            && before_upgrade "${op_pid}"; then
             op_found="${op_found} ${op_pid}"
         fi
     done
