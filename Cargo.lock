@@ -1214,6 +1214,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
+ "libc",
  "log",
  "nix",
  "parking_lot",
@@ -1238,6 +1239,7 @@ dependencies = [
  "tun",
  "urlencoding",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

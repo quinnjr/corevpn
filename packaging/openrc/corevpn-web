@@ -18,9 +18,6 @@ pidfile="/run/corevpn-web/${RC_SVCNAME}.pid"
 output_log="/var/log/corevpn-web/web${RC_SVCNAME#corevpn-web}.log"
 error_log="/var/log/corevpn-web/web${RC_SVCNAME#corevpn-web}.err"
 
-# Additional options
-extra_started_commands="reload"
-
 depend() {
     # (a copy, corevpn-web.NAME, needs its own instance, corevpn-server.NAME)
     # (one for the main config, with no instance of that name: the main
@@ -144,29 +141,6 @@ start_pre() {
     export COREVPN_ADMIN_PASSWORD
 
     return 0
-}
-
-reload() {
-    # (a supervised one through its supervisor, whose pidfile it is)
-    if [ -n "${supervisor:-}" ]; then
-        ebegin "Reloading ${name}"
-        supervise-daemon "${RC_SVCNAME}" --signal HUP
-        eend $?
-        return
-    fi
-    own_pidfile
-    case "$?" in
-        0) ;;
-        1)
-            eerror "${RC_SVCNAME} is not running"
-            return 1
-            ;;
-        # (own_pidfile said why)
-        *) return 1 ;;
-    esac
-    ebegin "Reloading ${name}"
-    start-stop-daemon --signal HUP --pidfile "${pidfile}"
-    eend $?
 }
 
 # own_pidfile: writes to ${pidfile} the one process running this service's

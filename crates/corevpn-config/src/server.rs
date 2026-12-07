@@ -265,6 +265,14 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
             if let Some(((at, _), _)) = comment {
                 rest = rest[..at].trim_end();
             }
+            // (an escape or other shell syntax, e.g. `a\ b` or `x;`, which
+            // the shell reads otherwise: kept as written, for the caller
+            // to refuse, never guessed)
+            if rest.contains(['\\', ';', '&', '|', '<', '>', '(', ')', '$', '`']) {
+                value = Some(rest.to_string());
+                as_written = true;
+                continue;
+            }
             // (`VAR=x cmd` sets VAR for cmd alone: the shell's stays)
             if rest.contains(char::is_whitespace) {
                 continue;
@@ -1148,9 +1156,12 @@ impl ServerConfig {
             return Ok(());
         };
         let _ = std::fs::remove_file(&temp);
+        // (a directory this user cannot write, or a config bind-mounted on
+        // its own, e.g. into a container, which no rename can replace)
         let denied = matches!(
             &e,
             crate::ConfigError::IoError(io) if io.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(io.raw_os_error(), Some(libc::EBUSY | libc::EXDEV))
         );
         if !denied || !path.is_file() {
             return Err(e);
@@ -2558,6 +2569,22 @@ mod tests {
         std::fs::write(&path, "# not filled in yet\n\n").unwrap();
         assert_eq!(ServerConfig::data_dir_and_ca_key_of(&path), Ok(None));
         assert_eq!(ServerConfig::revocation_list_of(&path), Ok(None));
+    }
+
+    #[test]
+    fn shell_syntax_in_an_unquoted_openrc_value_is_refused_not_guessed() {
+        for line in [
+            "COREVPN_CA_KEY=/srv/ca\\ keys/ca.key\n",
+            "COREVPN_CA_KEY=/x/ca.key;\n",
+        ] {
+            let (value, as_written) = env_text_value_as_written(line, "COREVPN_CA_KEY", true);
+            assert!(as_written, "{line}");
+            assert!(value.is_some());
+        }
+        let (value, as_written) =
+            env_text_value_as_written("COREVPN_CA_KEY=/x/ca.key\n", "COREVPN_CA_KEY", true);
+        assert!(!as_written);
+        assert_eq!(value.as_deref(), Some("/x/ca.key"));
     }
 
     #[test]

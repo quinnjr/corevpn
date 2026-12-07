@@ -60,7 +60,6 @@ ConfigurationDirectory=corevpn
 
 # Execution
 ExecStart=/usr/bin/corevpn-server run --config /etc/corevpn/config.toml
-ExecReload=/bin/kill -HUP $MAINPID
 
 # Restart policy
 Restart=on-failure

@@ -23,9 +23,6 @@ fi
 output_log="${log_dir}/server.log"
 error_log="${log_dir}/server.err"
 
-# Additional options
-extra_started_commands="reload"
-
 # Capabilities needed for VPN
 caps="^cap_net_admin,^cap_net_bind_service,^cap_net_raw"
 
@@ -140,29 +137,6 @@ start_pre() {
     fi
 
     return 0
-}
-
-reload() {
-    # (a supervised one through its supervisor, whose pidfile it is)
-    if [ -n "${supervisor:-}" ]; then
-        ebegin "Reloading ${name}"
-        supervise-daemon "${RC_SVCNAME}" --signal HUP
-        eend $?
-        return
-    fi
-    own_pidfile
-    case "$?" in
-        0) ;;
-        1)
-            eerror "${RC_SVCNAME} is not running"
-            return 1
-            ;;
-        # (own_pidfile said why)
-        *) return 1 ;;
-    esac
-    ebegin "Reloading ${name}"
-    start-stop-daemon --signal HUP --pidfile "${pidfile}"
-    eend $?
 }
 
 # own_pidfile: writes to ${pidfile} the one process running this service's

@@ -21,6 +21,8 @@ corevpn-crypto = { workspace = true }
 corevpn-core = { workspace = true }
 corevpn-protocol = { workspace = true }
 corevpn-config = { workspace = true }
+libc = { workspace = true }
+zeroize = { workspace = true }
 
 # Async
 tokio = { workspace = true }
