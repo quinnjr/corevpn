@@ -1885,27 +1885,26 @@ chown "${WEB_USER}:${GROUP}" "${REV_ROOT}"
 chmod 0750 "${REV_ROOT}"
 # (a lock or list an older install left there, its web UI then running as
 # the server's user, which could still hold the lock or rewrite the list:
-# a lock goes, made afresh by the web UI; a list with no other name goes to
-# the web UI's user; nobody else can rename files in the directory now)
-# (also in an instance's directory there, once it is the web UI's own)
+# a lock goes, made afresh by the web UI; a list is copied to one of the
+# web UI's user's own and renamed over it. Done as that user, which owns
+# these directories (nothing there is done as root: a name it swaps for a
+# link leads only to its own files); also in an instance's directory)
 for rev_file in "${REV_ROOT}"/*.json.lock "${REV_ROOT}"/*.json \
     "${REV_ROOT}"/*/*.json.lock "${REV_ROOT}"/*/*.json; do
-    rev_in="$(dirname "${rev_file}")"
-    if [ "${rev_in}" != "${REV_ROOT}" ] \
-        && { [ -L "${rev_in}" ] || [ "$(stat -c %U "${rev_in}" 2>/dev/null)" != "${WEB_USER}" ]; }; then
-        continue
-    fi
     if [ ! -f "${rev_file}" ] || [ -L "${rev_file}" ] \
         || [ "$(stat -c %U "${rev_file}" 2>/dev/null)" = "${WEB_USER}" ]; then
         continue
     fi
     case "${rev_file}" in
-        *.json.lock) rm -f "${rev_file}" ;;
+        *.json.lock)
+            as_user "${WEB_USER}" 'rm -f -- "$0"' "${rev_file}" \
+                || warn "could not remove ${rev_file}: remove it yourself"
+            ;;
         *)
-            if [ "$(stat -c %h "${rev_file}")" = 1 ]; then
-                chown -h "${WEB_USER}:${GROUP}" "${rev_file}" 2>/dev/null \
-                    || warn "could not give ${rev_file} to ${WEB_USER}: chown it yourself"
-            fi
+            as_user "${WEB_USER}" 'umask 022; t="$0.corevpn-tmp"; rm -f -- "$t" \
+                && cp -- "$0" "$t" && mv -f -- "$t" "$0"' "${rev_file}" \
+                || warn "could not give ${rev_file} to ${WEB_USER}: copy it as that" \
+                        "user over itself"
             ;;
     esac
 done

@@ -2167,7 +2167,10 @@ mod tests {
         config.security.tls_auth = false;
         assert!(config.client_ta_key().unwrap().is_none());
         config.security.tls_auth = true;
-        std::fs::remove_file(config.ta_key_path()).unwrap();
+        // (in a data directory no key was ever read from: one read before
+        // and gone now is an error, the server still using it)
+        let fresh = tempdir().unwrap();
+        config.server.data_dir = fresh.path().to_path_buf();
         assert!(config.client_ta_key().unwrap().is_none(), "absent");
         // What the server cannot use either (a directory, not text) means
         // no tls-auth, as for the server

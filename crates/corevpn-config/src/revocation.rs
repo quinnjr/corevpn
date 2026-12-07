@@ -119,7 +119,20 @@ impl RevocationList {
                         .parent()
                         .filter(|d| !d.as_os_str().is_empty())
                         .unwrap_or(Path::new("."));
-                    if let Ok(owner) = std::fs::metadata(dir) {
+                    // (the directory's owner manages the list; in a sticky
+                    // directory, where it may be anyone's, the list's owner
+                    // does, who alone can replace it there)
+                    let owner = std::fs::metadata(dir).ok().map(|d| {
+                        if d.mode() & 0o1000 != 0 {
+                            std::fs::symlink_metadata(path)
+                                .ok()
+                                .filter(|l| l.file_type().is_file())
+                                .unwrap_or(d)
+                        } else {
+                            d
+                        }
+                    });
+                    if let Some(owner) = owner {
                         // Only root can give it away; otherwise it is ours
                         let _ = std::os::unix::fs::fchown(
                             &created,

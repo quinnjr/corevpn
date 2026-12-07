@@ -42,8 +42,9 @@ case "$1" in
             fi
         fi
 
-        # (an upgrade from another version: not a dpkg-reconfigure, or a
-        # configure run again after a failed one, which restart nothing)
+        # (an upgrade from another version, also a configure run again after
+        # a failed one, $2 being the last version configured: not a
+        # dpkg-reconfigure, which restarts nothing)
         upgraded=""
         if [ -n "${2:-}" ] \
             && [ "$2" != "$(dpkg-query -W -f='${Version}' corevpn-server 2>/dev/null)" ]; then

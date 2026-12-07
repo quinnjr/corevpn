@@ -1560,7 +1560,29 @@ impl ServerConfig {
     /// are), must parse as an OpenVPN static key, and only that key,
     /// re-formatted, is returned: a link to any other file (e.g. the CA key)
     /// cannot carry its contents into a client config.
+    ///
+    /// Once a key was read here, none later (missing, empty, unusable) is
+    /// an error, not `None`: the running server still uses the key it read
+    /// as it started, so a config without tls-auth could not connect.
     pub fn client_ta_key(&self) -> std::io::Result<Option<String>> {
+        let path = self.ta_key_path();
+        let key = self.client_ta_key_now()?;
+        let mut seen = ta_keys_seen().lock().unwrap_or_else(|e| e.into_inner());
+        if key.is_some() {
+            seen.insert(path);
+        } else if self.security.tls_auth && seen.contains(&path) {
+            return Err(std::io::Error::other(format!(
+                "{} was a tls-auth key earlier and is none now: the running VPN \
+                 server still uses the key it started with, so no config is issued \
+                 without it. Put the key back, or restart the VPN server and then \
+                 the web UI",
+                path.display()
+            )));
+        }
+        Ok(key)
+    }
+
+    fn client_ta_key_now(&self) -> std::io::Result<Option<String>> {
         if !self.security.tls_auth {
             return Ok(None);
         }
@@ -1908,6 +1930,13 @@ impl ServerConfig {
     pub fn dh_path(&self) -> PathBuf {
         self.server.data_dir.join("dh.pem")
     }
+}
+
+/// The tls-auth key files `client_ta_key` has read a key from
+fn ta_keys_seen() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default)
 }
 
 /// Serialize a SecretString as a plain string (into a config kept private)
@@ -2372,6 +2401,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_ta_key_gone_after_one_was_read_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.path().to_path_buf();
+        config.security.tls_auth = true;
+        // (none yet: issued without, as the server runs)
+        assert!(config.client_ta_key().unwrap().is_none());
+        let key =
+            corevpn_crypto::cert::format_static_key(&corevpn_crypto::cert::generate_static_key());
+        std::fs::write(config.ta_key_path(), key).unwrap();
+        assert!(config.client_ta_key().unwrap().is_some());
+        // (gone, or emptied, since: the server still uses it)
+        std::fs::write(config.ta_key_path(), "").unwrap();
+        assert!(config.client_ta_key().is_err());
+        std::fs::remove_file(config.ta_key_path()).unwrap();
+        assert!(config.client_ta_key().is_err());
+    }
 
     #[test]
     fn a_saved_config_loads_again_with_its_secrets() {
