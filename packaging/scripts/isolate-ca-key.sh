@@ -1103,7 +1103,8 @@ mask_held() {
             if [ "$(systemctl show -p LoadState --value "${unit}" 2>/dev/null)" != masked ]; then
                 warn "${unit} could not be kept from restarting (a copy of its unit" \
                      "file in /etc/systemd/system outranks the mask): the upgrade" \
-                     "may restart it, and it will not start until its ta.key is fixed"
+                     "may restart it, and it will not start until what was named above" \
+                     "(its ta.key, or an environment file) is fixed"
             else
                 warn "${unit} is masked until this upgrade ends; should the upgrade" \
                      "fail before then, unmask it with $0 --unmask-held (or" \
@@ -1141,8 +1142,9 @@ start_enabled() {
             continue
         fi
         if [ -f "${HOLD}" ] && grep -qxF "${unit}" "${HOLD}"; then
-            warn "${unit} was stopped for the upgrade and cannot start until its" \
-                 "ta.key is fixed (see above): the VPN it serves is down until then"
+            warn "${unit} was stopped for the upgrade and is held until what was" \
+                 "named above (its ta.key, or an environment file) is fixed and $0" \
+                 "run again: the VPN it serves is down until then"
             continue
         fi
         # (the web UI's unit binds to the main server's: starting it would
@@ -1568,6 +1570,17 @@ restarted_since() {
 
 restart_running() {
     main_restarted="" rr_instances=""
+    # (an environment file that setup and this helper refuse: nothing was
+    # checked or changed, so no service is restarted, the web UI included,
+    # whatever the hold list says, e.g. one from an earlier run; the rest,
+    # a held server's pidfile claimed, a paused web UI started again, as
+    # usual)
+    rr_refused=""
+    if ! env_files_clear; then
+        rr_refused=1
+        warn "no CoreVPN service was restarted: fix the files named above," \
+             "run $0, then restart the services"
+    fi
     if [ -d /run/systemd/system ]; then
         # (with --since-mark, not a unit restarted since the mark: one
         # restart per upgrade, never two)
@@ -1577,6 +1590,9 @@ restart_running() {
         fi
         for unit in $(systemctl list-units --state=active --plain --no-legend \
             corevpn-server.service 'corevpn-server@*.service' | awk '{ print $1 }'); do
+            if [ -n "${rr_refused}" ]; then
+                break
+            fi
             if [ -f "${HOLD}" ] && grep -qxF "${unit}" "${HOLD}"; then
                 continue
             fi
@@ -1590,7 +1606,7 @@ restart_running() {
         done
         # (restarting the main server restarts the web UI with it, bound to
         # it: never a second time)
-        if [ -z "${main_restarted:-}" ] \
+        if [ -z "${main_restarted:-}" ] && [ -z "${rr_refused}" ] \
             && { [ -z "${since}" ] || ! restarted_since corevpn-web.service; }; then
             unit_do try-restart corevpn-web.service >/dev/null 2>&1 || true
         fi
@@ -1598,23 +1614,6 @@ restart_running() {
             rm -f /run/corevpn-restart-mark
         fi
     elif command -v rc-service >/dev/null 2>&1; then
-        # (a file the services source that setup and this helper refuse:
-        # nothing was checked or changed, so nothing is restarted, whatever
-        # the hold list says, e.g. one from an earlier run)
-        # (each server held, as a run refusing them holds it, its pidfile
-        # claimed; a web UI paused for this started again)
-        if ! env_files_clear; then
-            warn "no CoreVPN service was restarted: fix the files named above," \
-                 "run $0, then restart the services"
-            note_upgrade
-            for rr_script in /etc/init.d/corevpn-server /etc/init.d/corevpn-server.*; do
-                if [ -e "${rr_script}" ]; then
-                    rc-service "${rr_script##*/}" claim >/dev/null 2>&1 9>&- || true
-                fi
-            done
-            start_paused_web
-            return 0
-        fi
         # (restarting the main server restarts the web UI, which needs it,
         # with it: never a second time)
         rr_main=""
@@ -1634,7 +1633,7 @@ restart_running() {
             rc-service corevpn-server claim >/dev/null 2>&1 9>&- || true
         fi
         if ! { [ -f "${HOLD}" ] && grep -qxF corevpn-server.service "${HOLD}"; } \
-            && rc_running corevpn-server; then
+            && [ -z "${rr_refused}" ] && rc_running corevpn-server; then
             if rc-service corevpn-server restart >/dev/null 2>&1 9>&-; then
                 rr_main=1
             else
@@ -1644,7 +1643,7 @@ restart_running() {
                      "the main config too: stop that one first)"
             fi
         fi
-        if [ -z "${rr_main}" ]; then
+        if [ -z "${rr_main}" ] && [ -z "${rr_refused}" ]; then
             rc-service --ifstarted corevpn-web restart >/dev/null 2>&1 9>&- || true
         fi
         # Instances (corevpn-server.NAME, linked to the server's script, its
@@ -1713,7 +1712,7 @@ restart_running() {
                 rc-service "${svc}" claim >/dev/null 2>&1 9>&- || true
                 continue
             fi
-            if rc_running "${svc}"; then
+            if [ -z "${rr_refused}" ] && rc_running "${svc}"; then
                 if rc-service "${svc}" restart >/dev/null 2>&1 9>&-; then
                     rr_instances="${rr_instances:-} ${svc}"
                 else
@@ -1726,7 +1725,7 @@ restart_running() {
         # the new script, as its own user: once, never again after its
         # instance, corevpn-server.NAME, which it needs, restarted it
         for script in /etc/init.d/corevpn-web.*; do
-            if [ ! -e "${script}" ]; then
+            if [ ! -e "${script}" ] || [ -n "${rr_refused}" ]; then
                 continue
             fi
             case " ${rr_instances:-} " in
@@ -1849,8 +1848,9 @@ as_under() {
 # quietly), else the config's (see resolved)
 effective() {
     v="$(env_value "$(dirname "$1")/environment" "$5")"
-    # (under systemd, a value on an `export` line, which it may ignore, is
-    # taken as unset, as setup and env_overrides refuse it)
+    # (under systemd, a value on an `export` line, which it may ignore:
+    # taken as unset; a run never gets here with one, env_files_clear
+    # refusing it first, as setup does)
     if [ -n "${v}" ] && [ ! -d /run/openrc ] \
         && grep -Eq "^[[:space:]]*export[[:space:]]+$5[[:space:]]*=" \
             "$(dirname "$1")/environment" 2>/dev/null; then
@@ -2583,9 +2583,12 @@ env_files_clear() {
             fi
         done
     fi
+    # (split at newlines only, never expanded: a directory named with `[`,
+    # `*` or `?` names itself, never another)
     efc_ifs="${IFS}"
     IFS='
 '
+    set -f
     for efc_file in ${efc_files}; do
         IFS="${efc_ifs}"
         if [ ! -f "${efc_file}" ]; then
@@ -2616,6 +2619,7 @@ env_files_clear() {
             fi
         done
     done
+    set +f
     IFS="${efc_ifs}"
     return "${efc_status}"
 }

@@ -170,8 +170,9 @@ if [[ "${INSTALL_SYSTEMD}" == "true" || "${INSTALL_OPENRC}" == "true" ]]; then
     # Running services restart with the new units or scripts: the web UI as
     # its own user (it alone reads the moved CA key), the servers to follow
     # the revocation list's new place
-    # (not a server that cannot read its ta.key: it would not start again;
-    # isolate-ca-key said how to fix it)
+    # (not a held server, e.g. one that cannot read its ta.key, which would
+    # not start again; and none, nor the web UI, after an environment file
+    # was refused: isolate-ca-key said how to fix it)
     "${PREFIX}/lib/corevpn/isolate-ca-key" --restart-running || true
 else
     echo "If CoreVPN is running, restart its server(s) and web UI now: the CA key"

@@ -156,15 +156,19 @@ async fn main() -> Result<()> {
             user,
             output,
         } => {
-            let server_config = ServerConfig::load(&config)
+            let mut server_config = ServerConfig::load(&config)
                 .with_context(|| format!("Failed to load config from {:?}", config))?;
+            // (the CA key the services use, from their environment files)
+            setup::follow_service_environment(&config, &mut server_config)?;
 
             setup_cli_logging();
             generate_client_config(&server_config, &user, output.as_deref())?;
         }
         Commands::Revoke { config, user } => {
-            let server_config = ServerConfig::load(&config)
+            let mut server_config = ServerConfig::load(&config)
                 .with_context(|| format!("Failed to load config from {:?}", config))?;
+            // (the list the servers read, from their environment files)
+            setup::follow_service_environment(&config, &mut server_config)?;
             if !corevpn_config::revocation::is_valid_client_name(&user) {
                 anyhow::bail!(
                     "Invalid client name {:?}: it must be the exact certificate name \
