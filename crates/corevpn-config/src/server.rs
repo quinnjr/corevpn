@@ -1757,17 +1757,19 @@ impl ServerConfig {
                         path.display()
                     )));
                 }
-                // (a key that appeared after this process found none: the
-                // running server may still run without it, so its clients
-                // could not connect with it; refused, as for another key)
+                // (a key that appeared after this process issued without
+                // one: a VPN server started meanwhile runs without it until
+                // restarted, and its clients' configs carry it; said on
+                // every issue, as this cannot tell whether the server was
+                // restarted since: restarting the web UI ends it)
                 Some(None) => {
-                    return Err(std::io::Error::other(format!(
-                        "{} holds a tls-auth key, and held none when the web UI \
-                         started: the running VPN server may still run without it, so \
-                         no config is issued with it. Restart the VPN server and then \
-                         the web UI",
+                    tracing::warn!(
+                        "{} appeared after the web UI issued configs without a tls-auth \
+                         key: configs now carry it, so restart a VPN server started \
+                         without it (then the web UI, to end this warning)",
                         path.display()
-                    )));
+                    );
+                    return Ok(Some(key.clone()));
                 }
                 _ => {}
             }
@@ -1788,7 +1790,10 @@ impl ServerConfig {
         Ok(key)
     }
 
-    fn client_ta_key_now(&self) -> std::io::Result<Option<String>> {
+    /// The tls-auth key for client configs as [`client_ta_key`](Self::client_ta_key)
+    /// reads it, without recording what it found (e.g. for a check at
+    /// startup, before any config is issued)
+    pub fn client_ta_key_now(&self) -> std::io::Result<Option<String>> {
         if !self.security.tls_auth {
             return Ok(None);
         }
@@ -2783,9 +2788,9 @@ mod tests {
         };
         assert_eq!(seen(&config), Some(None));
         std::fs::write(config.ta_key_path(), &key).unwrap();
-        // (appeared since: refused until the services restart, as the
-        // server may still run without it)
-        assert!(config.client_ta_key().is_err());
+        // (appeared since: issued with it, with a warning each time, as
+        // the server may still run without it)
+        assert!(config.client_ta_key().unwrap().is_some());
         assert_eq!(seen(&config), Some(None));
         // (as after a restart of the web UI)
         forget_ta_key_seen(&config.ta_key_path());

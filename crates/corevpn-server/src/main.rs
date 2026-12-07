@@ -386,9 +386,11 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
         }
     }
 
-    // (once here, not on every config issued)
+    // (once here, not on every config issued; not recorded as seen, so a
+    // ta.key setup writes after this, e.g. in a Compose quick start, is
+    // issued without a warning)
     if config.security.tls_auth {
-        match config.client_ta_key() {
+        match config.client_ta_key_now() {
             Ok(Some(_)) => {}
             Ok(None) => warn!(
                 "tls-auth is on, but {} is missing or empty: client configs are issued \

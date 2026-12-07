@@ -129,22 +129,6 @@ start_pre() {
         fi
         eval "chosen_${var}=\"\${value}\""
     done
-    # (every other setting in it too, exported to the service, as systemd's
-    # EnvironmentFile= gives the unit the whole file; the places chosen
-    # above kept)
-    if [ -f "${env_file}" ]; then
-        set -a
-        . "${env_file}"
-        set +a
-        for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
-            eval "value=\"\${chosen_${var}}\""
-            unset "${var}"
-            if [ -n "${value}" ]; then
-                export "${var}=${value}"
-            fi
-        done
-    fi
-
 
     # Create necessary directories
     if [ -n "${COREVPN_USER:-}" ]; then
