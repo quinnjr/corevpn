@@ -367,11 +367,20 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
                  (run setup, or check security.ca_key / COREVPN_CA_KEY)",
                 ca_key.display()
             );
-        } else {
+        } else if e.kind() == std::io::ErrorKind::PermissionDenied {
             error!(
                 "Cannot read the CA key {}: {e}. Client configs cannot be issued until this \
                  user can (packages: see the warnings of isolate-ca-key, in /usr/lib/corevpn \
                  or <prefix>/lib/corevpn, and run it again)",
+                ca_key.display()
+            );
+        } else {
+            // (e.g. a directory or a FIFO there, a mis-mounted volume, or
+            // an I/O error: nothing the packaging helper fixes)
+            error!(
+                "Cannot use the CA key {}: {e}. Client configs cannot be issued until it \
+                 is a regular file this user can read (check security.ca_key / \
+                 COREVPN_CA_KEY and what is mounted there)",
                 ca_key.display()
             );
         }

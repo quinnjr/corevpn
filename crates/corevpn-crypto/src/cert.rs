@@ -591,19 +591,12 @@ pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
     for line in pem.lines() {
         let line = line.trim();
         match state {
+            // (text around the block, e.g. a note, is ignored, as OpenVPN
+            // ignores it: only the parsed bytes are ever used)
             0 | 2 => {
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
                 if state == 0 && line == BEGIN {
                     state = 1;
-                    continue;
                 }
-                return Err(invalid(if state == 0 {
-                    "no BEGIN line"
-                } else {
-                    "text after END"
-                }));
             }
             _ => {
                 if line == END {
@@ -627,6 +620,9 @@ pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
         }
     }
 
+    if state == 0 {
+        return Err(invalid("no BEGIN line"));
+    }
     if state != 2 {
         return Err(invalid("no END line"));
     }
@@ -949,7 +945,12 @@ mod tests {
     #[test]
     fn a_static_key_with_non_ascii_text_is_an_error_not_a_panic() {
         let mut text = format_static_key(&generate_static_key());
-        text = text.replacen("\n", "\naé", 2);
+        // (inside the block: text around it is ignored)
+        text = text.replacen(
+            "-----BEGIN OpenVPN Static key V1-----\n",
+            "-----BEGIN OpenVPN Static key V1-----\naé",
+            1,
+        );
         assert!(parse_static_key(&text).is_err());
         assert!(parse_static_key("aé").is_err());
     }
@@ -965,10 +966,17 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(parse_static_key(&hex).is_err(), "no markers");
-        assert!(
-            parse_static_key(&format!("{text}deadbeef\n")).is_err(),
-            "text after END"
+        // (text around the block is ignored, as OpenVPN ignores it: only
+        // the parsed bytes are used)
+        let noted = format!("a note\n{text}deadbeef\n");
+        assert_eq!(
+            parse_static_key(&noted).unwrap(),
+            parse_static_key(&text).unwrap(),
+            "text around the block"
         );
+        assert!(parse_static_key("a note\n").is_err(), "no BEGIN");
+        let unended = text.replacen("-----END OpenVPN Static key V1-----", "", 1);
+        assert!(parse_static_key(&unended).is_err(), "no END");
         let longer = text.replacen("-----END", "00\n-----END", 1);
         assert!(parse_static_key(&longer).is_err(), "more than 256 bytes");
         let odd = text.replacen("-----END", "0\n-----END", 1);

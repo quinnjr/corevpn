@@ -1564,7 +1564,9 @@ impl ServerConfig {
     ///
     /// Once a key was read here, none later (missing, empty, unusable) is
     /// an error, not `None`: the running server still uses the key it read
-    /// as it started, so a config without tls-auth could not connect.
+    /// as it started, so a config without tls-auth could not connect. So
+    /// after turning tls-auth off by removing ta.key (rather than with
+    /// `security.tls_auth = false`), restart the web UI after the server.
     pub fn client_ta_key(&self) -> std::io::Result<Option<String>> {
         let path = self.ta_key_path();
         let key = self.client_ta_key_now()?;

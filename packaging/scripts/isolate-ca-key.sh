@@ -630,16 +630,14 @@ ta_key_malformed() {
                 }
                 return out
             }
-            # (as parse_static_key: comments and blank lines around one
-            # BEGIN ... END block of whole hex bytes, 256 of them)
+            # (as parse_static_key: any text around one BEGIN ... END block
+            # of whole hex bytes, 256 of them)
             function line(l,   k, b) {
                 l = trim(l)
                 if (l != "") { blank = 0 }
                 if (bad) { return }
                 if (state != 1) {
-                    if (l == "" || substr(l, 1, 2) == "23") { return }
-                    if (state == 0 && l == BEGIN_HEX) { state = 1; return }
-                    bad = 1
+                    if (state == 0 && l == BEGIN_HEX) { state = 1 }
                     return
                 }
                 if (l == END_HEX) { state = 2; return }
