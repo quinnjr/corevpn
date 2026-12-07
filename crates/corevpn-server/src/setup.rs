@@ -315,8 +315,10 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
         };
         if let Some(own) = own {
             // (shell syntax this reading cannot follow, e.g. `$VAR`: setup's
-            // own value, which the shell gave it from that file, counts)
-            if theirs.contains(['$', '`', '\\']) {
+            // own value, which the shell gave it from that file, counts;
+            // under OpenRC one such is refused above, and what is left is a
+            // single-quoted literal, compared as a path)
+            if theirs.contains(['$', '`', '\\']) && !Path::new("/run/openrc").is_dir() {
                 eprintln!(
                     "Note: {} sets {var} with shell syntax ({theirs}): using {} from \
                      setup's environment; make sure the services get the same",
@@ -638,6 +640,12 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     let staged_config = staged_config_of(&config_path);
     let config_path = std::fs::canonicalize(&config_path).unwrap_or(config_path);
     stage_config(&config, &config_path, &staged_config).context("Failed to save configuration")?;
+    // (one mounted on its own is rewritten in place: refused now, if that
+    // would be, never once the new PKI is in place)
+    if let Err(e) = config.check_saves_in_place(&config_path) {
+        let _ = std::fs::remove_file(&staged_config);
+        return Err(anyhow::Error::new(e).context("Failed to save configuration"));
+    }
 
     print!("  Generating PKI (certificates)... ");
     // (progress only: a closed stdout never stops setup between steps)

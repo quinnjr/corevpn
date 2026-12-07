@@ -135,13 +135,53 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
-                "{} quotes {var} with other text after the quote, which the services \
-                 read otherwise: quote only the value",
+                "{} sets {var} in a way the services read otherwise than setup can \
+                 (text after a closing quote, or shell syntax their shell expands \
+                 or reads, e.g. `$`, a backslash or `;`): write the plain path, \
+                 quoted as a whole if at all, with nothing the shell expands",
                 file.display()
             ),
         ));
     }
     Ok(value)
+}
+
+/// Whether `path` is a mount point of its own (e.g. a file bind-mounted
+/// into a container), as /proc/self/mountinfo lists them; false where that
+/// cannot be told
+pub fn is_mount_point(path: &Path) -> bool {
+    let Ok(real) = path.canonicalize() else {
+        return false;
+    };
+    let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    info.lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .any(|point| Path::new(&unescape_mountinfo(point)) == real)
+}
+
+/// A mountinfo field with its octal escapes (`\040` for a blank) decoded
+fn unescape_mountinfo(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let octal = bytes
+            .get(i + 1..i + 4)
+            .filter(|d| d.iter().all(|b| (b'0'..=b'7').contains(b)));
+        match (bytes[i], octal) {
+            (b'\\', Some(d)) => {
+                out.push((d[0] - b'0') * 64 + (d[1] - b'0') * 8 + (d[2] - b'0'));
+                i += 4;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Whether `text` assigns `var` on an `export` line
@@ -273,7 +313,10 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
             // (an escape or other shell syntax, e.g. `a\ b` or `x;`, which
             // the shell reads otherwise: kept as written, for the caller
             // to refuse, never guessed)
-            if rest.contains(['\\', ';', '&', '|', '<', '>', '(', ')', '$', '`']) {
+            if rest.contains([
+                '\\', ';', '&', '|', '<', '>', '(', ')', '$', '`', '"', '\'', '*', '?', '[',
+            ]) || rest.starts_with('~')
+            {
                 value = Some(rest.to_string());
                 as_written = true;
                 continue;
@@ -1173,8 +1216,7 @@ impl ServerConfig {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            if self.holds_secrets() && std::fs::metadata(&path)?.permissions().mode() & 0o004 != 0 {
+            if self.secret_readable_by_all(&path)? {
                 return Err(crate::ConfigError::ValidationError(format!(
                     "{} cannot be replaced ({e}), and rewriting it in place would \
                      leave the config's secret readable by all: make it readable \
@@ -1227,6 +1269,39 @@ impl ServerConfig {
             }
             return Err(e.into());
         }
+        Ok(())
+    }
+
+    /// Whether the config holds a secret that `path`, rewritten in place,
+    /// would leave readable by all
+    #[cfg(unix)]
+    fn secret_readable_by_all(&self, path: &Path) -> Result<bool> {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(self.holds_secrets() && std::fs::metadata(path)?.permissions().mode() & 0o004 != 0)
+    }
+
+    /// Refuses, before anything else changes, a save to `path` that only a
+    /// rewrite in place can make (a config mounted on its own, e.g. into a
+    /// container, which no rename replaces) and that [`save`](Self::save)
+    /// would refuse there: a secret left readable by all, or a file this
+    /// user cannot write
+    pub fn check_saves_in_place(&self, path: &Path) -> Result<()> {
+        if !path.is_file() || !is_mount_point(path) {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            if self.secret_readable_by_all(path)? {
+                return Err(crate::ConfigError::ValidationError(format!(
+                    "{} is mounted on its own, so it is rewritten in place, which \
+                     would leave the config's secret readable by all: make it \
+                     readable only by the services first (e.g. `chgrp corevpn` and \
+                     `chmod 0640`)",
+                    path.display()
+                )));
+            }
+        }
+        std::fs::OpenOptions::new().write(true).open(path)?;
         Ok(())
     }
 
@@ -2588,8 +2663,22 @@ mod tests {
     }
 
     #[test]
+    fn mountinfo_escapes_are_decoded() {
+        assert_eq!(
+            unescape_mountinfo("/etc/core\\040vpn/config.toml"),
+            "/etc/core vpn/config.toml"
+        );
+        assert_eq!(unescape_mountinfo("/a\\b\\0"), "/a\\b\\0");
+        assert!(is_mount_point(Path::new("/")));
+        assert!(!is_mount_point(Path::new("/nonexistent-corevpn-test")));
+    }
+
+    #[test]
     fn shell_syntax_in_an_unquoted_openrc_value_is_refused_not_guessed() {
         for line in [
+            "COREVPN_CA_KEY=/var/lib/corevpn-ca/\"office\".key\n",
+            "COREVPN_CA_KEY=~corevpn/ca.key\n",
+            "COREVPN_CA_KEY=/x/*.key\n",
             "COREVPN_CA_KEY=/srv/ca\\ keys/ca.key\n",
             "COREVPN_CA_KEY=/x/ca.key;\n",
         ] {

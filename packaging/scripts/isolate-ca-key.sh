@@ -236,7 +236,7 @@ env_value() {
                 sub(/[ \t\r\f\v]+#.*$/, "", v)
                 # (an escape or other shell syntax, which the shell reads
                 # otherwise, as setup refuses it: kept as written)
-                if (v ~ /[\\;&|<>()$`]/) { last = v; kept = 1; next }
+                if (v ~ /[\\;&|<>()$`"\047*?[]/ || v ~ /^~/) { last = v; kept = 1; next }
                 # (`VAR=x cmd` sets VAR for cmd alone: the shell value stays)
                 if (v ~ /[ \t\r\f\v]/) { next }
             }
