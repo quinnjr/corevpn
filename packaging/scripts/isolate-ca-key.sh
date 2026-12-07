@@ -333,10 +333,13 @@ env_overrides() {
 # set_env VAR VALUE: sets VAR to VALUE wherever env_files (from
 # env_overrides) set it, keeping each file's owner and mode
 set_env() {
-    # (unquoted, so a blank, quote or backslash would change its meaning)
+    # (unquoted, so a blank, quote, backslash or other character the
+    # OpenRC scripts' shell reads (they source the file as root) would
+    # change its meaning, or run as a command: the ones env_value refuses)
     case "$2" in
-        *\"* | *\'* | *\\* | *[[:space:]]*)
-            warn "not naming $2 for $1 in ${env_files}: a quote, backslash or blank in the path"
+        *\"* | *\'* | *\\* | *[[:space:]]* | *[\;\&\|\<\>\(\)\$\`\*\?\[]* | \~*)
+            warn "not naming $2 for $1 in ${env_files}: a quote, backslash, blank or" \
+                 "other shell syntax in the path"
             return 1
             ;;
     esac

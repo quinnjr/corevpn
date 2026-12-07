@@ -165,6 +165,25 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `dir` and those of its ancestors that do not exist yet, deepest first
+fn missing_dirs(dir: &Path) -> Vec<PathBuf> {
+    dir.ancestors()
+        .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// Removes the directories `made` (from [`missing_dirs`]), deepest first,
+/// each only if empty: what a refused setup made, never anything in them
+fn remove_made(made: &[PathBuf]) {
+    let mut made = made.to_vec();
+    made.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    made.dedup();
+    for dir in made {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 /// The name setup stages the config at `config` under (beside the file a
 /// linked config leads to)
 fn staged_config_of(config: &Path) -> PathBuf {
@@ -640,30 +659,33 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     config
         .check_saves_in_place(&config_path)
         .context("Failed to save configuration")?;
-    // (the directories only once nothing above refuses; one this run made
-    // is removed again if staging the config refuses, so a refused setup
+    // (the directories only once nothing above refuses; those this run
+    // made are removed again if a later step refuses, so a refused setup
     // leaves nothing)
-    let new_config_dir = !config_dir.exists();
-    std::fs::create_dir_all(&config_dir).context("Failed to create config directory")?;
-    let staged = stage_config(&config, &config_path, &staged_config)
-        .context("Failed to save configuration")
+    let mut made = missing_dirs(&config_dir);
+    made.extend(missing_dirs(data_dir));
+    let staged = std::fs::create_dir_all(&config_dir)
+        .context("Failed to create config directory")
+        .and_then(|()| {
+            stage_config(&config, &config_path, &staged_config)
+                .context("Failed to save configuration")
+        })
         .and_then(|()| {
             std::fs::create_dir_all(data_dir).context("Failed to create data directory")
         });
     if let Err(e) = staged {
         let _ = std::fs::remove_file(&staged_config);
-        if new_config_dir {
-            let _ = std::fs::remove_dir(&config_dir);
-        }
+        remove_made(&made);
         return Err(e);
     }
 
     print!("  Generating PKI (certificates)... ");
     // (progress only: a closed stdout never stops setup between steps)
     let _ = io::stdout().flush();
-    let made = initialize_pki_with_ca_key(data_dir, &config.ca_key_path(), &public_host, "CoreVPN");
-    if let Err(e) = made {
+    let pki = initialize_pki_with_ca_key(data_dir, &config.ca_key_path(), &public_host, "CoreVPN");
+    if let Err(e) = pki {
         let _ = std::fs::remove_file(&staged_config);
+        remove_made(&made);
         return Err(anyhow::Error::new(e).context("Failed to initialize PKI"));
     }
     // Readable by the corevpn group at once (the packaged web UI's), not
@@ -1008,6 +1030,23 @@ fn setup_okta_oauth(theme: &ColorfulTheme) -> Result<corevpn_config::server::OAu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_setup_removes_only_the_directories_it_made() {
+        let root = tempfile::tempdir().unwrap();
+        let existing = root.path().join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        let config_dir = existing.join("etc/corevpn");
+        let data_dir = root.path().join("var/lib/corevpn");
+        let mut made = missing_dirs(&config_dir);
+        made.extend(missing_dirs(&data_dir));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        remove_made(&made);
+        assert!(existing.is_dir());
+        assert!(!existing.join("etc").exists());
+        assert!(!root.path().join("var").exists());
+    }
 
     #[test]
     fn a_key_in_the_data_directory_is_found_by_any_spelling() {

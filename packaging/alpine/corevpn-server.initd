@@ -13,7 +13,9 @@ command_background=true
 
 # (one each for an instance, corevpn-server.NAME, a link to this script:
 # never another's process to stop)
-pidfile="/run/corevpn/${RC_SVCNAME}.pid"
+# (in root's /run, never a directory its user can write: root writes
+# and trusts it)
+pidfile="/run/${RC_SVCNAME}.pid"
 # (an instance, perhaps another user's, logs in a directory of its own,
 # which that user can write)
 log_dir=/var/log/corevpn
@@ -143,6 +145,15 @@ start_pre() {
 # whole command line (one started before the upgrade gave every instance,
 # or copy, its own pidfile may be named in the old shared one, or none);
 # fails (1) when none runs, (2) when that cannot be told: never a guess
+# read_pid FILE: the PID in FILE, a plain file (never through a link, nor
+# from a FIFO or the like, which an older script's directory, its user's,
+# may hold)
+read_pid() {
+    if [ -f "$1" ] && [ ! -L "$1" ]; then
+        head -c 32 "$1" 2>/dev/null
+    fi
+}
+
 own_pidfile() {
     # (its words, as this script runs it)
     # shellcheck disable=SC2086
@@ -158,10 +169,7 @@ own_pidfile() {
     # counts)
     # (never through a link, nor from a FIFO or the like: the pidfile's
     # directory is the service user's, and this runs as root)
-    op_pid=""
-    if [ -f "${pidfile}" ] && [ ! -L "${pidfile}" ]; then
-        op_pid="$(head -c 32 "${pidfile}" 2>/dev/null)"
-    fi
+    op_pid="$(read_pid "${pidfile}")"
     op_nl='
 '
     case "${op_pid}" in
@@ -201,7 +209,11 @@ own_pidfile() {
         # arguments, e.g. a config conf.d named before it changed, or
         # another instance's in a pidfile shared before the upgrade: told,
         # never taken for this one, nor left to run alongside a new one)
-        op_pid="$(cat "${pidfile}" 2>/dev/null)"
+        # (or, for one an older script started, its pidfile there)
+        op_pid="$(read_pid "${pidfile}")"
+        if [ -z "${op_pid}" ]; then
+            op_pid="$(read_pid "/run/corevpn/${RC_SVCNAME}.pid")"
+        fi
         case "${op_pid}" in
             "" | *[!0-9]*) ;;
             *)
@@ -217,16 +229,7 @@ own_pidfile() {
         esac
         return 1
     fi
-    mkdir -p "${pidfile%/*}"
-    # (written in root's /run and renamed over the name, never through a
-    # link the service user put there)
-    op_tmp="$(mktemp /run/.corevpn-pid.XXXXXX)" || return 2
-    printf '%s\n' "$1" > "${op_tmp}"
-    if ! mv -f "${op_tmp}" "${pidfile}"; then
-        rm -f "${op_tmp}"
-        return 2
-    fi
-    return 0
+    printf '%s\n' "$1" > "${pidfile}"
 }
 
 # (stopped by the process own_pidfile finds, never by the pidfile OpenRC
@@ -272,10 +275,7 @@ started_at() {
 # (its pidfile is this script's own, naming the process it started: see
 # own_pidfile)
 start_post() {
-    sp_pid=""
-    if [ -f "${pidfile}" ] && [ ! -L "${pidfile}" ]; then
-        sp_pid="$(head -c 32 "${pidfile}" 2>/dev/null)"
-    fi
+    sp_pid="$(read_pid "${pidfile}")"
     sp_at="$(started_at "${sp_pid}")"
     if [ -n "${sp_at}" ]; then
         service_set_value own_pidfile "${sp_pid}:${sp_at}"
