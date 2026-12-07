@@ -37,7 +37,10 @@ depend() {
 # root, is root's alone (as is its directory): one another user can write
 # would let that user run commands as root
 env_file_safe() {
-    for ef_path in "$1" "${1%/*}"; do
+    # (the file a link leads to, and its directory: whoever can write that
+    # can replace it)
+    ef_file="$(readlink -f "$1" 2>/dev/null)" || return 1
+    for ef_path in "${ef_file}" "${ef_file%/*}"; do
         ef_stat="$(stat -L -c '%u %a' "${ef_path}" 2>/dev/null)" || return 1
         ef_mode="${ef_stat#* }"
         ef_mode="00${ef_mode}"
@@ -144,6 +147,13 @@ start_pre() {
 }
 
 reload() {
+    # (a supervised one through its supervisor, whose pidfile it is)
+    if [ -n "${supervisor:-}" ]; then
+        ebegin "Reloading ${name}"
+        supervise-daemon "${RC_SVCNAME}" --signal HUP
+        eend $?
+        return
+    fi
     own_pidfile
     case "$?" in
         0) ;;
@@ -170,26 +180,22 @@ own_pidfile() {
     op_args() {
         { tr '\0' '\n' < "/proc/$1/cmdline"; } 2>/dev/null
     }
-    # (a pidfile this script wrote, starting the service (see start_post),
-    # names its process even after conf.d changed its arguments, as long
-    # as it runs this program's subcommand; one a script before this
-    # release wrote may be another instance's, shared: only its whole
-    # command line counts)
+    # (a pidfile this script wrote, starting the service, names its process
+    # even after conf.d changed its arguments, as long as that is still the
+    # process start_post recorded (its PID and start time: never another
+    # that took the PID after a crash); one a script before this release
+    # wrote may be another instance's, shared: only its whole command line
+    # counts)
     op_pid="$(cat "${pidfile}" 2>/dev/null)"
     op_nl='
 '
-    # (the program and its subcommand, `run` or `web`)
-    op_kind="${command}${op_nl}${command_args%% *}"
     case "${op_pid}" in
         "" | *[!0-9]*) ;;
         *)
             op_have="$(op_args "${op_pid}")"
             if [ "${op_have}" = "${op_want}" ] \
-                || { [ "$(service_get_value own_pidfile 2>/dev/null)" = 1 ] \
-                    && case "${op_have}" in
-                        "${op_kind}" | "${op_kind}${op_nl}"*) true ;;
-                        *) false ;;
-                    esac; }; then
+                || [ "$(service_get_value own_pidfile 2>/dev/null)" \
+                    = "${op_pid}:$(started_at "${op_pid}")" ]; then
                 return 0
             fi
             ;;
@@ -269,9 +275,26 @@ stop() {
     eend $?
 }
 
-# (its pidfile is this script's own: see own_pidfile)
+# started_at PID: when process PID started (in clock ticks since boot), or
+# nothing
+started_at() {
+    sa_stat="$(cat "/proc/$1/stat" 2>/dev/null)" || return 0
+    # (the fields after the command's name, which may hold blanks and
+    # parentheses: the 22nd field is the 20th of these)
+    # shellcheck disable=SC2086
+    set -- ${sa_stat##*) }
+    shift 19
+    printf '%s' "${1:-}"
+}
+
+# (its pidfile is this script's own, naming the process it started: see
+# own_pidfile)
 start_post() {
-    service_set_value own_pidfile 1
+    sp_pid="$(cat "${pidfile}" 2>/dev/null)"
+    sp_at="$(started_at "${sp_pid}")"
+    if [ -n "${sp_at}" ]; then
+        service_set_value own_pidfile "${sp_pid}:${sp_at}"
+    fi
 }
 
 stop_post() {

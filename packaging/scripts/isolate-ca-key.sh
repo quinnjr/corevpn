@@ -1228,6 +1228,12 @@ restart_running() {
             case " ${rr_instances:-} " in
                 *" corevpn-server${script##*/corevpn-web} "*) continue ;;
             esac
+            # (one with no instance of its name needs the main server:
+            # restarted with it already)
+            if [ ! -e "/etc/init.d/corevpn-server${script##*/corevpn-web}" ] \
+                && [ -n "${rr_main}" ]; then
+                continue
+            fi
             rc-service --ifstarted "${script##*/}" restart >/dev/null 2>&1 9>&- || true
         done
     fi
