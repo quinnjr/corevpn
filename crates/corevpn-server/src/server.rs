@@ -3499,6 +3499,12 @@ pub(crate) fn share_ta_key(ta_key: &Path, service_group: Option<u32>) -> bool {
     }
     match file.set_permissions(std::fs::Permissions::from_mode(mode | 0o040)) {
         Ok(()) => true,
+        // (a read-only mount, e.g. ghost mode's, with no web UI to share it
+        // with: nothing to warn about)
+        Err(e) if e.raw_os_error() == Some(nix::libc::EROFS) => {
+            debug!("Not sharing {}: read-only filesystem", ta_key.display());
+            false
+        }
         Err(e) => {
             warn!(
                 "Could not make {} readable by its group (the web UI cannot put it in \
