@@ -124,13 +124,7 @@ impl CertificateAuthority {
             pem::EncodeConfig::new().set_line_ending(pem::LineEnding::LF),
         );
 
-        Certificate {
-            cert_pem: cert_pem.clone(),
-            key_pem: String::new(),
-            ca_pem: cert_pem.clone(),
-        }
-        .validate_expiration()?;
-
+        // (current: checked with the rest by check_ca_certificate, above)
         Ok(Self { issuer, cert_pem })
     }
 
@@ -652,7 +646,8 @@ pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
 /// Whether `cert_pem`, a CA certificate file, is one CoreVPN can issue
 /// from, as [`CertificateAuthority::from_pem`] checks it without its key
 /// (e.g. at the web UI's start, to say at once what every issue would
-/// fail on): its first PEM block a CERTIFICATE, of a self-signed CA
+/// fail on): its first PEM block a CERTIFICATE, of a self-signed CA,
+/// valid now
 pub fn check_ca_certificate(cert_pem: &str) -> Result<()> {
     let der = pem::parse(cert_pem).map_err(|e| {
         CryptoError::InvalidPem(format!("Failed to parse CA certificate PEM: {}", e))
@@ -685,7 +680,13 @@ pub fn check_ca_certificate(cert_pem: &str) -> Result<()> {
                 .into(),
         ));
     }
-    Ok(())
+    // (current: an expired one, or one not valid yet, issues nothing)
+    Certificate {
+        cert_pem: pem::encode(&der),
+        key_pem: String::new(),
+        ca_pem: String::new(),
+    }
+    .validate_expiration()
 }
 
 /// Whether `a` and `b` are one name however their strings are encoded:
@@ -694,13 +695,17 @@ pub fn check_ca_certificate(cert_pem: &str) -> Result<()> {
 /// names (ASCII case, and runs of ASCII blanks), RDN by RDN, each of as many
 /// attributes; any other value the same bytes
 fn same_name(a: &x509_cert::name::Name, b: &x509_cert::name::Name) -> bool {
-    use x509_cert::der::{Tag, Tagged};
+    use x509_cert::der::Tagged;
+    // (as OpenSSL decodes them to compare: by universal tag number; a
+    // UniversalString, which der cannot parse, never gets here)
     let text = |any: &x509_cert::der::Any| -> Option<String> {
-        match any.tag() {
-            Tag::Utf8String | Tag::PrintableString | Tag::Ia5String => {
-                std::str::from_utf8(any.value()).ok().map(str::to_string)
-            }
-            Tag::BmpString => {
+        match u8::from(any.tag()) {
+            // (UTF8String, PrintableString, IA5String, VisibleString)
+            0x0c | 0x13 | 0x16 | 0x1a => std::str::from_utf8(any.value()).ok().map(str::to_string),
+            // (TeletexString, read as Latin-1, as OpenSSL reads it)
+            0x14 => Some(any.value().iter().map(|&b| char::from(b)).collect()),
+            // (BMPString, UTF-16)
+            0x1e => {
                 let units = any.value();
                 if units.len() % 2 != 0 {
                     return None;
@@ -714,10 +719,11 @@ fn same_name(a: &x509_cert::name::Name, b: &x509_cert::name::Name) -> bool {
             _ => None,
         }
     };
-    // (folded as OpenSSL compares names: ASCII case, and ASCII blanks at
-    // the ends and repeated inside; never other letters or spaces)
+    // (folded as OpenSSL compares names: ASCII case, and ASCII blanks, a
+    // vertical tab among them, at the ends and repeated inside; never other
+    // letters or spaces)
     let fold = |t: String| {
-        t.split(|c: char| c.is_ascii_whitespace())
+        t.split(|c: char| c.is_ascii_whitespace() || c == '\x0b')
             .filter(|w| !w.is_empty())
             .collect::<Vec<_>>()
             .join(" ")
@@ -741,6 +747,19 @@ fn same_name(a: &x509_cert::name::Name, b: &x509_cert::name::Name) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_expired_ca_is_said_without_its_key() {
+        let key = KeyPair::generate_for(ISSUANCE_ALGORITHM).unwrap();
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let now = SystemTime::now();
+        params.not_before = (now - days(60)).into();
+        params.not_after = (now - days(1)).into();
+        let cert = params.self_signed(&key).unwrap();
+        let said = check_ca_certificate(&cert.pem()).unwrap_err();
+        assert!(said.to_string().contains("expired"), "{said}");
+    }
 
     #[test]
     fn a_root_whose_names_are_encoded_differently_is_self_signed() {
@@ -846,6 +865,20 @@ mod tests {
         let twice =
             x509_cert::name::RdnSequence(vec![x509_cert::name::RelativeDistinguishedName(rdn)]);
         assert!(!same_name(&twice, &once));
+        // (one name in other string types, a vertical tab among its blanks)
+        let typed = |tag: u8, bytes: &[u8]| {
+            let value = x509_cert::der::Any::new(
+                x509_cert::der::Tag::try_from(tag).unwrap(),
+                bytes.to_vec(),
+            )
+            .unwrap();
+            x509_cert::name::RdnSequence(vec![x509_cert::name::RelativeDistinguishedName(
+                SetOfVec::try_from(vec![atv(value)]).unwrap(),
+            )])
+        };
+        let utf8_ca = typed(0x0c, b"Caf\xc3\xa9 CA");
+        assert!(same_name(&utf8_ca, &typed(0x14, b"Caf\xe9 CA")));
+        assert!(same_name(&typed(0x1a, b"a\x0bCA"), &typed(0x0c, b"a CA")));
         assert!(same_name(&cn_a, &dn(&[(DnType::CommonName, "a")])));
         assert!(!same_name(&cn_a, &dn(&[(DnType::OrganizationName, "a")])));
         assert!(!same_name(

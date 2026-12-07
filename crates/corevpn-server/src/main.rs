@@ -223,12 +223,26 @@ async fn main() -> Result<()> {
 /// if it is there and cannot be: e.g. an intermediate CA's, which this
 /// version no longer issues from
 fn ca_certificate_problem(path: &std::path::Path) -> Option<String> {
-    let text = corevpn_config::generator::read_regular_file(path, 1 << 20).ok()?;
+    // (none: nothing said here, the CA key's check says it; one this user
+    // cannot read, or no regular text file, said, as every issue fails on
+    // it too)
+    let text = match corevpn_config::generator::read_regular_file(path, 1 << 20) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(format!(
+                "Cannot read the CA certificate {}: {e}. Client configs cannot be issued \
+                 until it is a regular text file this user can read (check \
+                 server.data_dir and what is mounted there)",
+                path.display()
+            ));
+        }
+    };
     let e = corevpn_crypto::cert::check_ca_certificate(&text).err()?;
     Some(format!(
         "Cannot issue client configs from the CA certificate {}: {e}. Every request to \
-         issue one fails until it is a self-signed root CA's: run setup to make a new CA \
-         (client configs issued before must then be reissued)",
+         issue one fails until it is a current, self-signed root CA's: run setup to make \
+         a new CA (client configs issued before must then be reissued)",
         path.display()
     ))
 }
@@ -649,5 +663,10 @@ mod tests {
         std::fs::write(&path, relabelled).unwrap();
         let said = super::ca_certificate_problem(&path).unwrap();
         assert!(said.contains("run setup"), "{said}");
+        // (a directory there: said too, never silently)
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let said = super::ca_certificate_problem(&path).unwrap();
+        assert!(said.contains("Cannot read"), "{said}");
     }
 }
