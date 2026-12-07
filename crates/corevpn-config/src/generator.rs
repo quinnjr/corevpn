@@ -421,17 +421,13 @@ fn owner_of(like: &Path, dir: &Path, root_yields: bool) -> Option<std::fs::Metad
             }
         }
     }
-    // (nor an old file's owner, when that is the directory's own, e.g. a
-    // CA key an older setup gave the server's user)
+    // (nor an old file's owner other than root, e.g. a CA key an older
+    // setup gave the server's user: the writer's instead)
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if !root_yields {
-            if let (Some(f), Some(d)) = (&file, &dir) {
-                if f.uid() != 0 && f.uid() == d.uid() {
-                    return None;
-                }
-            }
+        if !root_yields && file.as_ref().is_some_and(|f| f.uid() != 0) {
+            return None;
         }
     }
     file.or_else(|| dir.filter(|_| root_yields))
@@ -621,10 +617,20 @@ fn rewrite_in_place(path: &Path, content: &[u8], mode: u32) -> std::io::Result<(
 /// Whether `path` is anywhere under `data_dir` (e.g. `keys/ca.key`): a
 /// CA key there never takes the directory's owner, the server's user
 fn in_data_dir(path: &Path, data_dir: &Path) -> bool {
-    // (resolved, `..` and links followed: never `data/../elsewhere`)
+    // (its directory resolved, `..` and links followed: never
+    // `data/../elsewhere`; its own name never followed, so a link planted
+    // at it, e.g. by the data directory's owner, is still in it)
     use crate::server::joined;
-    let path = joined(path, Path::new("."));
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
     let data_dir = joined(data_dir, Path::new("."));
+    let path = joined(dir, Path::new(".")).join(name);
     path != data_dir && path.starts_with(&data_dir)
 }
 
@@ -2000,6 +2006,12 @@ mod tests {
         assert!(!in_data_dir(&data, &data));
         // (out of it through `..`)
         assert!(!in_data_dir(&data.join("..").join("ca.key"), &data));
+        // (a link planted at its name, leading out: still in it)
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc/hostname", data.join("planted.key")).unwrap();
+            assert!(in_data_dir(&data.join("planted.key"), &data));
+        }
         assert!(!in_data_dir(
             &data.join("keys").join("..").join("..").join("k"),
             &data
@@ -2033,15 +2045,12 @@ mod tests {
         // (a new CA key in the server's data directory: never the
         // directory's owner, the server's user, but the writer's)
         assert!(owner_of(&dir.path().join("new.key"), dir.path(), false).is_none());
-        // (nor an old key's owner, when that is the directory's own; any
-        // other's it keeps, e.g. root's)
-        let mine =
-            std::fs::metadata(&key).unwrap().uid() == std::fs::metadata(dir.path()).unwrap().uid();
+        // (nor an old key's owner other than root's, which it keeps)
         let kept = owner_of(&key, dir.path(), false);
-        if mine && !nix::unistd::geteuid().is_root() {
-            assert!(kept.is_none());
-        } else {
+        if nix::unistd::geteuid().is_root() {
             assert_eq!(ino(kept), ino(std::fs::metadata(&key).ok()));
+        } else {
+            assert!(kept.is_none());
         }
     }
 

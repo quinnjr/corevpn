@@ -216,25 +216,49 @@ fn env_text_value(text: &str, var: &str, openrc: bool) -> Option<String> {
     env_text_value_as_written(text, var, openrc).0
 }
 
-/// Whether `line`, as the shell reads it, may set `var` beside another
-/// word: `var=` after the first word (up to a comment), or first and
-/// followed by another assignment
+/// Whether `line`, as the shell reads it, may set `var` after another
+/// word: a word starting outside quotes, after the first and before a
+/// comment, that begins with `var=` (never text inside another value, e.g.
+/// `X="a VAR=b"`)
 fn sets_beside_another(line: &str, var: &str) -> bool {
-    let words: Vec<&str> = line
-        .split_whitespace()
-        .take_while(|w| !w.starts_with('#'))
-        .collect();
-    let sets = |w: &str, name: &str| w.strip_prefix(name).is_some_and(|r| r.starts_with('='));
-    let assigns = |w: &str| {
-        w.split_once('=').is_some_and(|(name, _)| {
-            name.chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
-    };
-    words.iter().skip(1).any(|w| sets(w, var))
-        || (words.len() > 1 && sets(words[0], var) && assigns(words[1]))
+    let mut quote = None;
+    let mut in_word = false;
+    let mut words = 0;
+    let mut chars = line.char_indices();
+    while let Some((at, c)) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if q == '"' && c == '\\' {
+                chars.next();
+            }
+            continue;
+        }
+        if c.is_whitespace() {
+            in_word = false;
+            continue;
+        }
+        if !in_word {
+            in_word = true;
+            words += 1;
+            if c == '#' {
+                break;
+            }
+            if words > 1
+                && line[at..]
+                    .strip_prefix(var)
+                    .is_some_and(|r| r.starts_with('='))
+            {
+                return true;
+            }
+        }
+        if c == '\\' {
+            chars.next();
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        }
+    }
+    false
 }
 
 /// What an environment file's `line` leaves open for the next, given what
@@ -359,12 +383,17 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
             continue;
         };
         // (under OpenRC a blank right after `=` ends an empty value, unless
-        // a command follows: `VAR= cmd` sets VAR for cmd only, not the shell)
+        // a command follows: `VAR= cmd`, which may set VAR for cmd alone or,
+        // e.g. `VAR= :`, for the shell too, is kept as written, for the
+        // caller to refuse, never guessed)
         if openrc && rest.starts_with(char::is_whitespace) {
             let after = rest.trim_start();
             if after.is_empty() || after.starts_with('#') {
                 value = None;
                 as_written = false;
+            } else {
+                value = Some(after.to_string());
+                as_written = true;
             }
             continue;
         }
@@ -379,12 +408,15 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
                 if openrc {
                     // (as the shell reads it: text straight after the quote
                     // joins the value, up to a blank (`"x"#y` is `x#y`);
-                    // after a blank, a comment, or else a command, for which
-                    // alone `VAR="x" cmd` sets VAR: the shell's stays)
+                    // after a blank, a comment, or else a command, which may
+                    // take VAR for itself alone or, e.g. `:`, leave it set:
+                    // kept as written, never guessed)
                     let (tail, more) =
                         after.split_at(after.find(char::is_whitespace).unwrap_or(after.len()));
                     let more = more.trim_start();
                     if !more.is_empty() && !more.starts_with('#') {
+                        value = Some(rest.to_string());
+                        as_written = true;
                         continue;
                     }
                     // (another quote in the text joined, e.g. `"/a"'/b'`,
@@ -447,8 +479,11 @@ fn env_text_value_as_written(text: &str, var: &str, openrc: bool) -> (Option<Str
                 as_written = true;
                 continue;
             }
-            // (`VAR=x cmd` sets VAR for cmd alone: the shell's stays)
+            // (`VAR=x cmd`, which may set VAR for cmd alone or, e.g. with
+            // `:`, for the shell too: kept as written, never guessed)
             if rest.contains(char::is_whitespace) {
+                value = Some(rest.to_string());
+                as_written = true;
                 continue;
             }
         }
@@ -2644,15 +2679,15 @@ mod tests {
             env_text_value("COREVPN_CA_KEY= # set later\n", "COREVPN_CA_KEY", true),
             None
         );
-        assert_eq!(
-            env_text_value(
+        // (a prefix assignment for a command, which may leave the shell's
+        // value or, e.g. with `:`, set it: kept as written, never guessed)
+        assert!(
+            env_text_value_as_written(
                 "COREVPN_CA_KEY=/k\nCOREVPN_CA_KEY= true\n",
                 "COREVPN_CA_KEY",
                 true
             )
-            .as_deref(),
-            Some("/k"),
-            "a prefix assignment for a command leaves the shell's value"
+            .1
         );
         assert_eq!(
             env_text_value("COREVPN_CA_KEY= # set later\n", "COREVPN_CA_KEY", true),
@@ -2718,27 +2753,24 @@ mod tests {
             env_text_value("COREVPN_CA_KEY=\"/a\" \"/b\"\n", "COREVPN_CA_KEY", false).as_deref(),
             Some("\"/a\" \"/b\"")
         );
-        assert_eq!(
-            env_text_value("COREVPN_CA_KEY=\"/a\" \"/b\"\n", "COREVPN_CA_KEY", true).as_deref(),
-            None,
-            "under OpenRC a command follows: VAR is set for it alone"
-        );
-        // (`VAR=x cmd` under OpenRC: the shell's value stays)
+        // (`VAR=x cmd` under OpenRC, which sets VAR for cmd alone, or for
+        // the shell too with e.g. `:`: kept as written, never guessed)
         for line in [
+            "COREVPN_CA_KEY=\"/a\" \"/b\"",
             "COREVPN_CA_KEY=/x true",
             "COREVPN_CA_KEY=\"/x\" true",
             "COREVPN_CA_KEY=\"/x\"y true",
+            "COREVPN_CA_KEY=/x :",
+            "COREVPN_CA_KEY=\"/a b\" COREVPN_X=1",
+            "COREVPN_CA_KEY= :",
         ] {
-            assert_eq!(
-                env_text_value(
-                    &format!("COREVPN_CA_KEY=/k\n{line}\n"),
-                    "COREVPN_CA_KEY",
-                    true
-                )
-                .as_deref(),
-                Some("/k"),
-                "{line}"
+            let (value, as_written) = env_text_value_as_written(
+                &format!("COREVPN_CA_KEY=/k\n{line}\n"),
+                "COREVPN_CA_KEY",
+                true,
             );
+            assert!(as_written, "{line}");
+            assert!(value.is_some(), "{line}");
         }
         // (a quoted value starting with the other quote is no unclear one)
         assert_eq!(
@@ -2946,10 +2978,10 @@ mod tests {
                     assert!(as_written, "{text:?}");
                     assert!(value.is_some());
                 }
-                // (a command after it, or a mention in a comment: as usual)
+                // (a mention in a comment, or inside another value: as usual)
                 assert_eq!(
                     env_text_value_as_written(
-                        "COREVPN_CA_KEY=/k\nCOREVPN_CA_KEY=/x cmd\n# COREVPN_CA_KEY=/c\nX=1 # Y COREVPN_CA_KEY=/c\n",
+                        "COREVPN_CA_KEY=/k\n# COREVPN_CA_KEY=/c\nX=1 # Y COREVPN_CA_KEY=/c\nCOREVPN_EXTRA_ARGS=\"--note COREVPN_CA_KEY=/x\"\nY='a COREVPN_CA_KEY=/y'\n",
                         "COREVPN_CA_KEY",
                         openrc
                     ),

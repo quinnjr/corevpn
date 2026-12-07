@@ -258,18 +258,38 @@ env_value() {
             w = $0
             sub(/^[ \t\r\f\v]+/, "", w)
             sub(/^export[ \t\r\f\v]+/, "", w)
-            n = split(w, words, /[ \t\r\f\v]+/)
-            m = 0
-            for (k = 1; k <= n; k++) {
-                if (words[k] ~ /^#/) { break }
-                m = k
-            }
+            # (only words that start outside quotes, up to a comment: never
+            # text inside another value, e.g. X="a VAR=b")
+            q = ""
+            inword = 0
+            nw = 0
             beside = 0
-            for (k = 2; k <= m; k++) {
-                if (index(words[k], var "=") == 1) { beside = 1 }
+            for (k = 1; k <= length(w); k++) {
+                c = substr(w, k, 1)
+                if (q != "") {
+                    if (c == q) {
+                        q = ""
+                    } else if (q == "\"" && c == "\\") {
+                        k++
+                    }
+                    continue
+                }
+                if (c ~ /[ \t\r\f\v]/) {
+                    inword = 0
+                    continue
+                }
+                if (!inword) {
+                    inword = 1
+                    nw++
+                    if (c == "#") { break }
+                    if (nw > 1 && index(substr(w, k), var "=") == 1) { beside = 1 }
+                }
+                if (c == "\\") {
+                    k++
+                } else if (c == "\"" || c == "\047") {
+                    q = c
+                }
             }
-            if (m > 1 && index(words[1], var "=") == 1 \
-                && words[2] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) { beside = 1 }
             if (beside) {
                 last = w
                 sub(/[ \t\r\f\v]+$/, "", last)
@@ -285,9 +305,18 @@ env_value() {
                 if ($0 !~ ("^[ \t\r\f\v]*(export[ \t\r\f\v]+)?" var "=")) { next }
                 w = v
                 sub(/^[^=]*=/, "", w)
-                # (but `VAR= cmd` sets VAR for cmd only, not for the shell)
+                # (but `VAR= cmd`, which may set VAR for cmd only, or for
+                # the shell too, e.g. `VAR= :`: kept as written, as setup
+                # keeps it)
                 if (w ~ /^[ \t\r\f\v]/) {
-                    if (w ~ /^[ \t\r\f\v]*(#.*)?$/) { last = ""; kept = 0 }
+                    if (w ~ /^[ \t\r\f\v]*(#.*)?$/) {
+                        last = ""
+                        kept = 0
+                    } else {
+                        last = w
+                        sub(/^[ \t\r\f\v]+/, "", last)
+                        kept = 1
+                    }
                     next
                 }
             }
@@ -312,7 +341,10 @@ env_value() {
                         sub(/[ \t\r\f\v].*$/, "", tail)
                         more = substr(after, length(tail) + 1)
                         sub(/^[ \t\r\f\v]+/, "", more)
-                        if (more != "" && more !~ /^#/) { next }
+                        # (a command after it, which may take VAR for
+                        # itself alone or, e.g. `:`, leave it set: kept as
+                        # written, as setup keeps it)
+                        if (more != "" && more !~ /^#/) { last = v; kept = 1; next }
                         # (another quote in the text joined, as setup
                         # refuses it: kept as written)
                         # (or a double-quoted one the shell expands, or any
@@ -346,8 +378,10 @@ env_value() {
                 # (an escape or other shell syntax, which the shell reads
                 # otherwise, as setup refuses it: kept as written)
                 if (v ~ /[\\;&|<>()$`"\047*?[]/ || v ~ /^~/) { last = v; kept = 1; next }
-                # (`VAR=x cmd` sets VAR for cmd alone: the shell value stays)
-                if (v ~ /[ \t\r\f\v]/) { next }
+                # (`VAR=x cmd`, which may set VAR for cmd alone or, e.g.
+                # with `:`, for the shell too: kept as written, as setup
+                # keeps it)
+                if (v ~ /[ \t\r\f\v]/) { last = v; kept = 1; next }
             }
             last = v
             kept = 0

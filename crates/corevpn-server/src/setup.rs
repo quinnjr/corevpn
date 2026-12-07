@@ -38,8 +38,20 @@ fn key_is_list(key: &Path, list: &Path) -> bool {
 /// Whether `key` is in `data_dir`, both resolved (a relative or linked
 /// spelling of either, or `..`, as the kernel opens them)
 fn key_in_data_dir(key: &Path, data_dir: &Path) -> bool {
+    // (its directory resolved, never its own name: a link planted at it is
+    // still in the data directory)
     use corevpn_config::server::joined;
-    joined(key, Path::new(".")).starts_with(joined(data_dir, Path::new(".")))
+    let (Some(dir), Some(name)) = (key.parent(), key.file_name()) else {
+        return false;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    joined(dir, Path::new("."))
+        .join(name)
+        .starts_with(joined(data_dir, Path::new(".")))
 }
 
 /// Refuses a revocation list whose directory (other than the data
