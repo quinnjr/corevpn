@@ -1618,9 +1618,22 @@ impl ServerConfig {
         // (only the key that config's services use: its environment file's,
         // else its own security.ca_key, else its data directory's ca.key;
         // another existing file there is no CA key of theirs)
+        // (the services' files, in the order they read them: the
+        // environment file, else under OpenRC, for the main config, its
+        // conf.d file, as setup reads them)
         let environment = path.parent().unwrap_or(Path::new(".")).join("environment");
-        let from_env = env_file_value(&environment, "COREVPN_CA_KEY")
-            .map_err(|e| format!("Cannot read {}: {e}", environment.display()))?;
+        let mut files = vec![environment];
+        if path == Path::new("/etc/corevpn/config.toml") && Path::new("/run/openrc").is_dir() {
+            files.push(PathBuf::from("/etc/conf.d/corevpn-server"));
+        }
+        let mut from_env = None;
+        for file in &files {
+            from_env = env_file_value(file, "COREVPN_CA_KEY")
+                .map_err(|e| format!("Cannot read {}: {e}", file.display()))?;
+            if from_env.is_some() {
+                break;
+            }
+        }
         let theirs = from_env
             .map(PathBuf::from)
             .or_else(|| {

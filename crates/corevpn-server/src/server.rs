@@ -817,7 +817,13 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
             other.push(suffix);
             warn_if_leftover_readable(Path::new(&other));
         }
-        warn_if_ca_key_readable(&path);
+        // (the data directory's ca.key, when the config names another:
+        // a leftover, never to be used as the key)
+        if path == ca_key {
+            warn_if_ca_key_readable(&path);
+        } else {
+            warn_if_unused_key_readable(&path, &ca_key);
+        }
         for temp in staged_temporaries(&path) {
             warn_if_leftover_readable(&temp);
         }
@@ -3346,6 +3352,23 @@ fn warn_if_leftover_readable(path: &Path) -> bool {
              you still need that CA). Never point security.ca_key at it: it may not \
              match ca.crt.",
             path.display()
+        );
+    }
+    readable
+}
+
+/// Warns if the server can read `path`, a CA key file in its data
+/// directory that the config does not use (it names `in_use`)
+fn warn_if_unused_key_readable(path: &Path, in_use: &Path) -> bool {
+    let readable = readable_regular_file(path);
+    if readable {
+        warn!(
+            "The VPN server can read {}, a CA key file the config does not use (its CA \
+             key is {}): remove it, or keep it out of the server's reach if you still \
+             need that CA. Never point security.ca_key at it unless it is the key that \
+             matches ca.crt.",
+            path.display(),
+            in_use.display()
         );
     }
     readable

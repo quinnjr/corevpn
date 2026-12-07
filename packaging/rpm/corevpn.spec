@@ -118,18 +118,18 @@ fi
 # key from an older install; idempotent)
 %{_prefix}/lib/corevpn/isolate-ca-key || true
 
-# On upgrade, restart running services with the new units (the old
-# package's %postun, which runs instead of this one's, does not restart
-# the instances): the web UI still runs as the old user, which can no
-# longer read the moved CA key, and the servers still watch the revocation
-# list's old place
+# On upgrade, running services restart with the new units, once, in
+# %posttrans: the web UI still runs as the old user, which can no longer
+# read the moved CA key, and the servers still watch the revocation list's
+# old place. An older package's %postun (which runs after this, instead of
+# this one's) restarts the main server and web UI itself; %posttrans
+# restarts only what it did not (e.g. the instances)
 if [ "$1" -ge 2 ] && [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
-    # (not a server that cannot read its ta.key: it would not start again;
-    # isolate-ca-key said how to fix it)
-    %{_prefix}/lib/corevpn/isolate-ca-key --restart-running || true
-    # (the older package's %postun, which runs after this, restarts the
-    # servers: a held one is masked until %posttrans, so it keeps running)
+    %{_prefix}/lib/corevpn/isolate-ca-key --mark-restart || true
+    # (a held server is masked until %posttrans, so that %postun cannot
+    # restart it: it would not start again; isolate-ca-key said how to fix
+    # it)
     %{_prefix}/lib/corevpn/isolate-ca-key --mask-held || true
 fi
 
@@ -157,10 +157,14 @@ echo ""
 
 %posttrans server
 %{_prefix}/lib/corevpn/isolate-ca-key --unmask-held || true
+# (an upgrade's restart: see %post)
+if [ -f /run/corevpn-restart-mark ]; then
+    %{_prefix}/lib/corevpn/isolate-ca-key --restart-running --since-mark || true
+fi
 
 %postun server
-# (no restart here: %post restarts running services, except a server that
-# would not start again)
+# (no restart here: %posttrans restarts running services, except a server
+# that would not start again)
 %systemd_postun corevpn-server.service corevpn-web.service
 
 %files server

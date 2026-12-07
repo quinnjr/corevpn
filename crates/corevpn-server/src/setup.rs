@@ -87,7 +87,13 @@ fn stage_config(config: &ServerConfig, existing: &Path, staged: &Path) -> Result
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let (uid, gid, mode) = match std::fs::metadata(existing) {
             Ok(old) => (Some(old.uid()), Some(old.gid()), old.mode() & 0o7777),
-            Err(_) => (None, crate::server::service_group(), 0o640),
+            // (a new one: the packages' 0640 for the corevpn group; with no
+            // such group, readable by all unless it holds a secret)
+            Err(_) => match crate::server::service_group() {
+                Some(group) => (None, Some(group), 0o640),
+                None if config.oauth.is_some() => (None, None, 0o600),
+                None => (None, None, 0o644),
+            },
         };
         // (not permitted unless root, as setup runs on a packaged host)
         let _ = std::os::unix::fs::fchown(&file, uid, gid);
@@ -927,11 +933,13 @@ mod tests {
                 .unwrap()
                 .contains("vpn.example.com")
         );
-        // (none yet: 0640)
+        // (none yet: 0640 for the corevpn group; without it, 0644, or 0600
+        // with an OAuth secret)
         let fresh = dir.path().join("none.toml.corevpn-new");
         stage_config(&config, &dir.path().join("none.toml"), &fresh).unwrap();
         let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o640);
+        let group = crate::server::service_group().is_some();
+        assert_eq!(mode, if group { 0o640 } else { 0o644 });
     }
 
     #[test]

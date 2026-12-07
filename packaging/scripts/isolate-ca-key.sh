@@ -940,16 +940,49 @@ unhold() {
 
 # restart_running: restarts the running VPN servers (except held ones) and
 # web UI, with the units or init scripts an upgrade just installed
+# mark_restart: notes when an upgrade began (in microseconds since boot,
+# as systemd times units), for `--restart-running --since-mark` to skip a
+# unit an older package's scriptlet already restarted since
+mark_restart() {
+    awk '{ printf "%d\n", $1 * 1000000 }' /proc/uptime > /run/corevpn-restart-mark \
+        2>/dev/null || true
+}
+
+# restarted_since UNIT: whether UNIT (re)started after the mark
+restarted_since() {
+    [ -f /run/corevpn-restart-mark ] || return 1
+    rs_mark="$(cat /run/corevpn-restart-mark 2>/dev/null)"
+    rs_at="$(systemctl show -p ActiveEnterTimestampMonotonic --value "$1" 2>/dev/null)"
+    case "${rs_mark}${rs_at}" in
+        "" | *[!0-9]*) return 1 ;;
+    esac
+    [ "${rs_at}" -gt "${rs_mark}" ]
+}
+
 restart_running() {
     if [ -d /run/systemd/system ]; then
+        # (with --since-mark, not a unit restarted since the mark: one
+        # restart per upgrade, never two)
+        since=""
+        if [ "${1:-}" = --since-mark ]; then
+            since=1
+        fi
         for unit in $(systemctl list-units --state=active --plain --no-legend \
             corevpn-server.service 'corevpn-server@*.service' | awk '{ print $1 }'); do
             if [ -f "${HOLD}" ] && grep -qxF "${unit}" "${HOLD}"; then
                 continue
             fi
+            if [ -n "${since}" ] && restarted_since "${unit}"; then
+                continue
+            fi
             systemctl try-restart "${unit}" >/dev/null 2>&1 || true
         done
-        systemctl try-restart corevpn-web.service >/dev/null 2>&1 || true
+        if [ -z "${since}" ] || ! restarted_since corevpn-web.service; then
+            systemctl try-restart corevpn-web.service >/dev/null 2>&1 || true
+        fi
+        if [ -n "${since}" ]; then
+            rm -f /run/corevpn-restart-mark
+        fi
     elif command -v rc-service >/dev/null 2>&1; then
         if ! { [ -f "${HOLD}" ] && grep -qxF corevpn-server.service "${HOLD}"; }; then
             rc-service --ifstarted corevpn-server restart >/dev/null 2>&1 9>&- || true
@@ -1733,7 +1766,8 @@ isolate() {
 # (the service controls need neither root below: one failing to be made
 # must not keep a held server masked, or the web UI on its old unit)
 case "${1:-}" in
-    --restart-running) restart_running; exit 0 ;;
+    --restart-running) restart_running "${2:-}"; exit 0 ;;
+    --mark-restart) mark_restart; exit 0 ;;
     --mask-held) mask_held; exit 0 ;;
     --start-enabled) start_enabled; exit 0 ;;
     --unmask-held) unmask_held; exit 0 ;;
@@ -1912,6 +1946,10 @@ for config in /etc/corevpn/*/config.toml; do
                                 config_follows "$5" "${env_path}"
                             fi
                             ;;
+                        # (a place in the data directory: warned about below)
+                        2) ;;
+                        # (unclear: warned, and the run fails, as elsewhere)
+                        *) status=1 ;;
                     esac
                 fi
             done
