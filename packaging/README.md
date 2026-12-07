@@ -154,16 +154,18 @@ tail -f /var/log/corevpn/server.log
 
 To run CoreVPN with zero connection logging (ghost mode):
 
-**systemd:**
-Edit `/etc/corevpn/environment`:
-```
-COREVPN_GHOST_MODE=yes
-```
-
-Or add to config.toml:
+**Any init system:** add to config.toml:
 ```toml
 [logging]
-connection_log_mode = "none"
+connection_mode = "none"
+```
+
+**systemd:** or run the server with `--ghost` through a drop-in
+(`sudo systemctl edit corevpn-server`):
+```
+[Service]
+ExecStart=
+ExecStart=/usr/bin/corevpn-server run --ghost --config /etc/corevpn/config.toml
 ```
 
 **OpenRC:**

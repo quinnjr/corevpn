@@ -2479,10 +2479,21 @@ isolate() {
     # read no revocations at all; so does the main list while any server
     # reading it is held)
     if [ "${config}" = /etc/corevpn/config.toml ] && [ -n "${MAIN_LIST_HELD:-}" ]; then
+        # (the web UI, now its own user in group GROUP, takes the list's
+        # lock to issue: one it can open is kept, or made, there)
+        held_list="$(effective "${config}" "${data_dir}" revocation_list revoked-clients.json \
+            COREVPN_REVOCATION_LIST)"
+        if ! shared_lock "$(lock_of "${held_list}")" "$(server_user_of "${config}")"; then
+            warn "the web UI cannot open $(lock_of "${held_list}"), the revocation" \
+                 "list's lock, so it cannot issue client configs either: make it a" \
+                 "regular file of the VPN server's user, group ${GROUP}, mode 0660"
+            status=1
+        fi
         warn "the revocation list stays where it is while ${MAIN_LIST_HELD} (which" \
              "reads it) cannot read its ta.key: run $0 again once that is fixed." \
-             "Until then the web UI, now its own user, cannot record revocations" \
-             "there: revoke with \`corevpn-server revoke --user NAME\` as root"
+             "Until then the web UI, now its own user, can issue client configs but" \
+             "cannot record revocations there: revoke with" \
+             "\`corevpn-server revoke --user NAME\` as root"
     elif [ -z "${hold}" ]; then
         isolate_revocations "${config}" "${data_dir}" "${rev_dir}" || status=1
     fi
@@ -2629,6 +2640,36 @@ isolate() {
     # (one in place already may be another user's, e.g. a recreated
     # corevpn-web's old uid)
     web_can_use "${new_key}" key
+}
+
+# lock_of LIST: the lock beside LIST, as corevpn names it (its extension
+# replaced with json.lock)
+lock_of() {
+    lo_base="${1##*/}"
+    case "${lo_base}" in
+        ?*.*) lo_base="${lo_base%.*}" ;;
+    esac
+    printf '%s/%s.json.lock\n' "$(dirname "$1")" "${lo_base}"
+}
+
+# shared_lock LOCK USER: whether LOCK is (or, made here as USER in group
+# GROUP, has become) a regular file of USER's group GROUP can read and
+# write, as the web UI needs it to issue; never made or changed by root
+# through a link
+shared_lock() {
+    if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+        return 1
+    fi
+    # (as USER: made if missing, its group given rw if USER owns it)
+    as_server "$2" 'umask 007; if [ ! -e "$0" ]; then : >> "$0"; fi
+        if [ -O "$0" ]; then chmod g+rw,o-rwx "$0"; fi' "$1" 2>/dev/null
+    sl_line="$(ls -ln -- "$1" 2>/dev/null)" || return 1
+    sl_gid="$(awk -F: -v g="${GROUP}" '$1 == g { print $3; exit }' /etc/group 2>/dev/null)"
+    # (ls -ln: mode, links, uid, gid)
+    printf '%s\n' "${sl_line}" | awk -v gid="${sl_gid}" '{
+        if ($4 == gid && substr($1, 5, 2) == "rw") { exit 0 }
+        exit 1
+    }'
 }
 
 # env_assigns FILE VAR: whether FILE has a line assigning VAR, an empty

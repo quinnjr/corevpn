@@ -19,6 +19,6 @@ COREVPN_ADMIN_PASSWORD=
 # Log level override (optional)
 # RUST_LOG=info
 
-# Ghost mode - disable all connection logging (optional)
-# Uncomment to enable - no connection data will be stored
-# COREVPN_GHOST_MODE=true
+# Ghost mode (no connection logging) is not set here: set
+# `connection_mode = "none"` under [logging] in config.toml (or, under
+# OpenRC, COREVPN_GHOST_MODE="yes" in /etc/conf.d/corevpn-server)

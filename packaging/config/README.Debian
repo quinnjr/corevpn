@@ -45,11 +45,7 @@ To enable ghost mode, either:
    [logging]
    connection_mode = "none"
 
-2. Or add to /etc/corevpn/environment:
-
-   COREVPN_GHOST_MODE=true
-
-3. Or create a systemd override:
+2. Or create a systemd override:
 
    sudo systemctl edit corevpn-server
 

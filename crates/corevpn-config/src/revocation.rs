@@ -285,17 +285,17 @@ impl RevocationList {
                 .parent()
                 .filter(|d| !d.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
-            let group = std::fs::metadata(dir)
-                .map(|m| m.permissions().mode() & 0o020 != 0)
-                .unwrap_or(false);
-            let mode = if group { 0o660 } else { 0o600 };
+            use std::os::unix::fs::MetadataExt as _;
+            let mode = match (std::fs::metadata(dir), lock.metadata()) {
+                (Ok(d), Ok(l)) => lock_mode((d.mode(), d.gid()), (l.mode(), l.gid())),
+                _ => 0o600,
+            };
             let _ = lock.set_permissions(std::fs::Permissions::from_mode(mode));
             // (an existing lock another user owns, e.g. the VPN server's from
             // an older install whose web UI ran as it, goes to the
             // directory's owner, so that user can no longer hold it; only
             // root can, and only a file with no other name, never a link
             // to another file planted here)
-            use std::os::unix::fs::MetadataExt as _;
             // (not in a sticky directory, where only the lock's owner could
             // open it again: there it keeps its owner, as the list does)
             if let (Ok(now), Ok(owner)) = (lock.metadata(), std::fs::metadata(dir)) {
@@ -516,8 +516,42 @@ fn lock_takes_dir_owner(lock: (u32, u32), dir: (u32, u32), dir_mode: u32) -> boo
     dir_mode & 0o1000 == 0 && dir.0 != 0 && lock != dir
 }
 
+/// The mode a lock is given, from its directory's mode and group and its
+/// own: shared with the group where the directory is group-writable, or
+/// where the lock already is, in the directory's group (e.g. the VPN
+/// server's 0660 lock in its 0750 data directory, which the web UI, in
+/// that group, opens to issue: never narrowed by a root `revoke`, which
+/// would shut the web UI out); else private. Never world-accessible.
+#[cfg(unix)]
+fn lock_mode(dir: (u32, u32), lock: (u32, u32)) -> u32 {
+    let group_writable = dir.0 & 0o020 != 0;
+    let shared_already = lock.0 & 0o060 == 0o060 && lock.1 == dir.1;
+    if group_writable || shared_already {
+        0o660
+    } else {
+        0o600
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_lock_stays_shared_with_its_directorys_group() {
+        use super::lock_mode;
+        // (a group-writable directory: shared)
+        assert_eq!(lock_mode((0o770, 5), (0o600, 9)), 0o660);
+        // (the server's 0660 lock in its 0750 directory, its group's: kept)
+        assert_eq!(lock_mode((0o750, 5), (0o660, 5)), 0o660);
+        // (in another group: private)
+        assert_eq!(lock_mode((0o750, 5), (0o660, 9)), 0o600);
+        // (private already, or the group able only to read it: private)
+        assert_eq!(lock_mode((0o750, 5), (0o600, 5)), 0o600);
+        assert_eq!(lock_mode((0o750, 5), (0o640, 5)), 0o600);
+        // (world-accessible: never kept)
+        assert_eq!(lock_mode((0o750, 5), (0o666, 5)), 0o660);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_lock_goes_to_its_directorys_owner_only_where_that_is_no_shut_out() {
