@@ -1872,7 +1872,7 @@ effective() {
     fi
     case "${v}" in
         "") resolved "$1" "$2" "$3" "$4" ;;
-        /*) norm "${v}" ;;
+        /*) abs_path "${v}" ;;
         ../* | */../* | */.. | ..) beside "$2" "${v}" ;;
         *) norm "$2/${v}" ;;
     esac
@@ -1884,9 +1884,19 @@ resolved() {
     v="$(toml_value "$1" security "$3")"
     case "${v}" in
         "") norm "$2/$4" ;;
-        /*) norm "${v}" ;;
+        /*) abs_path "${v}" ;;
         ../* | */../* | */.. | ..) beside "$2" "${v}" ;;
         *) norm "$2/${v}" ;;
+    esac
+}
+
+# abs_path PATH: absolute PATH as the kernel opens it: one with `..` from
+# its real place (a link before the `..` followed first, as the services
+# and setup take it), see beside; else normalized by name
+abs_path() {
+    case "$1" in
+        /*/../* | /*/.. | /../* | /..) beside / "${1#/}" ;;
+        *) norm "$1" ;;
     esac
 }
 
@@ -1924,7 +1934,7 @@ data_dir_of() {
         /*) ;;
         ?*) d="/${d}" ;;
     esac
-    norm "${d:-/var/lib/corevpn}"
+    abs_path "${d:-/var/lib/corevpn}"
 }
 
 # The value of KEY in TOML table SECTION of file CONFIG (a basic or literal

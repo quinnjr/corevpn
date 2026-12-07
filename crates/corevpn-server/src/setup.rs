@@ -770,20 +770,37 @@ fn services_values(
 /// no init system here runs the config (e.g. a container) the process's
 /// own environment is theirs. Where a file that may set one cannot be
 /// read (e.g. as the web UI's user), the shell's value is taken as theirs,
-/// else the config's, with a warning.
+/// else the config's, with a warning. Only `vars` are followed: `revoke`,
+/// which never issues, is never stopped by the CA key's setting.
 pub(crate) fn follow_service_environment(
     config_path: &Path,
     config: &mut ServerConfig,
+    vars: &[&str],
 ) -> Result<()> {
     let own = ServerConfig::load_as_written(config_path)
         .with_context(|| format!("Failed to load config from {:?}", config_path))?;
-    let server = service_environment(config_path, Role::Server)?;
-    let web = service_environment(config_path, Role::Web)?;
-    follow_service_environment_with(
+    // (which service runs it, unclear, e.g. a conf.d file that sources
+    // another, as the services run fine: said, never a stop, so a client
+    // can still be revoked; this shell's and the config's places are used)
+    let environment = |role| match service_environment(config_path, role) {
+        Ok(env) => env,
+        Err(e) => {
+            eprintln!(
+                "Warning: {e:#}: cannot tell what the services get, so this uses this \
+                 shell's environment and the config; make that file plain \
+                 `NAME=value` lines (as /usr/lib/corevpn/isolate-ca-key requires)"
+            );
+            None
+        }
+    };
+    let server = environment(Role::Server);
+    let web = environment(Role::Web);
+    follow_service_environment_vars_with(
         config,
         &own,
         &|var| roles_value(server.as_ref(), web.as_ref(), var),
         &|var| std::env::var_os(var),
+        vars,
     )
 }
 
@@ -834,11 +851,31 @@ fn roles_value(
 /// [`follow_service_environment`], with the config as written (`own`),
 /// what the services get given by `services`, and this shell's
 /// environment by `env`
+#[cfg(test)]
 fn follow_service_environment_with(
     config: &mut ServerConfig,
     own: &ServerConfig,
     services: &dyn Fn(&str) -> Result<ServiceValue>,
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<()> {
+    follow_service_environment_vars_with(
+        config,
+        own,
+        services,
+        env,
+        &["COREVPN_CA_KEY", "COREVPN_REVOCATION_LIST"],
+    )
+}
+
+/// [`follow_service_environment`]'s work, with the config as written
+/// (`own`), what the services get given by `services`, this shell's
+/// environment by `env`, for `vars` alone
+fn follow_service_environment_vars_with(
+    config: &mut ServerConfig,
+    own: &ServerConfig,
+    services: &dyn Fn(&str) -> Result<ServiceValue>,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    vars: &[&str],
 ) -> Result<()> {
     use corevpn_config::server::joined;
     let is_key = |var: &str| var == "COREVPN_CA_KEY";
@@ -864,7 +901,7 @@ fn follow_service_environment_with(
             config.security.revocation_list = from.security.revocation_list.clone();
         }
     };
-    for var in ["COREVPN_CA_KEY", "COREVPN_REVOCATION_LIST"] {
+    for &var in vars {
         let shell = env(var).filter(|v| !v.is_empty());
         // (the services': what their init system gives them, over the
         // config's own)
@@ -1006,8 +1043,20 @@ fn new_pki_locations_with(
         // (never another data directory's key in use: replaced, that CA
         // would be lost for everything still sharing it)
         Some(key) => {
-            ServerConfig::check_env_ca_key_for_new_pki(&config_path, data_dir, &key)
-                .map_err(anyhow::Error::msg)?;
+            // (as the services get theirs: the web UI's, a drop-in's
+            // included, never a fixed list of files)
+            let services_key = services_values(services, "COREVPN_CA_KEY")?
+                .into_iter()
+                .flatten()
+                .next()
+                .map(|(_, v)| PathBuf::from(v));
+            ServerConfig::check_env_ca_key_for_new_pki(
+                &config_path,
+                data_dir,
+                &key,
+                services_key.as_deref(),
+            )
+            .map_err(anyhow::Error::msg)?;
             Some(key)
         }
         None => {
@@ -2078,6 +2127,27 @@ mod tests {
         };
         let mut config = own.clone();
         follow_service_environment_with(&mut config, &own, &unreadable, &none).unwrap();
+        // (revoke follows the list alone: a CA key this shell names
+        // otherwise, or the services' that cannot be read, never stops it)
+        let key_elsewhere = |var: &str| (var == "COREVPN_CA_KEY").then(|| "/other/ca.key".into());
+        let unclear_key = |var: &str| -> Result<ServiceValue> {
+            if var == "COREVPN_CA_KEY" {
+                anyhow::bail!("unclear");
+            }
+            Ok(ServiceValue::Unset)
+        };
+        follow_service_environment_vars_with(
+            &mut config,
+            &own,
+            &unclear_key,
+            &key_elsewhere,
+            &["COREVPN_REVOCATION_LIST"],
+        )
+        .unwrap();
+        assert!(
+            follow_service_environment_with(&mut config, &own, &unclear_key, &key_elsewhere)
+                .is_err()
+        );
         assert_eq!(
             config.revocation_list_path(),
             PathBuf::from("/var/lib/corevpn-revocation/revoked-clients.json")
@@ -2264,6 +2334,18 @@ mod tests {
         let same = |var: &str| (var == "COREVPN_CA_KEY").then(|| key.clone().into());
         let locations = new_pki_locations_with(&config_dir, &data_dir, &services, &same).unwrap();
         assert_eq!(locations.ca_key.as_deref(), Some(Path::new(&key)));
+        // (the key there, the replaced config's services' by their unit
+        // alone, for another data directory: refused, never replaced)
+        std::fs::write(&key, "k").unwrap();
+        std::fs::write(
+            config_dir.join("config.toml"),
+            format!(
+                "[server]\ndata_dir = \"{}\"\n",
+                dir.path().join("old").display()
+            ),
+        )
+        .unwrap();
+        assert!(new_pki_locations_with(&config_dir, &data_dir, &services, &same).is_err());
     }
 
     #[test]
