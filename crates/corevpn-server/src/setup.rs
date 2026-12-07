@@ -131,7 +131,7 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
         // (the OpenRC services' conf.d files, only where they apply, as
         // new_pki_locations reads them)
         if config == &config_dir.join("config.toml")
-            && config_dir == Path::new("/etc/corevpn")
+            && corevpn_config::server::same_place(config_dir, Path::new("/etc/corevpn"))
             && Path::new("/run/openrc").is_dir()
         {
             env_files.push(PathBuf::from("/etc/conf.d/corevpn-server"));
@@ -402,39 +402,266 @@ fn check_other_instances_key(config_dir: &Path, data_dir: &Path, key: &Path) -> 
     Ok(())
 }
 
-/// For a command run from a shell on `config_path` (e.g. `revoke`,
-/// `client`): the CA key and revocation list the services use, so it acts
-/// on the files they read: their environment files' (the one beside the
-/// config, by the name it is used by, a link's own; under OpenRC, for the
-/// main config, the server's conf.d file after it) over the config's own,
-/// as the services take them. One this shell's environment sets to another
-/// file is refused; where the environment files cannot be read (e.g. run as
-/// the web UI's user), only the shell's value says where the services'
-/// is, and without one this is refused.
-pub(crate) fn follow_service_environment(
-    config_path: &Path,
-    config: &mut ServerConfig,
-) -> Result<()> {
+/// What the services running a config get for a variable, as their init
+/// system gives it them
+#[derive(Debug, PartialEq)]
+enum ServiceValue {
+    /// No init system here runs the config (e.g. in a container): the
+    /// process's own environment is the services'
+    Unknown,
+    /// Set, by `from`
+    Set { from: String, value: String },
+    /// Not set: the config's own place
+    Unset,
+    /// `file`, which may set it, cannot be read here
+    Unreadable { file: PathBuf },
+}
+
+/// Where the services running a config get their environment, as their
+/// init system gives it
+#[derive(Debug, PartialEq)]
+struct ServiceEnvironment {
+    /// Environment files, in the order read
+    files: Vec<PathBuf>,
+    /// Whether a later file overrides an earlier one (systemd), or the
+    /// first that sets a variable counts (OpenRC: the environment file
+    /// over the service's conf.d file over the server's)
+    last_wins: bool,
+    /// systemd's `Environment=` settings, which the files override
+    settings: Vec<(String, String)>,
+}
+
+impl ServiceEnvironment {
+    /// What the services get for `var`. A value setup could not read as
+    /// the services do is an error, never guessed.
+    fn value(&self, var: &str) -> Result<ServiceValue> {
+        let mut found = None;
+        // (a file that may set it, unread: unless one read after it sets
+        // it where a later file counts, its value is not known)
+        let mut unreadable = None;
+        for file in &self.files {
+            match corevpn_config::server::env_file_value(file, var) {
+                Ok(Some(value)) => {
+                    found = Some(ServiceValue::Set {
+                        from: file.display().to_string(),
+                        value,
+                    });
+                    if !self.last_wins {
+                        break;
+                    }
+                    unreadable = None;
+                }
+                Ok(None) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    unreadable = Some(file.clone());
+                }
+                Err(e) => {
+                    anyhow::bail!(
+                        "Cannot tell what {} sets {var} to for the services: {e}",
+                        file.display()
+                    );
+                }
+            }
+        }
+        if let Some(file) = unreadable {
+            return Ok(ServiceValue::Unreadable { file });
+        }
+        if let Some(found) = found {
+            return Ok(found);
+        }
+        if let Some((_, value)) = self.settings.iter().rev().find(|(name, _)| name == var) {
+            return Ok(ServiceValue::Set {
+                from: "the unit's Environment=".to_string(),
+                value: value.clone(),
+            });
+        }
+        Ok(ServiceValue::Unset)
+    }
+}
+
+/// The `Environment=` settings as `systemctl show -p Environment --value`
+/// prints them: blank-separated, one with blanks or quotes double-quoted
+/// with backslash escapes
+fn parse_systemd_environment(line: &str) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    let mut entry = String::new();
+    let mut in_entry = false;
+    let mut quoted = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if quoted {
+            if c == '"' {
+                quoted = false;
+            } else if c == '\\' {
+                entry.extend(chars.next());
+            } else {
+                entry.push(c);
+            }
+            continue;
+        }
+        if c == ' ' || c == '\t' || c == '\n' {
+            if in_entry {
+                entries.push(std::mem::take(&mut entry));
+                in_entry = false;
+            }
+            continue;
+        }
+        in_entry = true;
+        if c == '"' {
+            quoted = true;
+        } else if c == '\\' {
+            entry.extend(chars.next());
+        } else {
+            entry.push(c);
+        }
+    }
+    if in_entry {
+        entries.push(entry);
+    }
+    entries
+        .into_iter()
+        .filter_map(|e| {
+            e.split_once('=')
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
+/// A loaded systemd unit's environment, drop-ins included, as systemd
+/// gives it the unit; `None` if systemd does not run `unit` here
+fn systemd_unit_environment(unit: &str) -> Option<ServiceEnvironment> {
+    let show = |property: &str| {
+        std::process::Command::new("systemctl")
+            .args(["show", "-p", property, "--value", unit])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    if show("LoadState")?.trim() != "loaded" {
+        return None;
+    }
+    // (one per line, e.g. `/etc/corevpn/environment (ignore_errors=yes)`)
+    let files = show("EnvironmentFiles")?
+        .lines()
+        .filter_map(|line| {
+            let path = line
+                .rsplit_once(" (ignore_errors=")
+                .map_or(line, |(p, _)| p);
+            (!path.is_empty()).then(|| PathBuf::from(path))
+        })
+        .collect();
+    Some(ServiceEnvironment {
+        files,
+        last_wins: true,
+        settings: parse_systemd_environment(&show("Environment")?),
+    })
+}
+
+/// The environment the services running `config_path` get, as their init
+/// system gives it: a systemd unit's (the main config's corevpn-server, an
+/// instance's corevpn-server@NAME), else under OpenRC the files of the
+/// service running it (the environment file beside the config, by the name
+/// it is used by, a link's own, then the service's conf.d file and the
+/// server's); `None` where no init system here runs it
+fn service_environment(config_path: &Path) -> Option<ServiceEnvironment> {
+    use corevpn_config::server::{env_file_value, same_place};
     let dir = match config_path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    let config_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-    let mut files = vec![config_dir.join("environment")];
-    if config_dir == Path::new("/etc/corevpn") && Path::new("/run/openrc").is_dir() {
-        files.push(PathBuf::from("/etc/conf.d/corevpn-server"));
+    let main_config = Path::new("/etc/corevpn/config.toml");
+    let instance = (config_path.file_name() == Some(std::ffi::OsStr::new("config.toml"))
+        && dir
+            .parent()
+            .is_some_and(|etc| same_place(etc, Path::new("/etc/corevpn"))))
+    .then(|| dir.file_name().map(|n| n.to_string_lossy().into_owned()))
+    .flatten();
+    if Path::new("/run/systemd/system").is_dir() {
+        let unit = if same_place(config_path, main_config) {
+            Some("corevpn-server.service".to_string())
+        } else {
+            instance.map(|name| format!("corevpn-server@{name}.service"))
+        };
+        if let Some(env) = unit.as_deref().and_then(systemd_unit_environment) {
+            return Some(env);
+        }
     }
-    let own = ServerConfig::load_as_written(config_path)
-        .with_context(|| format!("Failed to load config from {:?}", config_path))?;
-    follow_service_environment_with(&files, config, &own, &|var| std::env::var_os(var))
+    if Path::new("/run/openrc").is_dir() {
+        // (the service running it: the main one runs its conf.d's
+        // COREVPN_CONFIG, else the main config; an instance, its own
+        // conf.d's, else the server's)
+        let server_confd = PathBuf::from("/etc/conf.d/corevpn-server");
+        let named = |confd: &Path| env_file_value(confd, "COREVPN_CONFIG").ok().flatten();
+        let server_runs = named(&server_confd);
+        let runs = |config: Option<String>| {
+            same_place(
+                config.as_deref().map_or(main_config, Path::new),
+                config_path,
+            )
+        };
+        let environment = dir.join("environment");
+        if runs(server_runs.clone()) {
+            return Some(ServiceEnvironment {
+                files: vec![environment, server_confd],
+                last_wins: false,
+                settings: Vec::new(),
+            });
+        }
+        let scripts = std::fs::read_dir("/etc/init.d").ok()?;
+        for script in scripts.flatten() {
+            let name = script.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("corevpn-server.") {
+                continue;
+            }
+            let confd = Path::new("/etc/conf.d").join(&name);
+            if runs(named(&confd).or_else(|| server_runs.clone())) {
+                return Some(ServiceEnvironment {
+                    files: vec![environment, confd, server_confd],
+                    last_wins: false,
+                    settings: Vec::new(),
+                });
+            }
+        }
+    }
+    None
 }
 
-/// [`follow_service_environment`], with the services' `files`, the config
-/// as written (`own`) and this shell's environment given by `env`
+/// For a command run from a shell on `config_path` (e.g. `revoke`,
+/// `client`): the CA key and revocation list the services use, so it acts
+/// on the files they read (see [`service_environment`]). A value this
+/// shell's environment sets to another file than theirs is refused; where
+/// no init system here runs the config (e.g. a container) the process's
+/// own environment is theirs. Where a file that may set one cannot be
+/// read (e.g. as the web UI's user), the shell's value is taken as theirs,
+/// else the config's, with a warning.
+pub(crate) fn follow_service_environment(
+    config_path: &Path,
+    config: &mut ServerConfig,
+) -> Result<()> {
+    let own = ServerConfig::load_as_written(config_path)
+        .with_context(|| format!("Failed to load config from {:?}", config_path))?;
+    let services = service_environment(config_path);
+    follow_service_environment_with(
+        config,
+        &own,
+        &|var| match &services {
+            Some(services) => services.value(var),
+            None => Ok(ServiceValue::Unknown),
+        },
+        &|var| std::env::var_os(var),
+    )
+}
+
+/// [`follow_service_environment`], with the config as written (`own`),
+/// what the services get given by `services`, and this shell's
+/// environment by `env`
 fn follow_service_environment_with(
-    files: &[PathBuf],
     config: &mut ServerConfig,
     own: &ServerConfig,
+    services: &dyn Fn(&str) -> Result<ServiceValue>,
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<()> {
     use corevpn_config::server::joined;
@@ -454,42 +681,51 @@ fn follow_service_environment_with(
         };
         joined(&path, Path::new("."))
     };
+    let take = |config: &mut ServerConfig, from: &ServerConfig, var: &str| {
+        if is_key(var) {
+            config.security.ca_key = from.security.ca_key.clone();
+        } else {
+            config.security.revocation_list = from.security.revocation_list.clone();
+        }
+    };
     for var in ["COREVPN_CA_KEY", "COREVPN_REVOCATION_LIST"] {
         let shell = env(var).filter(|v| !v.is_empty());
-        // (the services': their environment files' over the config's own)
-        let mut services = own.clone();
-        match service_env_value(files, var) {
-            Ok(Some((_, value))) => set(&mut services, var, Some(value.into())),
-            Ok(None) => {}
-            // (unreadable here: the shell's value, given as the services')
-            Err(_) if shell.is_some() => {
-                set(config, var, shell);
+        // (the services': what their init system gives them, over the
+        // config's own)
+        let mut theirs = own.clone();
+        let from = match services(var)? {
+            ServiceValue::Unknown => continue,
+            ServiceValue::Unreadable { file } => {
+                if shell.is_none() {
+                    eprintln!(
+                        "Warning: cannot read {}, which may set {var} for the services: \
+                         using {} (run this as root, or set {var} to the place the \
+                         services use)",
+                        file.display(),
+                        place(config, var).display()
+                    );
+                }
                 continue;
             }
-            Err(e) => {
-                return Err(e.context(format!(
-                    "Cannot tell where the services' {var} is: run this as root, or \
-                     set {var} to the place the services use"
-                )));
+            ServiceValue::Set { from, value } => {
+                set(&mut theirs, var, Some(value.into()));
+                from
             }
-        }
+            ServiceValue::Unset => "the config".to_string(),
+        };
         if let Some(shell) = shell {
             let mut from_shell = own.clone();
             set(&mut from_shell, var, Some(shell));
-            if place(&from_shell, var) != place(&services, var) {
+            if place(&from_shell, var) != place(&theirs, var) {
                 anyhow::bail!(
-                    "{var} names {} here, but the services use {}: unset it, or \
-                     make them the same",
+                    "{var} names {} here, but the services use {} (from {from}): \
+                     unset it, or make them the same",
                     place(&from_shell, var).display(),
-                    place(&services, var).display()
+                    place(&theirs, var).display()
                 );
             }
         }
-        if is_key(var) {
-            config.security.ca_key = services.security.ca_key.clone();
-        } else {
-            config.security.revocation_list = services.security.revocation_list.clone();
-        }
+        take(config, &theirs, var);
     }
     Ok(())
 }
@@ -537,7 +773,9 @@ fn new_pki_locations_with(
     // file, else (under OpenRC, for the main config) its own conf.d file
     let environment = config_dir.join("environment");
     let mut services = vec![vec![environment.clone()]];
-    if config_dir == Path::new("/etc/corevpn") && Path::new("/run/openrc").is_dir() {
+    if corevpn_config::server::same_place(config_dir, Path::new("/etc/corevpn"))
+        && Path::new("/run/openrc").is_dir()
+    {
         services = ["corevpn-server", "corevpn-web"]
             .iter()
             .map(|name| vec![environment.clone(), Path::new("/etc/conf.d").join(name)])
@@ -1575,34 +1813,43 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_command_acts_on_the_files_the_services_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = dir.path().join("environment");
-        std::fs::write(
-            &env,
-            "COREVPN_REVOCATION_LIST=/srv/shared/revoked.json\nCOREVPN_CA_KEY=/srv/ca/ca.key\n",
-        )
-        .unwrap();
-        let files = [env.clone()];
+    fn a_shell_command_acts_on_the_places_the_services_use() {
         let mut own = ServerConfig::default_config("vpn.example.com");
         own.server.data_dir = PathBuf::from("/var/lib/corevpn");
         own.security.revocation_list = Some(PathBuf::from(
             "/var/lib/corevpn-revocation/revoked-clients.json",
         ));
+        let set = |var: &str| {
+            Ok(ServiceValue::Set {
+                from: "environment".to_string(),
+                value: if var == "COREVPN_CA_KEY" {
+                    "/srv/ca/ca.key"
+                } else {
+                    "/srv/shared/revoked.json"
+                }
+                .to_string(),
+            })
+        };
         let none = |_: &str| None;
-        // (none set in the shell: the services' places)
+        let list = |value: &'static str| {
+            move |var: &str| (var == "COREVPN_REVOCATION_LIST").then(|| value.into())
+        };
+        // (set for the services, none in the shell: theirs)
         let mut config = own.clone();
-        follow_service_environment_with(&files, &mut config, &own, &none).unwrap();
+        follow_service_environment_with(&mut config, &own, &set, &none).unwrap();
         assert_eq!(
             config.revocation_list_path(),
             PathBuf::from("/srv/shared/revoked.json")
         );
         assert_eq!(config.ca_key_path(), PathBuf::from("/srv/ca/ca.key"));
-        // (the same file in the shell, however spelled: as the services')
+        // (the same file in the shell, however spelled)
         let mut config = own.clone();
-        follow_service_environment_with(&files, &mut config, &own, &|var| {
-            (var == "COREVPN_REVOCATION_LIST").then(|| "/srv/shared//revoked.json".into())
-        })
+        follow_service_environment_with(
+            &mut config,
+            &own,
+            &set,
+            &list("/srv/shared//revoked.json"),
+        )
         .unwrap();
         assert_eq!(
             config.revocation_list_path(),
@@ -1611,29 +1858,20 @@ mod tests {
         // (another in the shell: refused)
         let mut config = own.clone();
         assert!(
-            follow_service_environment_with(&files, &mut config, &own, &|var| {
-                (var == "COREVPN_REVOCATION_LIST").then(|| "/elsewhere.json".into())
-            })
-            .is_err()
+            follow_service_environment_with(&mut config, &own, &set, &list("/elsewhere.json"))
+                .is_err()
         );
-        // (no environment file: the config's own, and a shell value naming
-        // another file refused, the same one, relative, taken)
-        let nothing = [dir.path().join("none")];
+        // (unset for the services: the config's own, a shell value naming
+        // another file refused, the same one, spelled otherwise, taken)
+        let unset = |_: &str| Ok(ServiceValue::Unset);
         let mut config = own.clone();
-        follow_service_environment_with(&nothing, &mut config, &own, &none).unwrap();
-        assert_eq!(
-            config.revocation_list_path(),
-            PathBuf::from("/var/lib/corevpn-revocation/revoked-clients.json")
-        );
-        let mut config = own.clone();
+        config.apply_revocation_list_override(Some("/tmp/test.json".into()));
         assert!(
-            follow_service_environment_with(&nothing, &mut config, &own, &|var| {
-                (var == "COREVPN_REVOCATION_LIST").then(|| "/tmp/test.json".into())
-            })
-            .is_err()
+            follow_service_environment_with(&mut config, &own, &unset, &list("/tmp/test.json"))
+                .is_err()
         );
         let mut config = own.clone();
-        follow_service_environment_with(&nothing, &mut config, &own, &|var| {
+        follow_service_environment_with(&mut config, &own, &unset, &|var| {
             (var == "COREVPN_CA_KEY").then(|| "x/../ca.key".into())
         })
         .unwrap();
@@ -1641,68 +1879,125 @@ mod tests {
             config.ca_key_path(),
             PathBuf::from("/var/lib/corevpn/ca.key")
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_shell_command_unable_to_read_the_services_file_takes_the_shells_value() {
-        use std::os::unix::fs::PermissionsExt as _;
-        if nix::unistd::geteuid().is_root() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let env = dir.path().join("environment");
-        std::fs::write(&env, "COREVPN_REVOCATION_LIST=/srv/shared/revoked.json\n").unwrap();
-        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let own = ServerConfig::default_config("vpn.example.com");
+        // (no init system running it, e.g. a container: the process's own,
+        // as loaded, whatever the config says)
+        let unknown = |_: &str| Ok(ServiceValue::Unknown);
         let mut config = own.clone();
-        let err =
-            follow_service_environment_with(std::slice::from_ref(&env), &mut config, &own, &|_| {
-                None
-            })
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("run this as root"), "{err:#}");
-        let mut config = own.clone();
-        follow_service_environment_with(&[env], &mut config, &own, &|var| {
-            Some(
-                if var == "COREVPN_CA_KEY" {
-                    "/srv/ca/ca.key"
-                } else {
-                    "/srv/shared/revoked.json"
-                }
-                .into(),
-            )
-        })
-        .unwrap();
-        assert_eq!(
-            config.revocation_list_path(),
-            PathBuf::from("/srv/shared/revoked.json")
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_shell_command_on_a_linked_config_reads_the_file_beside_the_link() {
-        let dir = tempfile::tempdir().unwrap();
-        let etc = dir.path().join("etc");
-        let cm = dir.path().join("cm");
-        std::fs::create_dir_all(&etc).unwrap();
-        std::fs::create_dir_all(&cm).unwrap();
-        let mut own = ServerConfig::default_config("vpn.example.com");
-        own.server.data_dir = dir.path().join("data");
-        std::fs::write(cm.join("config.toml"), own.to_toml().unwrap()).unwrap();
-        std::os::unix::fs::symlink(cm.join("config.toml"), etc.join("config.toml")).unwrap();
-        std::fs::write(
-            etc.join("environment"),
-            "COREVPN_REVOCATION_LIST=/srv/shared/revoked.json\n",
+        config.apply_revocation_list_override(Some("/var/lib/corevpn-revocation/x.json".into()));
+        follow_service_environment_with(
+            &mut config,
+            &own,
+            &unknown,
+            &list("/var/lib/corevpn-revocation/x.json"),
         )
         .unwrap();
-        let mut config = own.clone();
-        follow_service_environment(&etc.join("config.toml"), &mut config).unwrap();
         assert_eq!(
             config.revocation_list_path(),
-            PathBuf::from("/srv/shared/revoked.json")
+            PathBuf::from("/var/lib/corevpn-revocation/x.json")
         );
+        // (a file that cannot be read: the shell's value, else the config's)
+        let unreadable = |_: &str| {
+            Ok(ServiceValue::Unreadable {
+                file: PathBuf::from("/etc/corevpn/environment"),
+            })
+        };
+        let mut config = own.clone();
+        follow_service_environment_with(&mut config, &own, &unreadable, &none).unwrap();
+        assert_eq!(
+            config.revocation_list_path(),
+            PathBuf::from("/var/lib/corevpn-revocation/revoked-clients.json")
+        );
+        // (an unclear value: refused, whatever the shell says)
+        let unclear = |_: &str| Err(anyhow::anyhow!("unclear"));
+        let mut config = own.clone();
+        assert!(
+            follow_service_environment_with(&mut config, &own, &unclear, &list("/srv/b.json"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_services_environment_reads_its_files_as_their_init_system_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::write(&a, "COREVPN_CA_KEY=/a\n").unwrap();
+        std::fs::write(&b, "COREVPN_CA_KEY=/b\n").unwrap();
+        let env = |last_wins, settings: Vec<(String, String)>| ServiceEnvironment {
+            files: vec![a.clone(), b.clone()],
+            last_wins,
+            settings,
+        };
+        let value = |e: &ServiceEnvironment, var: &str| match e.value(var).unwrap() {
+            ServiceValue::Set { value, .. } => Some(value),
+            _ => None,
+        };
+        // (systemd: a later file over an earlier one, files over
+        // Environment=; OpenRC: the first that sets it)
+        assert_eq!(
+            value(&env(true, Vec::new()), "COREVPN_CA_KEY").as_deref(),
+            Some("/b")
+        );
+        assert_eq!(
+            value(&env(false, Vec::new()), "COREVPN_CA_KEY").as_deref(),
+            Some("/a")
+        );
+        let settings = vec![
+            ("COREVPN_CA_KEY".to_string(), "/s".to_string()),
+            ("COREVPN_REVOCATION_LIST".to_string(), "/l.json".to_string()),
+        ];
+        assert_eq!(
+            value(&env(true, settings.clone()), "COREVPN_CA_KEY").as_deref(),
+            Some("/b")
+        );
+        assert_eq!(
+            value(&env(true, settings), "COREVPN_REVOCATION_LIST").as_deref(),
+            Some("/l.json")
+        );
+        assert_eq!(
+            env(true, Vec::new())
+                .value("COREVPN_REVOCATION_LIST")
+                .unwrap(),
+            ServiceValue::Unset
+        );
+        // (a value setup cannot read as the services do: an error)
+        std::fs::write(&b, "COREVPN_CA_KEY=\"/b\" x\n").unwrap();
+        assert!(env(true, Vec::new()).value("COREVPN_CA_KEY").is_err());
+        // (one that cannot be read: unknown, unless a file read after it
+        // sets it where a later one counts)
+        #[cfg(unix)]
+        if !nix::unistd::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(&b, "COREVPN_CA_KEY=/b\n").unwrap();
+            std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(matches!(
+                env(false, Vec::new()).value("COREVPN_CA_KEY").unwrap(),
+                ServiceValue::Unreadable { .. }
+            ));
+            assert_eq!(
+                value(&env(true, Vec::new()), "COREVPN_CA_KEY").as_deref(),
+                Some("/b")
+            );
+            std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(matches!(
+                env(true, Vec::new()).value("COREVPN_CA_KEY").unwrap(),
+                ServiceValue::Unreadable { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn systemds_environment_settings_are_read_as_it_prints_them() {
+        assert_eq!(
+            parse_systemd_environment("A=1 \"COREVPN_CA_KEY=/srv/a b/ca.key\" C=x\\\"y\n"),
+            vec![
+                ("A".to_string(), "1".to_string()),
+                ("COREVPN_CA_KEY".to_string(), "/srv/a b/ca.key".to_string()),
+                ("C".to_string(), "x\"y".to_string()),
+            ]
+        );
+        assert!(parse_systemd_environment("\n").is_empty());
     }
 
     #[test]

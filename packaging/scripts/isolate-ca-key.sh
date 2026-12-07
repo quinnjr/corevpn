@@ -1675,7 +1675,8 @@ restart_running() {
                 conf=/etc/corevpn/config.toml
             fi
             # (an instance running the main config itself, as the main
-            # server does: never restarted as if it were the main one)
+            # server does: never restarted as if it were the main one, nor
+            # claimed, its command line the main server's too)
             if [ "$(norm "${conf}")" = /etc/corevpn/config.toml ]; then
                 if rc_running "${svc}"; then
                     warn "${svc} runs the main config, /etc/corevpn/config.toml, as" \
@@ -1704,6 +1705,10 @@ restart_running() {
                 1) ;;
                 *)
                     if rc_running "${svc}"; then
+                        # (left running, as an older script may have
+                        # started it: its process named in its new pidfile,
+                        # its command line its own config's)
+                        rc-service "${svc}" claim >/dev/null 2>&1 9>&- || true
                         warn "${svc} runs ${conf}, which this helper does not handle" \
                              "(only /etc/corevpn/config.toml and /etc/corevpn/NAME/config.toml):" \
                              "its CA key was not moved out of its reach, and it was not" \
