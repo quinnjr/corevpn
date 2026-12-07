@@ -616,10 +616,6 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     config.server.data_dir = data_dir.to_path_buf();
     config.security.revocation_list = locations.revocation_list;
     config.security.ca_key = locations.ca_key;
-    // (only once nothing above refuses, so a refused setup leaves nothing)
-    std::fs::create_dir_all(&config_dir).context("Failed to create config directory")?;
-    std::fs::create_dir_all(data_dir).context("Failed to create data directory")?;
-
     config.server.listen_addr =
         SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), port);
     config.server.protocol = protocol.to_string();
@@ -639,12 +635,27 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     // never root's umask: it may hold the OAuth client secret)
     let staged_config = staged_config_of(&config_path);
     let config_path = std::fs::canonicalize(&config_path).unwrap_or(config_path);
-    stage_config(&config, &config_path, &staged_config).context("Failed to save configuration")?;
     // (one mounted on its own is rewritten in place: refused now, if that
     // would be, never once the new PKI is in place)
-    if let Err(e) = config.check_saves_in_place(&config_path) {
+    config
+        .check_saves_in_place(&config_path)
+        .context("Failed to save configuration")?;
+    // (the directories only once nothing above refuses; one this run made
+    // is removed again if staging the config refuses, so a refused setup
+    // leaves nothing)
+    let new_config_dir = !config_dir.exists();
+    std::fs::create_dir_all(&config_dir).context("Failed to create config directory")?;
+    let staged = stage_config(&config, &config_path, &staged_config)
+        .context("Failed to save configuration")
+        .and_then(|()| {
+            std::fs::create_dir_all(data_dir).context("Failed to create data directory")
+        });
+    if let Err(e) = staged {
         let _ = std::fs::remove_file(&staged_config);
-        return Err(anyhow::Error::new(e).context("Failed to save configuration"));
+        if new_config_dir {
+            let _ = std::fs::remove_dir(&config_dir);
+        }
+        return Err(e);
     }
 
     print!("  Generating PKI (certificates)... ");

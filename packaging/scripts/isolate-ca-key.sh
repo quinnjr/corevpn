@@ -266,8 +266,8 @@ env_overrides() {
         "$(printf '\001')"*) as_written=1 value="${value#?}" ;;
     esac
     if [ -z "${value}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
-        server_value="$(env_value /etc/conf.d/corevpn-server "$3")"
-        web_value="$(env_value /etc/conf.d/corevpn-web "$3")"
+        server_value="$(env_value /etc/conf.d/corevpn-server "$3" mark)"
+        web_value="$(env_value /etc/conf.d/corevpn-web "$3" mark)"
         if [ "${server_value}" != "${web_value}" ]; then
             warn "/etc/conf.d/corevpn-server and /etc/conf.d/corevpn-web give the" \
                  "server and the web UI different $3 values: make them the same (or" \
@@ -275,6 +275,10 @@ env_overrides() {
             return 3
         fi
         value="${server_value}" file=/etc/conf.d/corevpn-server
+        # (one setup refuses, as the environment file's above)
+        case "${value}" in
+            "$(printf '\001')"*) as_written=1 value="${value#?}" ;;
+        esac
         env_files="/etc/conf.d/corevpn-server
 /etc/conf.d/corevpn-web"
     fi
@@ -282,8 +286,9 @@ env_overrides() {
     # the services read it otherwise than as written, so nothing is moved,
     # as setup refuses it)
     if [ -n "${as_written}" ]; then
-        warn "${file} quotes $3 with other text after the quote, which" \
-             "the services read otherwise: quote only the value, and run $0 again"
+        warn "${file} sets $3 in a way the services read otherwise (text after" \
+             "a closing quote, or shell syntax their shell expands): write the" \
+             "plain path, quoted as a whole if at all, and run $0 again"
         return 3
     fi
     # (systemd may ignore an `export` line: which value the units get is

@@ -160,7 +160,12 @@ own_pidfile() {
     # that took the PID after a crash); one a script before this release
     # wrote may be another instance's, shared: only its whole command line
     # counts)
-    op_pid="$(cat "${pidfile}" 2>/dev/null)"
+    # (never through a link, nor from a FIFO or the like: the pidfile's
+    # directory is the service user's, and this runs as root)
+    op_pid=""
+    if [ -f "${pidfile}" ] && [ ! -L "${pidfile}" ]; then
+        op_pid="$(head -c 32 "${pidfile}" 2>/dev/null)"
+    fi
     op_nl='
 '
     case "${op_pid}" in
@@ -217,7 +222,14 @@ own_pidfile() {
         return 1
     fi
     mkdir -p "${pidfile%/*}"
-    printf '%s\n' "$1" > "${pidfile}"
+    # (written in root's /run and renamed over the name, never through a
+    # link the service user put there)
+    op_tmp="$(mktemp /run/.corevpn-pid.XXXXXX)" || return 2
+    printf '%s\n' "$1" > "${op_tmp}"
+    if ! mv -f "${op_tmp}" "${pidfile}"; then
+        rm -f "${op_tmp}"
+        return 2
+    fi
     return 0
 }
 
@@ -264,7 +276,10 @@ started_at() {
 # (its pidfile is this script's own, naming the process it started: see
 # own_pidfile)
 start_post() {
-    sp_pid="$(cat "${pidfile}" 2>/dev/null)"
+    sp_pid=""
+    if [ -f "${pidfile}" ] && [ ! -L "${pidfile}" ]; then
+        sp_pid="$(head -c 32 "${pidfile}" 2>/dev/null)"
+    fi
     sp_at="$(started_at "${sp_pid}")"
     if [ -n "${sp_at}" ]; then
         service_set_value own_pidfile "${sp_pid}:${sp_at}"
