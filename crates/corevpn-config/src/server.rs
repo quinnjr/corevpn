@@ -2104,10 +2104,11 @@ impl ServerConfig {
         }
         Err(format!(
             "COREVPN_CA_KEY names {}, the CA key in use for the data directory {} \
-             ({}): a new PKI in {} would replace it. Name another place for the new \
-             CA's key (e.g. /var/lib/corevpn-ca/<name>.key) in COREVPN_CA_KEY, for \
-             setup and in the services' environment file, once the new PKI is to \
-             be used",
+             ({}): a new PKI in {} would replace it. First name another place for \
+             the new CA's key (e.g. /var/lib/corevpn-ca/<name>.key) in COREVPN_CA_KEY \
+             in the services' environment file and for setup alike (setup requires \
+             the two to agree), then run setup again; the services take the new \
+             place, and the new PKI, as they restart",
             at.display(),
             configured_dir.display(),
             path.display(),

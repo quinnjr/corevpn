@@ -176,6 +176,36 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Gives `dir`, a data directory setup just made, to the packaged
+/// services' user and group (`corevpn`), mode 0750, when setup runs as root
+/// and that user exists; changed only through a handle to it, never
+/// through a link put at its name. Whether it was given.
+fn give_to_service_user(dir: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if !nix::unistd::geteuid().is_root() {
+            return Ok(false);
+        }
+        let Some(user) = nix::unistd::User::from_name("corevpn").ok().flatten() else {
+            return Ok(false);
+        };
+        let gid = crate::server::service_group().unwrap_or(user.gid.as_raw());
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)?;
+        std::os::unix::fs::fchown(&handle, Some(user.uid.as_raw()), Some(gid))?;
+        handle.set_permissions(std::fs::Permissions::from_mode(0o750))?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(false)
+    }
+}
+
 /// `dir` and those of its ancestors that do not exist yet, deepest first
 fn missing_dirs(dir: &Path) -> Vec<PathBuf> {
     dir.ancestors()
@@ -301,6 +331,16 @@ fn service_env_value(files: &[PathBuf], var: &str) -> Result<Option<(PathBuf, St
 /// (e.g. the packaged /var/lib/corevpn-ca, which only the web UI's user can
 /// read). Refuses when the services' environment files set them otherwise.
 fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations> {
+    new_pki_locations_with(config_dir, data_dir, &|var| std::env::var_os(var))
+}
+
+/// [`new_pki_locations`], with setup's environment given by `env` (e.g. an
+/// empty one in tests, whatever the shell running them exports)
+fn new_pki_locations_with(
+    config_dir: &Path,
+    data_dir: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PkiLocations> {
     let config_path = config_dir.join("config.toml");
     // The services take these from their environment files over the
     // config: a new PKI placed by the config alone would land where they do
@@ -318,9 +358,7 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
     for var in ["COREVPN_CA_KEY", "COREVPN_REVOCATION_LIST"] {
         // (as read below, a value that is not UTF-8 included; compared as
         // paths, so `a//b` and `a/b` agree)
-        let own = std::env::var_os(var)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+        let own = env(var).filter(|v| !v.is_empty()).map(PathBuf::from);
         let theirs = services
             .iter()
             .map(|files| service_env_value(files, var))
@@ -367,11 +405,7 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
             file.display()
         );
     }
-    let from_env = |var: &str| {
-        std::env::var_os(var)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
+    let from_env = |var: &str| env(var).filter(|v| !v.is_empty()).map(PathBuf::from);
     let revocation_list = match from_env("COREVPN_REVOCATION_LIST") {
         Some(list) => Some(list),
         None => ServerConfig::revocation_list_for_new_pki(&config_path, data_dir)
@@ -688,8 +722,15 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
             stage_config(&config, &config_path, &staged_config)
                 .context("Failed to save configuration")
         })
+        .and_then(|()| std::fs::create_dir_all(data_dir).context("Failed to create data directory"))
         .and_then(|()| {
-            std::fs::create_dir_all(data_dir).context("Failed to create data directory")
+            // (one this run made, as root: the packaged server's, as
+            // /var/lib/corevpn is, so the PKI files in it, which take its
+            // owner, are the server's to read, never root's alone)
+            if made.iter().any(|d| d == data_dir) {
+                give_to_service_user(data_dir).context("Failed to set up the data directory")?;
+            }
+            Ok(())
         });
     if let Err(e) = staged {
         let _ = std::fs::remove_file(&staged_config);
@@ -1191,6 +1232,24 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_made_data_directory_is_left_alone_unless_root() {
+        // (as root it goes to the corevpn user; otherwise, as here in
+        // tests, nothing changes)
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let before = std::fs::metadata(&data).unwrap();
+        let given = give_to_service_user(&data).unwrap();
+        if !nix::unistd::geteuid().is_root() {
+            assert!(!given);
+            use std::os::unix::fs::MetadataExt as _;
+            let after = std::fs::metadata(&data).unwrap();
+            assert_eq!((before.uid(), before.mode()), (after.uid(), after.mode()));
+        }
+    }
+
     #[test]
     fn a_leftover_backup_refuses_setup_before_anything_is_asked() {
         let dir = tempfile::tempdir().unwrap();
@@ -1198,9 +1257,12 @@ mod tests {
         let data_dir = dir.path().join("data");
         std::fs::create_dir_all(&config_dir).unwrap();
         std::fs::create_dir_all(&data_dir).unwrap();
-        assert!(new_pki_locations(&config_dir, &data_dir).is_ok());
+        // (setup's environment empty: never what the shell running the
+        // tests exports, e.g. COREVPN_CA_KEY)
+        let none = |_: &str| None;
+        assert!(new_pki_locations_with(&config_dir, &data_dir, &none).is_ok());
         std::fs::write(data_dir.join("ta.key.corevpn-old"), "old").unwrap();
-        assert!(new_pki_locations(&config_dir, &data_dir).is_err());
+        assert!(new_pki_locations_with(&config_dir, &data_dir, &none).is_err());
     }
 
     #[test]
