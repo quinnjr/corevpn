@@ -1053,7 +1053,12 @@ pub fn initialize_pki_with_ca_key(
             // known to open for writing, and the CA key last; each old one
             // is read first, and all are put back if one rewrite fails (a
             // truncated CA key would otherwise be the only one left)
-            let rewritable = files.iter().all(|(path, _, _)| can_rewrite(path));
+            // (the CA key in the data directory only if it is the writer's
+            // already: rewritten in place it keeps its owner, which the
+            // staged path never lets be the server's user)
+            let rewritable = files.iter().enumerate().all(|(i, (path, _, _))| {
+                can_rewrite(path) && (i != 0 || !in_data_dir(path, data_dir) || writers(path))
+            });
             if e.kind() == std::io::ErrorKind::PermissionDenied && rewritable {
                 let mut old = Vec::new();
                 for (path, _, _) in &files {
@@ -1483,6 +1488,21 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Whether `path` is a regular file this user can open for writing (not
 /// through a link), without changing it
+/// Whether `path` is owned by this user, as a file rewritten in place keeps
+/// its owner
+fn writers(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.uid() == nix::unistd::geteuid().as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
+}
+
 fn can_rewrite(path: &Path) -> bool {
     let mut options = std::fs::OpenOptions::new();
     // (read too, as rewrite_in_place opens it, to keep the old text)
@@ -1690,6 +1710,21 @@ mod tests {
                 assert!(read_regular_file(&fifo, 4).is_err());
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_this_users_own_ca_key_is_rewritten_in_place() {
+        // (one of this user's: kept as its own; root's, here another
+        // user's: never, as it would keep that owner)
+        let dir = tempfile::tempdir().unwrap();
+        let mine = dir.path().join("ca.key");
+        std::fs::write(&mine, "k").unwrap();
+        assert!(writers(&mine));
+        if !nix::unistd::geteuid().is_root() {
+            assert!(!writers(Path::new("/")));
+        }
+        assert!(!writers(&dir.path().join("missing")));
     }
 
     #[cfg(unix)]

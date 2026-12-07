@@ -220,7 +220,9 @@ fn server_user(config: &Path) -> Result<String> {
 /// (else the main config); else the corevpn-server.NAME whose own conf.d,
 /// sourced after the server's, names it (an empty one: the main config) or
 /// inherits it, its own `COREVPN_USER` (an empty one: the default) over
-/// the server's. `None` where none runs it, or none sets it.
+/// the server's. `None` where none runs it, or none sets it; an error if
+/// the server's conf.d is unclear, or none is found running it and another
+/// instance's conf.d, skipped, is unclear (that one may run it).
 fn openrc_server_user(
     config: &Path,
     etc: &Path,

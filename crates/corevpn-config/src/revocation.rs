@@ -772,7 +772,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn lock_file_is_group_shared_but_not_world_accessible() {
+    fn lock_file_is_private_unless_its_directory_is_group_writable() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o750)).unwrap();

@@ -2398,6 +2398,10 @@ isolate() {
     # when the main one does not exist)
     if [ "${config}" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
         runs="$(env_value /etc/conf.d/corevpn-server COREVPN_CONFIG)"
+        # (a relative one from `/`, as openrc-run runs it, never from here)
+        if [ -n "${runs}" ]; then
+            runs="$(conf_config "${runs}")"
+        fi
         if [ -n "${runs}" ] && [ "${runs}" != "${config}" ] && ! [ "${runs}" -ef "${config}" ]; then
             warn "corevpn-server runs ${runs} (COREVPN_CONFIG in /etc/conf.d/" \
                  "corevpn-server), not ${config}: run $0 ${runs} for it, then" \
