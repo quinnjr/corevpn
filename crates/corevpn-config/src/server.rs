@@ -1217,6 +1217,7 @@ impl ServerConfig {
             .write_staged(&path, &temp, group_named("corevpn"))
             .and_then(|()| Ok(std::fs::rename(&temp, &path)?));
         let Err(e) = written else {
+            sync_parent_dir(&path);
             return Ok(());
         };
         let _ = std::fs::remove_file(&temp);
@@ -2202,6 +2203,26 @@ impl ServerConfig {
     }
 }
 
+/// Makes a rename into `path`'s directory durable: syncs that directory
+/// (best effort, and Unix only: a crash after it never brings back the
+/// old file, e.g. an old config next to a new PKI)
+pub fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 /// The tls-auth key files `client_ta_key` has read: the SHA-256 of the key
 /// read from each, and whether it appeared after none was found (warned
 /// about on each issue), or `None` for one found with no key first
@@ -2771,6 +2792,19 @@ mod tests {
             env_text_value_as_written("COREVPN_CA_KEY=\"/a\"/b\n", "COREVPN_CA_KEY", true);
         assert!(!as_written);
         assert_eq!(value.as_deref(), Some("/a/b"));
+    }
+
+    #[test]
+    fn sync_parent_dir_takes_any_path() {
+        // (a file in a directory, a bare name, and one with no directory
+        // left: never a panic, the sync being best effort)
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "x").unwrap();
+        sync_parent_dir(&file);
+        sync_parent_dir(Path::new("config.toml"));
+        sync_parent_dir(&dir.path().join("gone").join("config.toml"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
     }
 
     #[test]

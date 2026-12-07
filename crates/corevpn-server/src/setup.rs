@@ -755,6 +755,11 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
         }
         other => other,
     };
+    // (durable: a crash after this never leaves the old config next to the
+    // new PKI, which may name another CA key)
+    if renamed.is_ok() {
+        corevpn_config::server::sync_parent_dir(&config_path);
+    }
     renamed.with_context(|| {
         format!(
             "Failed to save configuration: the new PKI is in place, and its config is \
