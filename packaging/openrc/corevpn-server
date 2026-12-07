@@ -481,6 +481,10 @@ stop() {
 # started_at PID: when process PID started (in clock ticks since boot), or
 # nothing
 started_at() {
+    # (no PID, e.g. an empty pidfile: nothing, never /proc/stat's fields)
+    case "$1" in
+        "" | *[!0-9]*) return 0 ;;
+    esac
     sa_stat="$(cat "/proc/$1/stat" 2>/dev/null)" || return 0
     # (the fields after the command's name, which may hold blanks and
     # parentheses: the 22nd field is the 20th of these)
