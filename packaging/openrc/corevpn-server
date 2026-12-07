@@ -30,9 +30,11 @@ start_pre() {
     # them: from the environment file beside the config this service runs
     # (/etc/corevpn/environment for the main one, an instance's own for
     # corevpn-server.NAME, as corevpn-server@NAME reads), else this
-    # service's conf.d
+    # service's own conf.d file (never the server's, which OpenRC loads
+    # for every instance too: its places are the main config's)
     # (an empty value there sets nothing, as the install tools read it)
     env_file="$(dirname "${COREVPN_CONFIG:-/etc/corevpn/config.toml}")/environment"
+    conf_file="/etc/conf.d/${RC_SVCNAME}"
     for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
         value="$(unset "${var}"
         if [ -f "${env_file}" ]; then
@@ -40,8 +42,15 @@ start_pre() {
         fi
         eval "printf '%s' \"\${${var}:-}\"")"
         if [ -z "${value}" ]; then
-            eval "value=\"\${${var}:-}\""
+            value="$(unset "${var}"
+            if [ -f "${conf_file}" ]; then
+                . "${conf_file}"
+            fi
+            eval "printf '%s' \"\${${var}:-}\"")"
         fi
+        # (the inherited value, from the server's conf.d, is not this
+        # instance's)
+        unset "${var}"
         if [ -n "${value}" ]; then
             export "${var}=${value}"
         fi

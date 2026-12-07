@@ -713,6 +713,24 @@ server_user_of() {
     user=""
     if [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
         user="$(env_value /etc/conf.d/corevpn-server COREVPN_USER)"
+    elif [ -d /run/openrc ]; then
+        # (an instance: the corevpn-server.NAME service whose conf.d names
+        # this config, as OpenRC runs it, its own COREVPN_USER over the
+        # one it inherits from the server's conf.d)
+        for su_script in /etc/init.d/corevpn-server.*; do
+            if [ ! -e "${su_script}" ]; then
+                continue
+            fi
+            su_conf="/etc/conf.d/${su_script##*/}"
+            su_config="$(env_value "${su_conf}" COREVPN_CONFIG)"
+            if [ -n "${su_config}" ] && [ "${su_config}" -ef "$1" ]; then
+                user="$(env_value "${su_conf}" COREVPN_USER)"
+                if [ -z "${user}" ]; then
+                    user="$(env_value /etc/conf.d/corevpn-server COREVPN_USER)"
+                fi
+                break
+            fi
+        done
     elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         # (as its unit runs it, a drop-in's User= included: a loaded unit
         # with no User=, e.g. one a drop-in cleared, runs as root)

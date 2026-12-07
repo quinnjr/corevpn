@@ -26,16 +26,12 @@ depend() {
 
 start_pre() {
     # The CA key's and revocation list's places, as systemd's units take
-    # them: from the environment file beside the config this service runs
-    # (/etc/corevpn/environment for the main one, an instance's own for
-    # corevpn-server.NAME, as corevpn-server@NAME reads), else this
-    # service's conf.d
+    # them: from /etc/corevpn/environment, else this service's conf.d
     # (an empty value there sets nothing, as the install tools read it)
-    env_file="$(dirname "${COREVPN_CONFIG:-/etc/corevpn/config.toml}")/environment"
     for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
         value="$(unset "${var}"
-        if [ -f "${env_file}" ]; then
-            . "${env_file}"
+        if [ -f /etc/corevpn/environment ]; then
+            . /etc/corevpn/environment
         fi
         eval "printf '%s' \"\${${var}:-}\"")"
         if [ -z "${value}" ]; then
@@ -58,8 +54,8 @@ start_pre() {
 
     # Check for admin password
     if [ -z "${COREVPN_ADMIN_PASSWORD}" ]; then
-        if [ -f "${env_file}" ]; then
-            . "${env_file}"
+        if [ -f /etc/corevpn/environment ]; then
+            . /etc/corevpn/environment
         fi
         # (the CA key's and revocation list's places chosen above, which
         # sourcing the file may have changed, e.g. to an empty value)
@@ -73,7 +69,7 @@ start_pre() {
 
     if [ -z "${COREVPN_ADMIN_PASSWORD}" ]; then
         eerror "COREVPN_ADMIN_PASSWORD not set"
-        eerror "Set it in ${env_file} or as environment variable"
+        eerror "Set it in /etc/corevpn/environment or as environment variable"
         return 1
     fi
 
