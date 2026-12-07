@@ -96,6 +96,15 @@ impl CertificateAuthority {
         let der = pem::parse(cert_pem).map_err(|e| {
             CryptoError::InvalidPem(format!("Failed to parse CA certificate PEM: {}", e))
         })?;
+        // (a CERTIFICATE block only: one labelled otherwise, e.g. `TRUSTED
+        // CERTIFICATE` or a key, is refused, as OpenVPN and OpenSSL refuse
+        // it, never relabelled into client configs)
+        if der.tag() != "CERTIFICATE" {
+            return Err(CryptoError::InvalidPem(format!(
+                "the CA certificate's PEM block is labelled {:?}, not CERTIFICATE",
+                der.tag()
+            )));
+        }
         let parsed = X509Certificate::from_der(der.contents()).map_err(cert_err)?;
         let cert_key = parsed
             .tbs_certificate
@@ -724,6 +733,14 @@ mod tests {
         extra.extend_from_slice(&[0x30, 0x00]);
         let trusted = pem::encode(&pem::Pem::new("TRUSTED CERTIFICATE", extra));
         assert!(CertificateAuthority::from_pem(&trusted, &ca.private_key_pem()).is_err());
+        // (the certificate alone, labelled otherwise: refused, never
+        // relabelled CERTIFICATE)
+        let der = pem::parse(ca.certificate_pem())
+            .unwrap()
+            .contents()
+            .to_vec();
+        let relabelled = pem::encode(&pem::Pem::new("TRUSTED CERTIFICATE", der));
+        assert!(CertificateAuthority::from_pem(&relabelled, &ca.private_key_pem()).is_err());
     }
 
     #[test]

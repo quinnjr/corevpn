@@ -168,29 +168,28 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The user the VPN server runs as, as its init system says (as the
-/// upgrade helper's server_user_of reads it): OpenRC's `COREVPN_USER` in
-/// /etc/conf.d/corevpn-server; systemd's `User=` (a drop-in's included),
-/// root for a loaded unit without one; else the packages' `corevpn`
-fn server_user() -> Result<String> {
+/// The user the VPN server running `config` runs as, as its init system
+/// says (as the upgrade helper's server_user_of reads it): under OpenRC
+/// the `COREVPN_USER` of the service running it (see
+/// [`openrc_server_user`]); systemd's `User=` of its unit (a drop-in's
+/// included), root for a loaded unit without one; else the packages'
+/// `corevpn`
+fn server_user(config: &Path) -> Result<String> {
     if Path::new("/run/openrc").is_dir() {
         // (a conf.d it cannot read: said, never guessed)
-        if let Some((_, user)) = service_env_value(
-            &[PathBuf::from("/etc/conf.d/corevpn-server")],
-            "COREVPN_USER",
+        if let Some(user) = openrc_server_user(
+            config,
+            Path::new("/etc/corevpn"),
+            Path::new("/etc/conf.d"),
+            Path::new("/etc/init.d"),
         )? {
             return Ok(user);
         }
     } else if Path::new("/run/systemd/system").is_dir() {
+        let unit = systemd_unit_of(config, Path::new("/etc/corevpn"), Role::Server)
+            .unwrap_or_else(|| "corevpn-server.service".to_string());
         let shown = std::process::Command::new("systemctl")
-            .args([
-                "show",
-                "-p",
-                "LoadState",
-                "-p",
-                "User",
-                "corevpn-server.service",
-            ])
+            .args(["show", "-p", "LoadState", "-p", "User", &unit])
             .stderr(std::process::Stdio::null())
             .output();
         if let Some(out) = shown.ok().filter(|out| out.status.success()) {
@@ -213,6 +212,58 @@ fn server_user() -> Result<String> {
         }
     }
     Ok("corevpn".to_string())
+}
+
+/// Under OpenRC, the `COREVPN_USER` of the service running `config` (with
+/// `ETC`'s main config, conf.d files in `confd`, init scripts in `initd`),
+/// as OpenRC runs it: the main server, by its conf.d's `COREVPN_CONFIG`
+/// (else the main config); else the corevpn-server.NAME whose own conf.d,
+/// sourced after the server's, names it (an empty one: the main config) or
+/// inherits it, its own `COREVPN_USER` (an empty one: the default) over
+/// the server's. `None` where none runs it, or none sets it.
+fn openrc_server_user(
+    config: &Path,
+    etc: &Path,
+    confd: &Path,
+    initd: &Path,
+) -> Result<Option<String>> {
+    use corevpn_config::server::{env_file_assignment, same_place};
+    let read = |file: &Path, var: &str| {
+        env_file_assignment(file, var)
+            .map_err(|e| anyhow::anyhow!("Cannot tell what {} sets {var} to: {e}", file.display()))
+    };
+    // (as the script takes it: empty, the main config; relative, from `/`)
+    let runs = |value: Option<String>| match value.as_deref() {
+        None | Some("") => etc.join("config.toml"),
+        Some(v) => Path::new("/").join(v),
+    };
+    let server_confd = confd.join("corevpn-server");
+    let server_config = read(&server_confd, "COREVPN_CONFIG")?;
+    let server_user = read(&server_confd, "COREVPN_USER")?.filter(|u| !u.is_empty());
+    if same_place(&runs(server_config.clone()), config) {
+        return Ok(server_user);
+    }
+    for script in std::fs::read_dir(initd).into_iter().flatten().flatten() {
+        let name = script.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("corevpn-server.") {
+            continue;
+        }
+        let own = confd.join(&name);
+        let own_config = read(&own, "COREVPN_CONFIG")?;
+        let config_runs = runs(if own_config.is_some() {
+            own_config
+        } else {
+            server_config.clone()
+        });
+        if same_place(&config_runs, config) {
+            return Ok(match read(&own, "COREVPN_USER")? {
+                Some(user) if user.is_empty() => None,
+                Some(user) => Some(user),
+                None => server_user,
+            });
+        }
+    }
+    Ok(None)
 }
 
 /// Gives `dir`, a data directory setup just made, to the VPN server's user
@@ -1048,25 +1099,6 @@ fn follow_service_environment_vars_with(
     Ok(())
 }
 
-/// The value a service reading `files` in order gets for `var` (the first
-/// that sets it), with that file. One that cannot be read may set it: an
-/// error, not "unset".
-fn service_env_value(files: &[PathBuf], var: &str) -> Result<Option<(PathBuf, String)>> {
-    for file in files {
-        let value = corevpn_config::server::env_file_value(file, var).map_err(|e| {
-            anyhow::anyhow!(
-                "Cannot tell what {} sets {var} to for the services ({e}): fix that \
-                 (or run this as a user that can read it, e.g. root)",
-                file.display()
-            )
-        })?;
-        if let Some(value) = value {
-            return Ok(Some((file.clone(), value)));
-        }
-    }
-    Ok(None)
-}
-
 /// Where `setup` puts a new PKI in `data_dir`'s CA key and revocation list:
 /// where COREVPN_CA_KEY and COREVPN_REVOCATION_LIST say, else where the
 /// config being replaced (in `config_dir`) put them for this data directory
@@ -1471,7 +1503,7 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
             // /var/lib/corevpn is, so the PKI files in it, which take its
             // owner, are the server's to read, never root's alone)
             if made.iter().any(|d| d == data_dir) {
-                let user = server_user()?;
+                let user = server_user(&config_path)?;
                 match give_to_service_user(data_dir, &user)
                     .context("Failed to set up the data directory")?
                 {
@@ -2485,6 +2517,50 @@ mod tests {
     }
 
     #[test]
+    fn the_server_user_is_that_of_the_service_running_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("corevpn");
+        let confd = dir.path().join("conf.d");
+        let initd = dir.path().join("init.d");
+        for d in [&etc, &confd, &initd] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let main = etc.join("config.toml");
+        let alt = etc.join("alt.toml");
+        std::fs::write(&main, "").unwrap();
+        std::fs::write(&alt, "").unwrap();
+        let user = |config: &Path| openrc_server_user(config, &etc, &confd, &initd).unwrap();
+        // (the main server's)
+        std::fs::write(confd.join("corevpn-server"), "COREVPN_USER=a\n").unwrap();
+        assert_eq!(user(&main).as_deref(), Some("a"));
+        // (the main config run by an instance whose own COREVPN_CONFIG is
+        // empty, the server running another)
+        std::fs::write(
+            confd.join("corevpn-server"),
+            format!("COREVPN_CONFIG={}\nCOREVPN_USER=a\n", alt.display()),
+        )
+        .unwrap();
+        std::fs::write(initd.join("corevpn-server.office"), "").unwrap();
+        std::fs::write(
+            confd.join("corevpn-server.office"),
+            "COREVPN_CONFIG=\nCOREVPN_USER=b\n",
+        )
+        .unwrap();
+        assert_eq!(user(&main).as_deref(), Some("b"));
+        assert_eq!(user(&alt).as_deref(), Some("a"));
+        // (an instance clearing its own COREVPN_USER: the default)
+        std::fs::write(
+            confd.join("corevpn-server.office"),
+            "COREVPN_CONFIG=\nCOREVPN_USER=\n",
+        )
+        .unwrap();
+        assert_eq!(user(&main), None);
+        // (inheriting it: the server's)
+        std::fs::write(confd.join("corevpn-server.office"), "COREVPN_CONFIG=\n").unwrap();
+        assert_eq!(user(&main).as_deref(), Some("a"));
+    }
+
+    #[test]
     fn a_config_is_matched_to_the_unit_running_it() {
         let dir = tempfile::tempdir().unwrap();
         let etc = dir.path().join("corevpn");
@@ -2714,26 +2790,6 @@ mod tests {
         assert_eq!(
             env.value("COREVPN_REVOCATION_LIST").unwrap(),
             ServiceValue::Unset
-        );
-    }
-
-    #[test]
-    fn a_service_gets_the_first_value_its_files_set() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = dir.path().join("environment");
-        let confd = dir.path().join("corevpn-web");
-        // (an empty value sets nothing: the next file's counts)
-        std::fs::write(&env, "COREVPN_CA_KEY=\n").unwrap();
-        std::fs::write(&confd, "COREVPN_CA_KEY=/b/ca.key\n").unwrap();
-        let files = [env.clone(), confd.clone()];
-        let got = service_env_value(&files, "COREVPN_CA_KEY").unwrap();
-        assert_eq!(got, Some((confd, "/b/ca.key".to_string())));
-        std::fs::write(&env, "COREVPN_CA_KEY=/a/ca.key\n").unwrap();
-        let got = service_env_value(&files, "COREVPN_CA_KEY").unwrap();
-        assert_eq!(got, Some((env, "/a/ca.key".to_string())));
-        assert_eq!(
-            service_env_value(&files, "COREVPN_REVOCATION_LIST").unwrap(),
-            None
         );
     }
 }

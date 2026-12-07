@@ -518,6 +518,14 @@ env_value() {
                 kept = 1
                 at = badat
             }
+            # (MARK assigns: 1 if a line assigns it, an empty value
+            # included, as the shell reads it, never one inside another
+            # value; for an unclear file nothing, its callers told by
+            # env_value failing, as setup skips it)
+            if (mark == "assigns") {
+                if (at != "" && !bad) { print 1 }
+                exit 0
+            }
             # (without MARK, one kept as written is never printed, the
             # text of a refused line maybe holding a secret: status 3)
             if (kept && last != "" && mark == "") { exit 3 }
@@ -1064,34 +1072,42 @@ ta_key_unreadable() {
 }
 
 # server_user_of CONFIG: the user CONFIG's VPN server runs as (under
-# OpenRC, the main one as conf.d's COREVPN_USER says)
+# OpenRC, as the conf.d files of the service running it say)
 server_user_of() {
     user=""
-    if [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
-        user="$(env_value /etc/conf.d/corevpn-server COREVPN_USER)"
-    elif [ -d /run/openrc ]; then
-        # (an instance: the corevpn-server.NAME service whose conf.d names
-        # this config, as OpenRC runs it, its own COREVPN_USER over the
-        # one it inherits from the server's conf.d)
-        for su_script in /etc/init.d/corevpn-server.*; do
-            if [ ! -e "${su_script}" ]; then
-                continue
-            fi
-            su_conf="/etc/conf.d/${su_script##*/}"
-            su_config="$(env_value "${su_conf}" COREVPN_CONFIG)"
-            # (its own, even empty, sourced after the server's: an empty
-            # one runs the main config, never the server's)
-            if [ -z "${su_config}" ] && ! env_assigns "${su_conf}" COREVPN_CONFIG; then
-                su_config="$(env_value /etc/conf.d/corevpn-server COREVPN_CONFIG)"
-            fi
-            if [ -n "${su_config}" ] && [ "${su_config}" -ef "$1" ]; then
-                user="$(env_value "${su_conf}" COREVPN_USER)"
-                if [ -z "${user}" ]; then
-                    user="$(env_value /etc/conf.d/corevpn-server COREVPN_USER)"
+    if [ -d /run/openrc ]; then
+        # (the service running CONFIG, as OpenRC runs it: the main one, by
+        # its conf.d's COREVPN_CONFIG, else the main config; else the
+        # corevpn-server.NAME whose own conf.d, sourced after the server's,
+        # names it (an empty one: the main config) or inherits it; its own
+        # COREVPN_USER, an empty one included (the default), over the
+        # server's)
+        su_main="$(conf_config "$(env_value /etc/conf.d/corevpn-server COREVPN_CONFIG)")"
+        if [ "${su_main}" -ef "$1" ] || [ "${su_main}" = "$1" ]; then
+            user="$(env_value /etc/conf.d/corevpn-server COREVPN_USER)"
+        else
+            for su_script in /etc/init.d/corevpn-server.*; do
+                if [ ! -e "${su_script}" ]; then
+                    continue
                 fi
-                break
-            fi
-        done
+                su_conf="/etc/conf.d/${su_script##*/}"
+                # (one whose conf.d is unclear names nothing and assigns
+                # nothing: the server's, which the main one runs, as setup
+                # skips it)
+                su_config="$(env_value "${su_conf}" COREVPN_CONFIG)"
+                if [ -z "${su_config}" ] && ! env_assigns "${su_conf}" COREVPN_CONFIG; then
+                    su_config="$(env_value /etc/conf.d/corevpn-server COREVPN_CONFIG)"
+                fi
+                su_config="$(conf_config "${su_config}")"
+                if [ "${su_config}" -ef "$1" ] || [ "${su_config}" = "$1" ]; then
+                    user="$(env_value "${su_conf}" COREVPN_USER)"
+                    if [ -z "${user}" ] && ! env_assigns "${su_conf}" COREVPN_USER; then
+                        user="$(env_value /etc/conf.d/corevpn-server COREVPN_USER)"
+                    fi
+                    break
+                fi
+            done
+        fi
     elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         # (as its unit runs it, a drop-in's User= included: a loaded unit
         # with no User=, e.g. one a drop-in cleared, runs as root)
@@ -1103,6 +1119,17 @@ server_user_of() {
         fi
     fi
     printf '%s\n' "${user:-${SERVER_USER}}"
+}
+
+# conf_config VALUE: the config a COREVPN_CONFIG of VALUE runs, as the
+# init script takes it: empty, the main config; relative, from `/`, where
+# openrc-run runs it
+conf_config() {
+    case "$1" in
+        "") printf '%s\n' /etc/corevpn/config.toml ;;
+        /*) printf '%s\n' "$1" ;;
+        *) printf '/%s\n' "$1" ;;
+    esac
 }
 
 # unit_of CONFIG: the systemd unit running CONFIG's VPN server
@@ -2605,10 +2632,10 @@ isolate() {
 }
 
 # env_assigns FILE VAR: whether FILE has a line assigning VAR, an empty
-# value included (env_value gives nothing for both; the plain lines
-# env_files_clear allows are each an assignment or a comment)
+# value included (env_value gives nothing for both), as the shell reads
+# it: never a line inside another value
 env_assigns() {
-    [ -f "$1" ] && grep -Eq "^[[:space:]]*(export[[:space:]]+)?$2=" "$1"
+    [ -n "$(env_value "$1" "$2" assigns)" ]
 }
 
 # unit_env_clear UNIT ENV_FILE: whether loaded systemd UNIT sets the CA

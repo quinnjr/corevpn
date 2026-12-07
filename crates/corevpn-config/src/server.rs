@@ -152,7 +152,10 @@ pub fn env_file_assignment(file: &Path, var: &str) -> std::io::Result<Option<Str
                 // (the lines before leave a value open, as setup reads them:
                 // a trailing backslash outside a comment, or a quote; a
                 // comment ending in one, under OpenRC, carries nothing on)
-                let continues = open.is_some();
+                // (a systemd comment ending in a backslash carries no value
+                // on: older systemd reads the next line as more comment,
+                // newer ones read it fresh, checked as any line is)
+                let continues = matches!(open, Some('"' | '\'' | '\\'));
                 if assigns || continues {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -351,6 +354,9 @@ fn many_lines_that_are_not_utf8_are_read_at_once() {
     // value it carries on, which may be this one's, refused)
     std::fs::write(&file, b"PASS=\"caf\xe9\nx\xff\n\"\n").unwrap();
     assert!(env_file_value(&file, "COREVPN_CA_KEY").is_err());
+    // (after a comment ending in a backslash: another variable's)
+    std::fs::write(&file, b"# note \\\nPASS=caf\xe9\n").unwrap();
+    assert_eq!(env_file_value(&file, "COREVPN_CA_KEY").unwrap(), None);
 }
 
 #[cfg(test)]
