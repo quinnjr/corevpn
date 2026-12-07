@@ -1317,6 +1317,7 @@ mod tests {
         assert!(!data.join("keys").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_ca_key_can_live_apart_from_the_data_directory() {
         use std::os::unix::fs::PermissionsExt;

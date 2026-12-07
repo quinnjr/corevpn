@@ -95,6 +95,43 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
             file.display()
         );
     }
+    // (nor any config's revocation list or its lock, where its services
+    // look: its environment file first, as they take it, then the config)
+    let is_key = |f: &Path| {
+        same_place(f, key)
+            || std::fs::canonicalize(f)
+                .is_ok_and(|f| std::fs::canonicalize(key).is_ok_and(|k| k == f))
+    };
+    for config in &configs {
+        let dir = config.parent().unwrap_or(config_dir);
+        let mut env_files = vec![dir.join("environment")];
+        if config == &config_dir.join("config.toml") {
+            env_files.push(PathBuf::from("/etc/conf.d/corevpn-server"));
+            env_files.push(PathBuf::from("/etc/conf.d/corevpn-web"));
+        }
+        let mut lists = Vec::new();
+        for file in &env_files {
+            if let Ok(Some(list)) =
+                corevpn_config::server::env_file_value(file, "COREVPN_REVOCATION_LIST")
+            {
+                if !list.is_empty() {
+                    lists.push(PathBuf::from(list));
+                }
+            }
+        }
+        lists.extend(ServerConfig::revocation_list_of(config));
+        for list in lists {
+            if is_key(&list) || is_key(&list.with_extension("json.lock")) {
+                anyhow::bail!(
+                    "The CA key cannot be {}, which is {}'s revocation list (or its \
+                     lock) {}: set COREVPN_CA_KEY (or security.ca_key) to another place",
+                    key.display(),
+                    config.display(),
+                    list.display()
+                );
+            }
+        }
+    }
     for config in &configs {
         // (nested, not a let chain: rust-version is 1.85)
         if let Ok(Some((dir, _))) = ServerConfig::data_dir_and_ca_key_of(config) {
@@ -973,10 +1010,35 @@ mod tests {
         assert!(check_key_is_no_other_file(dir.path(), &dir.path().join("environment")).is_err());
         assert!(check_key_is_no_other_file(dir.path(), &old.join("ca.crt")).is_err());
         assert!(check_key_is_no_other_file(dir.path(), &old.join("ta.key")).is_err());
+        // (an instance's list kept apart, named by its config or its
+        // environment file, and the lock beside it)
+        let office = dir.path().join("office");
+        std::fs::create_dir_all(&office).unwrap();
+        let lists = dir.path().join("revocation");
+        std::fs::write(
+            office.join("config.toml"),
+            format!(
+                "[security]\nrevocation_list = \"{}\"\n",
+                lists.join("office.json").display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            office.join("environment"),
+            format!(
+                "COREVPN_REVOCATION_LIST={}\n",
+                lists.join("env.json").display()
+            ),
+        )
+        .unwrap();
+        assert!(check_key_is_no_other_file(dir.path(), &lists.join("office.json")).is_err());
+        assert!(check_key_is_no_other_file(dir.path(), &lists.join("office.json.lock")).is_err());
+        assert!(check_key_is_no_other_file(dir.path(), &lists.join("env.json")).is_err());
         // (elsewhere: fine)
         assert!(
             check_key_is_no_other_file(dir.path(), &dir.path().join("ca").join("ca.key")).is_ok()
         );
+        assert!(check_key_is_no_other_file(dir.path(), &lists.join("other.json")).is_ok());
     }
 
     #[test]

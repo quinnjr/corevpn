@@ -2005,6 +2005,26 @@ impl ServerConfig {
         Ok(Some((data_dir, ca_key)))
     }
 
+    /// The revocation list the config file at `path` names (its
+    /// `security.revocation_list`, resolved against its data directory, or
+    /// the default there), or `None` if it is missing, blank or unreadable
+    pub fn revocation_list_of(path: &Path) -> Option<PathBuf> {
+        let content = std::fs::read_to_string(path).ok()?;
+        let value = toml::from_str::<toml::Value>(&content).ok()?;
+        let data_dir = value
+            .get("server")
+            .and_then(|s| s.get("data_dir"))
+            .and_then(|d| d.as_str())
+            .map_or_else(default_data_dir, PathBuf::from);
+        let list = value
+            .get("security")
+            .and_then(|s| s.get("revocation_list"))
+            .and_then(|l| l.as_str())
+            .filter(|l| !l.is_empty())
+            .unwrap_or("revoked-clients.json");
+        Some(data_dir.join(list))
+    }
+
     /// Get DH parameters path (for compatibility)
     pub fn dh_path(&self) -> PathBuf {
         self.server.data_dir.join("dh.pem")
