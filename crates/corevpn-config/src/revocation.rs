@@ -117,6 +117,9 @@ impl RevocationList {
                         timeout
                     )));
                 }
+                // (paused, as for a held lock: never spinning on one a
+                // peer keeps replacing)
+                std::thread::sleep(std::time::Duration::from_millis(50));
                 continue;
             };
             // (still the file at the lock's name: one removed or replaced
@@ -135,6 +138,8 @@ impl RevocationList {
                             timeout
                         )));
                     }
+                    drop(lock);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                     continue;
                 }
             }
@@ -419,8 +424,11 @@ impl RevocationList {
     }
 }
 
-/// Give a new copy of the list the owner of the list it replaces (or of
-/// its directory, for a new list) and a mode every reader can use.
+/// Give a new copy of the list its directory's owner (who manages the
+/// list; the owner of the list it replaces where the directory's cannot be
+/// read) and a mode every reader can use. In a sticky directory, where
+/// only a file's owner may replace it, the old list's owner is kept, and a
+/// new list stays its creator's.
 ///
 /// The list is managed by root (`corevpn-server revoke`) and the service
 /// user alike; without this, a file written by root under a restrictive

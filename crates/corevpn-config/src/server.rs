@@ -90,7 +90,19 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
         match std::str::from_utf8(line) {
             Ok(line) => text.push_str(line),
             Err(_) => {
-                if String::from_utf8_lossy(line).contains(var) {
+                // (one assigning `var`, or continuing the line before,
+                // which may: a comment or another variable is skipped)
+                let lossy = String::from_utf8_lossy(line);
+                let rest = lossy.trim_start();
+                let rest = rest
+                    .strip_prefix("export")
+                    .filter(|r| r.starts_with([' ', '\t']))
+                    .map_or(rest, str::trim_start);
+                let assigns = rest
+                    .strip_prefix(var)
+                    .is_some_and(|r| r.trim_start().starts_with('='));
+                let continues = text.trim_end_matches(['\n', '\r']).ends_with('\\');
+                if assigns || continues {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         format!(
@@ -2496,6 +2508,14 @@ mod tests {
         let file = dir.path().join("environment");
         let mut bytes = b"COREVPN_ADMIN_PASSWORD=caf\xe9\nCOREVPN_CA_KEY=/k/ca.key\n".to_vec();
         std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(
+            env_file_value(&file, "COREVPN_CA_KEY").unwrap().as_deref(),
+            Some("/k/ca.key")
+        );
+        // (a comment naming it, not UTF-8: skipped too)
+        let mut commented = bytes.clone();
+        commented.extend_from_slice(b"# COREVPN_CA_KEY war fr\xfcher hier\n");
+        std::fs::write(&file, &commented).unwrap();
         assert_eq!(
             env_file_value(&file, "COREVPN_CA_KEY").unwrap().as_deref(),
             Some("/k/ca.key")

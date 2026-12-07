@@ -647,8 +647,6 @@ fn sanitize_filename_for_download(filename: &str) -> String {
         .collect()
 }
 
-/// Run blocking work (file locks, fsync, key generation) on the blocking
-/// thread pool instead of an async worker
 /// The CA, its key and the tls-auth key, read off the async runtime (a
 /// slow read, e.g. of a stalled NFS mount, never holds up other requests),
 /// as a config generator
@@ -684,6 +682,8 @@ async fn load_generator(
     }
 }
 
+/// Run blocking work (file locks, fsync, key generation) on the blocking
+/// thread pool instead of an async worker
 async fn blocking<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
     f: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> Result<T, String> {
