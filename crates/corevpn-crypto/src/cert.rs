@@ -575,9 +575,10 @@ pub fn format_static_key(key: &[u8; 256]) -> String {
     output
 }
 
-/// Parse OpenVPN static key format: optional `#` comments, then exactly
-/// 256 bytes of hex between the BEGIN and END lines, nothing but comments
-/// after (anything else, e.g. another hex secret, is not a static key)
+/// Parse OpenVPN static key format: exactly 256 bytes of hex, in whole
+/// bytes, between the BEGIN and END lines. Text before BEGIN and after END
+/// is ignored, as OpenVPN ignores it: only the parsed bytes are returned,
+/// so nothing else in the file can reach a client config.
 pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
     const BEGIN: &str = "-----BEGIN OpenVPN Static key V1-----";
     const END: &str = "-----END OpenVPN Static key V1-----";

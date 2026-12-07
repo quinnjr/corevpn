@@ -330,6 +330,8 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
     // (refused before anything is asked, as initialize_pki_with_ca_key
     // refuses it)
     check_key_is_no_other_file(config_dir, &key_path)?;
+    // (as initialize_pki_with_ca_key checks them, before anything is made)
+    corevpn_config::generator::check_pki_destinations(data_dir, &key_path)?;
     if corevpn_config::generator::clashes_with_pki_file(&key_path, data_dir) {
         anyhow::bail!(
             "The CA key cannot be {}, another PKI file (or its staged or backup \
@@ -974,6 +976,18 @@ mod tests {
         assert!(
             check_key_is_no_other_file(dir.path(), &dir.path().join("ca").join("ca.key")).is_ok()
         );
+    }
+
+    #[test]
+    fn a_leftover_backup_refuses_setup_before_anything_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("etc");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        assert!(new_pki_locations(&config_dir, &data_dir).is_ok());
+        std::fs::write(data_dir.join("ta.key.corevpn-old"), "old").unwrap();
+        assert!(new_pki_locations(&config_dir, &data_dir).is_err());
     }
 
     #[test]

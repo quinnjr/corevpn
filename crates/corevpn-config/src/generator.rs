@@ -635,6 +635,48 @@ pub fn clashes_with_pki_file(ca_key: &Path, data_dir: &Path) -> bool {
         })
 }
 
+/// Refuses the new PKI's files (`ca_key` and `data_dir`'s certificates and
+/// keys) before anything is made: a leftover backup that is not its file
+/// (a run killed between its renames) may be the only copy of an old file,
+/// and a staged file beside it the only copy of a new one; and every
+/// destination must take a rename (absent, a link, or a regular file, not
+/// e.g. a directory)
+pub fn check_pki_destinations(data_dir: &Path, ca_key: &Path) -> Result<()> {
+    use std::fs;
+    for path in [
+        ca_key.to_path_buf(),
+        data_dir.join("ca.crt"),
+        data_dir.join("server.crt"),
+        data_dir.join("server.key"),
+        data_dir.join("ta.key"),
+    ] {
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".corevpn-old");
+        let backup = path.with_file_name(name);
+        if fs::symlink_metadata(&backup).is_ok() && !same_file(&path, &backup) {
+            return Err(std::io::Error::other(format!(
+                "{} exists (left by an interrupted setup?) and may be the only copy \
+                 of an old file, as a .new file beside the PKI files may be of a new \
+                 one: put the right files in place, move the others away, then run \
+                 setup again",
+                backup.display()
+            ))
+            .into());
+        }
+        if let Ok(m) = fs::symlink_metadata(&path)
+            && !m.is_file()
+            && !m.file_type().is_symlink()
+        {
+            return Err(std::io::Error::other(format!(
+                "{} is not a regular file: nothing was replaced",
+                path.display()
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Like [`initialize_pki`], with the CA's private key written to `ca_key`
 /// (e.g. outside the VPN server's reach; see `security.ca_key`). A new
 /// key file is given its directory's owner. That directory must exist
@@ -667,31 +709,7 @@ pub fn initialize_pki_with_ca_key(
             )));
         }
     }
-    // A leftover backup that is not its file (a run killed between its
-    // renames) may be the only copy of an old file, and a staged file beside
-    // it the only copy of a new one: refused before anything is touched or
-    // made
-    for path in [
-        ca_key.to_path_buf(),
-        data_dir.join("ca.crt"),
-        data_dir.join("server.crt"),
-        data_dir.join("server.key"),
-        data_dir.join("ta.key"),
-    ] {
-        let mut name = path.file_name().unwrap_or_default().to_os_string();
-        name.push(".corevpn-old");
-        let backup = path.with_file_name(name);
-        if fs::symlink_metadata(&backup).is_ok() && !same_file(&path, &backup) {
-            return Err(std::io::Error::other(format!(
-                "{} exists (left by an interrupted setup?) and may be the only copy \
-                 of an old file, as a .new file beside the PKI files may be of a new \
-                 one: put the right files in place, move the others away, then run \
-                 setup again",
-                backup.display()
-            ))
-            .into());
-        }
-    }
+    check_pki_destinations(data_dir, ca_key)?;
     fs::create_dir_all(data_dir)?;
     // A key directory under the data directory, made here, is private and
     // the data directory's owner's (not root's, when setup runs as root:
