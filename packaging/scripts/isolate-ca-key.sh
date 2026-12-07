@@ -919,10 +919,20 @@ resume_web() {
             systemctl daemon-reload >/dev/null 2>&1 || true
             systemctl start corevpn-web.service >/dev/null 2>&1 || true
             ;;
-        # (OpenRC reads the init script as it starts it; on Alpine the
-        # openrc subpackage, upgraded in the same transaction, restarts it
-        # with its new one)
-        openrc) rc-service corevpn-web start >/dev/null 2>&1 9>&- || true ;;
+        # (OpenRC reads the init script as it starts it: only one that runs
+        # it as its own user, never an older one still in place, e.g. on
+        # Alpine before the openrc subpackage's upgrade, which then starts
+        # it with --restart-running; see start_paused_web)
+        openrc)
+            if grep -q "^command_user=\"${WEB_USER}:" /etc/init.d/corevpn-web 2>/dev/null; then
+                rc-service corevpn-web start >/dev/null 2>&1 9>&- || true
+            elif printf 'openrc\n' > "${WEB_PAUSED_MARK}" 2>/dev/null; then
+                warn "the web UI stays stopped until its new init script is" \
+                     "installed (corevpn-server-openrc), which starts it"
+            else
+                rc-service corevpn-web start >/dev/null 2>&1 9>&- || true
+            fi
+            ;;
     esac
     web_paused=""
 }

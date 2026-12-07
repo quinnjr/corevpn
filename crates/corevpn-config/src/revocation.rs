@@ -330,8 +330,10 @@ fn share_like_existing(file: &std::fs::File, path: &Path) -> std::io::Result<()>
     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
 
     // (the directory's owner, the user that manages the list, before the
-    // old file's: a list an older install's other user wrote moves to it)
-    let owner = path
+    // old file's: a list an older install's other user wrote moves to it;
+    // not in a sticky directory, where only the file's owner can replace
+    // it: there the old file's owner keeps it)
+    let dir = path
         .parent()
         .map(|d| {
             if d.as_os_str().is_empty() {
@@ -340,8 +342,13 @@ fn share_like_existing(file: &std::fs::File, path: &Path) -> std::io::Result<()>
                 d
             }
         })
-        .and_then(|d| std::fs::metadata(d).ok())
-        .or(existing);
+        .and_then(|d| std::fs::metadata(d).ok());
+    let sticky = dir.as_ref().is_some_and(|d| d.mode() & 0o1000 != 0);
+    let owner = if sticky {
+        existing.or(dir)
+    } else {
+        dir.or(existing)
+    };
     if let Some(owner) = owner {
         // Only root can give a file away; for anyone else this is a no-op
         // (the file is already theirs) or not permitted, which is fine.
