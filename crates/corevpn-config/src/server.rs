@@ -1769,13 +1769,8 @@ impl ServerConfig {
         let text = match crate::generator::read_regular_file(&path, crate::TA_KEY_LIMIT) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            // Not a key the server could use either (not a regular file,
-            // not text, too large): it runs without tls-auth, so its
-            // clients must too
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                tracing::debug!("{e}; issuing without tls-auth, as the server runs");
-                return Ok(None);
-            }
+            // (not a regular file, not text, too large: an error, as the
+            // server refuses to start on it)
             Err(e) => return Err(e),
         };
         // Empty (e.g. an empty Secret value): the server, reading the same

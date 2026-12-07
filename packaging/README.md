@@ -188,8 +188,11 @@ COREVPN_GHOST_MODE="yes"
 | `/var/lib/corevpn-revocation` | Revocation lists, written by `corevpn-web`, read by the server |
 | `/var/log/corevpn` | VPN server log files |
 | `/var/log/corevpn-web` | Web UI log files |
-| `/run/corevpn` | VPN server runtime files (PID, sockets) |
-| `/run/corevpn-web` | Web UI runtime files |
+| `/run/corevpn` | VPN server runtime files |
+
+Under OpenRC each service's PID file is `/run/<service>.pid` (e.g.
+`/run/corevpn-server.pid`, `/run/corevpn-web.office.pid`), which only root
+can write.
 
 Back up `/var/lib/corevpn`, `/var/lib/corevpn-ca` and
 `/var/lib/corevpn-revocation` together: the CA key and the revocation list

@@ -212,15 +212,8 @@ own_pidfile() {
         # arguments, e.g. a config conf.d named before it changed, or
         # another instance's in a pidfile shared before the upgrade: told,
         # never taken for this one, nor left to run alongside a new one)
-        # (or, for one an older script started, its pidfile there)
         op_from="${pidfile}"
         op_pid="$(read_pid "${op_from}")"
-        if [ -z "${op_pid}" ]; then
-            # (one pidfile every instance or copy shared:
-            # /run/corevpn/corevpn-server.pid or corevpn-web.pid)
-            op_from="/run/corevpn/${RC_SVCNAME%%.*}.pid"
-            op_pid="$(read_pid "${op_from}")"
-        fi
         case "${op_pid}" in
             "" | *[!0-9]*) ;;
             *)
@@ -234,6 +227,40 @@ own_pidfile() {
                 fi
                 ;;
         esac
+        # (one an older script started, before the upgrade, shared one
+        # pidfile with every instance or copy, which names whichever started
+        # last: told only by being one no service's pidfile names, so
+        # refused while any such runs this program's subcommand, never
+        # taken for "not running" and left alongside a new one)
+        op_legacy="/run/corevpn/${RC_SVCNAME%%.*}.pid"
+        if [ -f "${op_legacy}" ]; then
+            op_kind="${command}${op_nl}${command_args%% *}"
+            op_claimed=" "
+            for op_file in /run/corevpn-server*.pid /run/corevpn-web*.pid; do
+                op_claimed="${op_claimed}$(read_pid "${op_file}") "
+            done
+            op_loose=""
+            for op_cmdline in /proc/[0-9]*/cmdline; do
+                op_pid="${op_cmdline#/proc/}"
+                op_pid="${op_pid%/cmdline}"
+                if [ "$(readlink "/proc/${op_pid}/ns/pid" 2>/dev/null)" != "${op_ns}" ]; then
+                    continue
+                fi
+                case "${op_claimed}" in
+                    *" ${op_pid} "*) continue ;;
+                esac
+                case "$(op_args "${op_pid}")" in
+                    "${op_kind}" | "${op_kind}${op_nl}"*) op_loose="${op_loose} ${op_pid}" ;;
+                esac
+            done
+            if [ -n "${op_loose}" ]; then
+                eerror "${RC_SVCNAME}: process(es)${op_loose} run ${command} ${command_args%% *}," \
+                    "started before the upgrade (no service's pidfile names them): one may" \
+                    "be this service's. Stop it yourself if so; once none is, remove" \
+                    "${op_legacy}"
+                return 2
+            fi
+        fi
         return 1
     fi
     printf '%s\n' "$1" > "${pidfile}"

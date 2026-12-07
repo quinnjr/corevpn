@@ -2223,13 +2223,13 @@ mod tests {
         let fresh = tempdir().unwrap();
         config.server.data_dir = fresh.path().to_path_buf();
         assert!(config.client_ta_key().unwrap().is_none(), "absent");
-        // What the server cannot use either (a directory, not text) means
-        // no tls-auth, as for the server
+        // What the server refuses to start on (a directory, not text) is an
+        // error, as for the server, never a config without tls-auth
         std::fs::create_dir(config.ta_key_path()).unwrap();
-        assert_eq!(config.client_ta_key().unwrap(), None, "a directory");
+        assert!(config.client_ta_key().is_err(), "a directory");
         std::fs::remove_dir(config.ta_key_path()).unwrap();
         std::fs::write(config.ta_key_path(), [0xff, 0xfe, 0x00]).unwrap();
-        assert_eq!(config.client_ta_key().unwrap(), None, "not text");
+        assert!(config.client_ta_key().is_err(), "not text");
         std::fs::remove_file(config.ta_key_path()).unwrap();
         // One this user cannot read (the server may) is an error, not a
         // config without tls-auth

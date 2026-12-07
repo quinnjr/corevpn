@@ -511,8 +511,9 @@ clear_old_backup() {
 move_env_item() {
     # (refused before anything moves, as set_env would refuse it after)
     case "$3" in
-        *\"* | *\'* | *\\* | *[[:space:]]*)
-            warn "not naming $3 in ${env_files}: a quote, backslash or blank in the path"
+        *\"* | *\'* | *\\* | *[[:space:]]* | *[\;\&\|\<\>\(\)\$\`\*\?\[]* | \~*)
+            warn "not naming $3 in ${env_files}: a quote, backslash, blank or" \
+                 "other shell syntax in the path"
             return 1
             ;;
     esac
@@ -587,7 +588,8 @@ config_follows() {
 held() {
     if ta_key_malformed "$1" "$2"; then
         warn "$2/ta.key is not a whole OpenVPN static key (BEGIN and END lines" \
-             "around 256 bytes of hex), and the VPN server now refuses to start on" \
+             "around 256 bytes of hex, in a UTF-8 text file of at most 64 KiB)," \
+             "and the VPN server now refuses to start on" \
              "it: regenerate it with setup, or wrap the key in its BEGIN and END" \
              "lines; run $0 again, then restart $3. Until then $3, if running," \
              "keeps running as it is, with its revocation list where it is (the" \
@@ -631,12 +633,16 @@ tls_auth_off() {
 # UTF-8 text that is not blank and not a whole static key, which the
 # server refuses (as parse_static_key reads it: through a link, as the
 # server opens it, and read as the server's user). One it cannot read is
-# ta_key_unreadable's; another non-file, one over 64 KiB, or one that is
-# not UTF-8 text it starts without tls-auth on.
+# ta_key_unreadable's. One that is not a regular file, is over 64 KiB, or
+# is not UTF-8 text it refuses too.
 ta_key_malformed() {
-    [ -f "$2/ta.key" ] && ! tls_auth_off "$1" \
-        && [ "$(stat -L -c %s "$2/ta.key")" -le 65536 ] \
-        && as_server "$(server_user_of "$1")" 'timeout 10 cat -- "$0" </dev/null' "$2/ta.key" \
+    if [ ! -e "$2/ta.key" ] || tls_auth_off "$1"; then
+        return 1
+    fi
+    if [ ! -f "$2/ta.key" ] || [ "$(stat -L -c %s "$2/ta.key")" -gt 65536 ]; then
+        return 0
+    fi
+    as_server "$(server_user_of "$1")" 'timeout 10 cat -- "$0" </dev/null' "$2/ta.key" \
             2>/dev/null | od -An -v -tx1 | awk '
             # Every byte as two hex digits, so a NUL or any other byte is
             # data, never the end of a record (as in some awks)
@@ -730,8 +736,8 @@ ta_key_malformed() {
             }
             END {
                 if (cur != "") { line(cur) }
-                # (not UTF-8 text: the server starts without tls-auth)
-                if (notutf8 || need) { exit 1 }
+                # (not UTF-8 text: the server refuses it too)
+                if (notutf8 || need) { exit 0 }
                 exit (blank || (!bad && state == 2 && digits == 512)) ? 1 : 0
             }
         '

@@ -631,10 +631,13 @@ impl VpnServer {
                 warn!("tls-auth enabled but ta.key not found at {:?}", ta_path);
                 Ok(None)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                warn!("Failed to read tls-auth key file: {}", e);
-                Ok(None)
-            }
+            // (not a regular file, not text, or too large: refused like a
+            // malformed key, never tls-auth quietly dropped)
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(anyhow::anyhow!(
+                "{} is not a usable tls-auth key ({e}): fix it (e.g. regenerate it \
+                 with setup), or turn security.tls_auth off",
+                ta_path.display()
+            )),
             Err(e) => Err(anyhow::anyhow!(
                 "Cannot read the tls-auth key {}: {e} (the web UI issues client \
                  configs with it, so the server must use it too)",
@@ -4399,11 +4402,15 @@ mod revocation_tests {
         let mut config = ServerConfig::default_config("vpn.example.com");
         config.server.data_dir = dir.path().to_path_buf();
         config.security.tls_auth = true;
-        // (none, or not a key: without tls-auth, as the web UI issues)
+        // (none: without tls-auth, as the web UI issues; not a regular
+        // file, or not text: refused, never tls-auth quietly dropped)
         assert!(VpnServer::load_tls_auth_key(&config).unwrap().is_none());
         std::fs::create_dir(config.ta_key_path()).unwrap();
-        assert!(VpnServer::load_tls_auth_key(&config).unwrap().is_none());
+        assert!(VpnServer::load_tls_auth_key(&config).is_err());
         std::fs::remove_dir(config.ta_key_path()).unwrap();
+        std::fs::write(config.ta_key_path(), [0xff, 0xfe, 0x00]).unwrap();
+        assert!(VpnServer::load_tls_auth_key(&config).is_err());
+        std::fs::remove_file(config.ta_key_path()).unwrap();
         // (empty: none; other text that is not a whole static key: refused)
         std::fs::write(config.ta_key_path(), "\n").unwrap();
         assert!(VpnServer::load_tls_auth_key(&config).unwrap().is_none());
