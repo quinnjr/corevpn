@@ -1351,23 +1351,21 @@ fn client_steps(init: bool, container: bool) -> (Option<&'static str>, Vec<&'sta
 }
 
 /// What setup says before the commands that start the services through an
-/// init system (`init`), or by hand on a host with neither (not in a
-/// `container`, whose deployment gives the password): the web UI refuses to
-/// start without its admin password, which setup never writes
-fn start_note(init: bool, container: bool) -> Option<&'static str> {
+/// init system (`init`), by hand on a host with neither, or, from a
+/// `container`, on the Docker host: the web UI refuses to start without its
+/// admin password, which setup never writes
+fn start_note(init: bool, container: bool) -> &'static str {
     if init {
-        Some(
-            "First set COREVPN_ADMIN_PASSWORD in the environment file beside the config \
-             (/etc/corevpn/environment for the main one): the web UI refuses to start without \
-             it. Then:",
-        )
+        "First set COREVPN_ADMIN_PASSWORD in the environment file beside the config \
+         (/etc/corevpn/environment for the main one): the web UI refuses to start without it. \
+         Then:"
     } else if !container {
-        Some(
-            "Give the web UI COREVPN_ADMIN_PASSWORD in its environment: it refuses to start \
-             without it. Then:",
-        )
+        "Give the web UI COREVPN_ADMIN_PASSWORD in its environment: it refuses to start \
+         without it. Then:"
     } else {
-        None
+        "On the Docker host, in deploy/: with docker-compose.yaml, first write \
+         COREVPN_ADMIN_PASSWORD to .env (the web UI refuses to start without it), then run the \
+         first line; with docker-compose.ghost.yaml (no web UI), the second (Helm: its notes):"
     }
 }
 
@@ -1384,8 +1382,8 @@ fn start_steps(systemd: bool, openrc: bool, container: bool) -> Vec<&'static str
         ]
     } else if container {
         vec![
-            "in a container: start them as your deployment does (Compose: \
-             docker compose up -d; Helm: its notes)",
+            "docker compose up -d",
+            "docker compose -f docker-compose.ghost.yaml up -d",
         ]
     } else {
         vec![
@@ -2080,9 +2078,7 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     let openrc = Path::new("/run/openrc").is_dir();
     // (in a container: Docker's mark, or Podman's)
     let container = Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
-    if let Some(note) = start_note(systemd || openrc, container) {
-        println!("     {note}");
-    }
+    println!("     {}", start_note(systemd || openrc, container));
     for line in start_steps(systemd, openrc, container) {
         println!("     {}", style(line).cyan());
     }
@@ -3616,15 +3612,16 @@ mod tests {
             start_steps(true, false, false)[0]
                 .contains("systemctl enable --now corevpn-server corevpn-web")
         );
-        // (the password said first, as text, never among the commands)
-        for (init, container) in [(true, false), (true, true), (false, false)] {
+        // (the password said first, as text, never among the commands, a
+        // container's for the Docker host's .env)
+        for (init, container) in [(true, false), (true, true), (false, false), (false, true)] {
+            let note = start_note(init, container);
             assert!(
-                start_note(init, container).is_some_and(|n| n.contains("COREVPN_ADMIN_PASSWORD")),
+                note.contains("COREVPN_ADMIN_PASSWORD"),
                 "{init} {container}"
             );
         }
-        // (a container's deployment gives it)
-        assert!(start_note(false, true).is_none());
+        assert!(start_note(false, true).contains(".env"));
         for steps in [
             start_steps(true, false, false),
             start_steps(false, true, false),
@@ -3671,8 +3668,16 @@ mod tests {
         assert!(openrc.contains("rc-service corevpn-web start"), "{openrc}");
         // (a container: as its deployment does; a host with neither, e.g.
         // runit: both services through it, never Docker)
-        let container = start_steps(false, false, true).concat();
-        assert!(container.contains("docker compose up -d"), "{container}");
+        // (either Compose file: the ghost one never started as the other)
+        let container = start_steps(false, false, true);
+        assert_eq!(
+            container,
+            [
+                "docker compose up -d",
+                "docker compose -f docker-compose.ghost.yaml up -d"
+            ]
+        );
+        let container = container.concat();
         let host = start_steps(false, false, false).concat();
         assert!(host.contains("corevpn-server run --config"), "{host}");
         assert!(host.contains("corevpn-server web --config"), "{host}");
