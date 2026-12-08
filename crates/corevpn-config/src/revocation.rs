@@ -98,8 +98,9 @@ impl RevocationList {
     }
 
     /// Whether `e`, a lock not taken, is another process holding it (see
-    /// [`with_lock`](Self::with_lock))
-    fn held_by_another(e: &ConfigError) -> bool {
+    /// [`with_lock`](Self::with_lock)): one to retry, or to look for a stuck
+    /// holder of the list's `.lock` file
+    pub fn held_by_another(e: &ConfigError) -> bool {
         matches!(e, ConfigError::IoError(io) if io.kind() == std::io::ErrorKind::WouldBlock)
     }
 

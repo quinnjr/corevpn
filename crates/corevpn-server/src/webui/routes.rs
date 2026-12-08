@@ -196,14 +196,14 @@ async fn create_client(
     };
 
     let (user, mail) = (name.clone(), email.clone());
-    let generated =
-        match blocking(move || generator.generate_client_config(&user, Some(&mail))).await {
-            Ok(g) => g,
-            Err(e) => {
-                tracing::error!("Failed to generate config: {}", e);
-                return error_response(500, "Failed to generate configuration");
-            }
-        };
+    let generated = match issue("Failed to generate config", move || {
+        generator.generate_client_config(&user, Some(&mail))
+    })
+    .await
+    {
+        Ok(g) => g,
+        Err(response) => return *response,
+    };
 
     let filename = sanitize_filename_for_download(&generated.filename());
     let ovpn_content = generated.ovpn_content;
@@ -236,14 +236,14 @@ async fn download_client_config(
     };
 
     let user = id.clone();
-    let generated =
-        match blocking(move || generator.generate_client_config(&user, Some(&user))).await {
-            Ok(g) => g,
-            Err(e) => {
-                tracing::error!("Failed to generate config: {}", e);
-                return error_response(500, "Failed to generate configuration");
-            }
-        };
+    let generated = match issue("Failed to generate config", move || {
+        generator.generate_client_config(&user, Some(&user))
+    })
+    .await
+    {
+        Ok(g) => g,
+        Err(response) => return *response,
+    };
 
     let filename = sanitize_filename_for_download(&generated.filename());
     let content = generated.ovpn_content;
@@ -352,14 +352,14 @@ async fn download_client_config_mobile(
 
     // Generate mobile-optimized config
     let user = id.clone();
-    let generated =
-        match blocking(move || generator.generate_mobile_config(&user, Some(&user))).await {
-            Ok(g) => g,
-            Err(e) => {
-                tracing::error!("Failed to generate mobile config: {}", e);
-                return error_response(500, "Failed to generate configuration");
-            }
-        };
+    let generated = match issue("Failed to generate mobile config", move || {
+        generator.generate_mobile_config(&user, Some(&user))
+    })
+    .await
+    {
+        Ok(g) => g,
+        Err(response) => return *response,
+    };
 
     let safe_id = id.replace(['@', '.', ' '], "_");
     let filename = sanitize_filename_for_download(&format!("{}-mobile.ovpn", safe_id));
@@ -417,21 +417,17 @@ async fn quick_generate_download(
 
     // Generate config (mobile or standard)
     let (user, mobile) = (name.clone(), form.mobile);
-    let generated = blocking(move || {
+    let generated = match issue("Failed to generate config", move || {
         if mobile {
             generator.generate_mobile_config(&user, None)
         } else {
             generator.generate_client_config(&user, None)
         }
     })
-    .await;
-
-    let generated = match generated {
+    .await
+    {
         Ok(g) => g,
-        Err(e) => {
-            tracing::error!("Failed to generate config: {}", e);
-            return error_response(500, "Failed to generate configuration");
-        }
+        Err(response) => return *response,
     };
 
     let filename = if form.mobile {
@@ -592,6 +588,47 @@ async fn not_found() -> Html<String> {
 // ============================================================================
 // Helpers
 // ============================================================================
+
+/// Issues a client config with `f` off the async workers; a failure
+/// logged as `what` and answered as [`generation_failure`] says
+async fn issue(
+    what: &'static str,
+    f: impl FnOnce() -> corevpn_config::Result<corevpn_config::generator::GeneratedConfig>
+    + Send
+    + 'static,
+) -> Result<corevpn_config::generator::GeneratedConfig, Box<Response>> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(Ok(generated)) => Ok(generated),
+        Ok(Err(e)) => {
+            tracing::error!("{what}: {e}");
+            let (status, said) = generation_failure(&e);
+            Err(Box::new(error_response(status, said)))
+        }
+        Err(e) => {
+            tracing::error!("{what}: task failed: {e}");
+            Err(Box::new(error_response(
+                500,
+                "Failed to generate configuration",
+            )))
+        }
+    }
+}
+
+/// What the admin is told of `e`, a client config not issued: the
+/// revocation list's lock another process holds (a revocation in progress,
+/// or a stuck holder of its `.lock` file) says so, to retry (a 500's
+/// message is never shown)
+fn generation_failure(e: &corevpn_config::ConfigError) -> (u16, &'static str) {
+    if corevpn_config::RevocationList::held_by_another(e) {
+        (
+            503,
+            "The revocation list is locked by another process (a revocation in progress, \
+             or a stuck holder of its .lock file): try again shortly",
+        )
+    } else {
+        (500, "Failed to generate configuration")
+    }
+}
 
 /// What the admin is told of `e`, a tls-auth key the web UI cannot issue
 /// with: a key changed since it was first read, which no permission fixes,
@@ -829,6 +866,19 @@ mod tests {
             config,
             corevpn_core::SessionManager::new(4, chrono::Duration::seconds(60)),
         )
+    }
+
+    #[test]
+    fn a_held_revocation_lock_says_to_try_again() {
+        let held = corevpn_config::ConfigError::IoError(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "locked by another process",
+        ));
+        let (status, said) = generation_failure(&held);
+        assert_eq!(status, 503);
+        assert!(said.contains("try again"), "{said}");
+        let other = corevpn_config::ConfigError::ValidationError("x".into());
+        assert_eq!(generation_failure(&other).0, 500);
     }
 
     #[test]

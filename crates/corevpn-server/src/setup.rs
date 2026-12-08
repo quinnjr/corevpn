@@ -1306,6 +1306,25 @@ fn ca_key_environment(server: &ServiceEnvironment) -> ServiceEnvironment {
     env
 }
 
+/// How setup's next steps start the server and the web UI here: through
+/// the init system running (systemd, else OpenRC), else as the deployment
+/// does (e.g. a container's)
+fn start_steps(systemd: bool, openrc: bool) -> Vec<&'static str> {
+    if systemd {
+        vec!["sudo systemctl enable --now corevpn-server corevpn-web"]
+    } else if openrc {
+        vec![
+            "sudo rc-update add corevpn-server && sudo rc-update add corevpn-web",
+            "sudo rc-service corevpn-server start && sudo rc-service corevpn-web start",
+        ]
+    } else {
+        vec![
+            "no init system runs here (e.g. a container): start them as your \
+             deployment does (Compose: docker compose up -d; Helm: its notes)",
+        ]
+    }
+}
+
 /// What a config's services get for `var`: the CA key as the web UI gets
 /// it (it alone issues certificates; the server is kept from the key), the
 /// revocation list as the server reads it, which the web UI, recording
@@ -1983,18 +2002,13 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     // (as the services run: the server through its init system, never as
     // root by hand, which could read the CA key; a client config as a user
     // that can read the CA key, e.g. root, or from the web UI)
-    println!("  1. Start the server (and the web UI) through the init system:");
-    println!(
-        "     {}",
-        style("sudo systemctl enable --now corevpn-server corevpn-web").cyan()
-    );
-    println!(
-        "     {}",
-        style(
-            "(OpenRC: sudo rc-update add corevpn-server && sudo rc-service corevpn-server start)"
-        )
-        .dim()
-    );
+    println!("  1. Start the server and the web UI:");
+    for line in start_steps(
+        Path::new("/run/systemd/system").is_dir(),
+        Path::new("/run/openrc").is_dir(),
+    ) {
+        println!("     {}", style(line).cyan());
+    }
     println!();
     println!("  2. Generate a client config (from the web UI, or):");
     println!(
@@ -3512,5 +3526,21 @@ mod tests {
         )
         .unwrap();
         assert!(!runs(&main));
+    }
+
+    #[test]
+    fn setups_next_steps_start_both_services_as_the_host_runs_them() {
+        assert!(
+            start_steps(true, false)[0]
+                .contains("systemctl enable --now corevpn-server corevpn-web")
+        );
+        let openrc = start_steps(false, true).concat();
+        assert!(openrc.contains("rc-update add corevpn-web"), "{openrc}");
+        assert!(openrc.contains("rc-service corevpn-web start"), "{openrc}");
+        let none = start_steps(false, false).concat();
+        assert!(
+            !none.contains("systemctl") && !none.contains("rc-service"),
+            "{none}"
+        );
     }
 }
