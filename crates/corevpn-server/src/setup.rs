@@ -1019,18 +1019,27 @@ fn services_values(
     services: &[(Role, ServiceEnvironment)],
     var: &str,
 ) -> Result<Vec<Option<(String, String)>>> {
-    let web_only = var == "COREVPN_CA_KEY" && services.iter().any(|(role, _)| *role == Role::Web);
+    let ca_key = var == "COREVPN_CA_KEY";
+    let web_only = ca_key && services.iter().any(|(role, _)| *role == Role::Web);
     services
         .iter()
         .filter(|(role, _)| !web_only || *role == Role::Web)
-        .map(|(_, env)| match env.value(var)? {
-            ServiceValue::Set { from, value } if !value.is_empty() => Ok(Some((from, value))),
-            ServiceValue::Unreadable { file } => anyhow::bail!(
-                "Cannot tell what {} sets {var} to for the services: fix that (or \
+        // (no web UI's: the CA key as `client` takes it, see roles_value)
+        .map(|(_, env)| {
+            let env = if ca_key && !web_only {
+                ca_key_environment(env)
+            } else {
+                env.clone()
+            };
+            match env.value(var)? {
+                ServiceValue::Set { from, value } if !value.is_empty() => Ok(Some((from, value))),
+                ServiceValue::Unreadable { file } => anyhow::bail!(
+                    "Cannot tell what {} sets {var} to for the services: fix that (or \
                  run this as a user that can read it, e.g. root)",
-                file.display()
-            ),
-            _ => Ok(None),
+                    file.display()
+                ),
+                _ => Ok(None),
+            }
         })
         .collect()
 }
@@ -1283,6 +1292,17 @@ fn environment_problem(e: &anyhow::Error) -> String {
 /// it (it alone issues certificates; the server is kept from the key), the
 /// revocation list as the server reads it, which the web UI, recording
 /// revocations, must agree with
+/// The environment a server's, where no web UI runs its config, gives the
+/// CA key: under OpenRC the environment file beside the config alone,
+/// never the server's conf.d, which no web UI reads; else all of it
+fn ca_key_environment(server: &ServiceEnvironment) -> ServiceEnvironment {
+    let mut env = server.clone();
+    if env.init == Init::OpenRc {
+        env.files.truncate(1);
+    }
+    env
+}
+
 fn roles_value(
     server: Option<&ServiceEnvironment>,
     web: Option<&ServiceEnvironment>,
@@ -1296,11 +1316,7 @@ fn roles_value(
         // (no web UI's: under OpenRC the environment file beside the config
         // alone, never the server's conf.d, which no web UI reads)
         let shared = match (web, server) {
-            (None, Some(server)) if server.init == Init::OpenRc => Some(ServiceEnvironment {
-                files: server.files.iter().take(1).cloned().collect(),
-                init: server.init,
-                settings: server.settings.clone(),
-            }),
+            (None, Some(server)) => Some(ca_key_environment(server)),
             _ => None,
         };
         return value(web.or(shared.as_ref()).or(server));
@@ -3383,6 +3399,11 @@ mod tests {
         assert_eq!(
             set(roles_value(Some(&server), None, "COREVPN_CA_KEY").unwrap()),
             None
+        );
+        // (setup's reading the same: never the server's conf.d's)
+        assert_eq!(
+            services_values(&[(Role::Server, server.clone())], "COREVPN_CA_KEY").unwrap(),
+            vec![None]
         );
         // (the server's own, the revocation list, still read there)
         assert_eq!(

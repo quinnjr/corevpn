@@ -71,12 +71,31 @@ impl RevocationList {
         let _in_process = in_process_lock();
         let _lock = match Self::lock(path) {
             Ok(lock) => Some(lock),
-            Err(e) => {
+            // (one its place gives, e.g. a read-only mount, said quietly;
+            // any other, e.g. a lock with other names or one that kept
+            // changing, which `update` refuses, warned of)
+            Err(e) if Self::expected_lock_failure(&e) => {
                 tracing::debug!("Reading {} without its lock: {e}", path.display());
+                None
+            }
+            Err(e) => {
+                tracing::warn!("Reading {} without its lock: {e}", path.display());
                 None
             }
         };
         f(&Self::load(path)?)
+    }
+
+    /// Whether `e`, a lock not taken, is one the list's place gives (a
+    /// read-only mount, a directory this user cannot write or that is not
+    /// there), never a lock file refused for what it is
+    fn expected_lock_failure(e: &ConfigError) -> bool {
+        matches!(e, ConfigError::IoError(io) if matches!(
+            io.kind(),
+            std::io::ErrorKind::ReadOnlyFilesystem
+                | std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::NotFound
+        ))
     }
 
     /// Load, change and save the list under an exclusive file lock, so
@@ -880,5 +899,25 @@ mod tests {
         list.revoke("alice");
         list.save(&path).unwrap();
         assert_eq!(RevocationList::load(&path).unwrap(), list);
+    }
+
+    #[test]
+    fn a_lock_refused_for_what_it_is_is_no_expected_failure() {
+        use std::io::ErrorKind;
+        for kind in [
+            ErrorKind::ReadOnlyFilesystem,
+            ErrorKind::PermissionDenied,
+            ErrorKind::NotFound,
+        ] {
+            assert!(RevocationList::expected_lock_failure(
+                &ConfigError::IoError(kind.into())
+            ));
+        }
+        assert!(!RevocationList::expected_lock_failure(
+            &ConfigError::ValidationError("has other names".into())
+        ));
+        assert!(!RevocationList::expected_lock_failure(
+            &ConfigError::IoError(ErrorKind::InvalidData.into())
+        ));
     }
 }
