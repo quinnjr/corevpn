@@ -339,7 +339,7 @@ cargo build --release
 
 # Install to /usr/local/bin
 sudo install -m 755 target/release/corevpn-server /usr/local/bin/
-sudo install -m 755 target/release/corevpn-cli /usr/local/bin/
+sudo install -m 755 target/release/corevpn /usr/local/bin/corevpn-cli
 
 # Copy default configuration
 sudo mkdir -p /etc/corevpn
