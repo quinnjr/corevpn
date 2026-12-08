@@ -2,7 +2,6 @@
 //!
 //! Generates and validates CSRF tokens for POST requests.
 
-use axum::{extract::Request, http::StatusCode, middleware::Next, response::Response};
 use rand::Rng;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -77,69 +76,6 @@ pub fn generate_token(session_id: &str) -> String {
 /// Validate a CSRF token
 pub fn validate_token(session_id: &str, token: &str) -> bool {
     CSRF_STORE.lock().unwrap().validate_token(session_id, token)
-}
-
-/// Get or create a session ID from request
-/// Uses a simple hash of the Authorization header as session identifier
-#[allow(dead_code)] // Used by csrf_middleware, which is not yet mounted.
-fn get_session_id(request: &Request) -> String {
-    // Use Authorization header as session identifier
-    // In a real implementation, you'd use a proper session cookie
-    if let Some(auth_header) = request.headers().get("authorization") {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        auth_header.hash(&mut hasher);
-        format!("session_{:x}", hasher.finish())
-    } else {
-        // Fallback: use a default session
-        "default".to_string()
-    }
-}
-
-/// CSRF middleware for POST requests
-#[allow(dead_code)] // Retained for future mounting on the web UI router.
-pub async fn csrf_middleware(request: Request, next: Next) -> Response {
-    // Only check CSRF on POST requests
-    if request.method() == axum::http::Method::POST {
-        let session_id = get_session_id(&request);
-
-        // Extract CSRF token from form or header
-        let token = request
-            .headers()
-            .get("x-csrf-token")
-            .and_then(|h| h.to_str().ok())
-            .or_else(|| {
-                // Try to get from query string as fallback
-                request.uri().query().and_then(|q| {
-                    q.split('&').find_map(|pair| {
-                        let mut parts = pair.split('=');
-                        if parts.next() == Some("csrf_token") {
-                            parts.next()
-                        } else {
-                            None
-                        }
-                    })
-                })
-            });
-
-        if let Some(token) = token {
-            if !validate_token(&session_id, token) {
-                return Response::builder()
-                    .status(StatusCode::FORBIDDEN)
-                    .body(axum::body::Body::from("Invalid CSRF token"))
-                    .unwrap();
-            }
-        } else {
-            // No token provided
-            return Response::builder()
-                .status(StatusCode::FORBIDDEN)
-                .body(axum::body::Body::from("CSRF token required"))
-                .unwrap();
-        }
-    }
-
-    next.run(request).await
 }
 
 #[cfg(test)]

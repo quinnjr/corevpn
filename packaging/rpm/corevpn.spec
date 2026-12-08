@@ -204,6 +204,10 @@ if [ $1 -eq 0 ]; then
 fi
 
 %posttrans server
+# (a held server unmasked, and its needs-restart mark from an older
+# package's %postun cleared: newer macros restart marked units after the
+# transaction, which would restart it into a failure; --restart-running
+# below skips held servers itself)
 %{_prefix}/lib/corevpn/isolate-ca-key --unmask-held || true
 # (an upgrade's restart: see %post)
 if [ -f /run/corevpn-restart-mark ]; then

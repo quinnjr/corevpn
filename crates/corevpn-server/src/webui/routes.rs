@@ -61,7 +61,6 @@ pub fn create_router(state: WebUiState) -> Router {
         .route("/admin/settings/", get(settings_page))
         // Apply authentication middleware to all admin routes
         .layer(middleware::from_fn(auth::require_auth))
-        .layer(middleware::from_fn(csrf_middleware))
         .with_state(state);
 
     // Combine with fallback (fallback doesn't need auth)
@@ -865,20 +864,6 @@ fn sanitize_path_param(input: &str) -> String {
         .collect()
 }
 
-/// CSRF middleware - validate CSRF tokens on POST requests
-async fn csrf_middleware(request: Request, next: Next) -> Response {
-    // For GET requests, just pass through
-    if request.method() == axum::http::Method::GET {
-        return next.run(request).await;
-    }
-
-    // For POST requests, we would validate the CSRF token here
-    // In a full implementation, this would check a token from the form against a session token
-    // For now, we pass through since we have Basic Auth protection
-    // TODO: Implement full CSRF token validation when session-based auth is added
-    next.run(request).await
-}
-
 /// CSP middleware - add Content-Security-Policy headers
 async fn csp_middleware(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
@@ -989,6 +974,77 @@ mod tests {
         let (status, _) =
             ta_key_failure(&std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         assert_eq!(status, 500);
+    }
+
+    #[tokio::test]
+    async fn every_post_refuses_a_forged_csrf_token() {
+        // (each POST handler checks its form's token itself: there is no
+        // middleware doing it for them)
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let forged = || "forged".to_string();
+        let csrf_refused = |r: Response| {
+            r.status() == 403
+                || r.headers()
+                    .get(axum::http::header::LOCATION)
+                    .is_some_and(|l| l.to_str().unwrap().contains("error=csrf"))
+        };
+        let created = create_client(
+            State(state.clone()),
+            Form(CreateClientForm {
+                name: "alice".into(),
+                email: "alice@example.com".into(),
+                expires: 90,
+                csrf_token: forged(),
+            }),
+        )
+        .await;
+        assert!(csrf_refused(created), "create");
+        let quick = quick_generate_download(
+            State(state.clone()),
+            Form(QuickGenerateForm {
+                name: "alice".into(),
+                mobile: false,
+                csrf_token: forged(),
+            }),
+        )
+        .await;
+        assert!(csrf_refused(quick), "quick generate");
+        let revoked = revoke_client(
+            State(state.clone()),
+            Path("alice".into()),
+            Form(RevokeClientForm {
+                csrf_token: forged(),
+            }),
+        )
+        .await;
+        assert!(csrf_refused(revoked.into_response()), "revoke");
+        let by_name = revoke_client_by_name(
+            State(state.clone()),
+            Form(RevokeByNameForm {
+                name: "alice".into(),
+                csrf_token: forged(),
+            }),
+        )
+        .await;
+        assert!(csrf_refused(by_name.into_response()), "revoke by name");
+        let one = disconnect_session(
+            State(state.clone()),
+            Path("x".into()),
+            Form(DisconnectSessionForm {
+                csrf_token: forged(),
+            }),
+        )
+        .await;
+        assert!(csrf_refused(one.into_response()), "disconnect");
+        let all = disconnect_all_sessions(
+            State(state),
+            Form(DisconnectAllForm {
+                csrf_token: forged(),
+            }),
+        )
+        .await;
+        assert!(csrf_refused(all.into_response()), "disconnect all");
     }
 
     #[tokio::test]

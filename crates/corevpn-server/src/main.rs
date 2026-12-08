@@ -574,7 +574,8 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => error!(
                 "{e}: not a usable tls-auth key. The VPN server refuses to start on it and \
                  no client config can be issued: it must be a regular UTF-8 text file of at \
-                 most 64 KiB holding one OpenVPN static key in its BEGIN and END lines; if \
+                 most 64 KiB holding one OpenVPN static key (in its BEGIN and END lines, \
+                 or its 512 hex digits alone); if \
                  it is mounted, check the mount before regenerating it with setup"
             ),
             // (the server makes its own ta.key readable by the group as it
