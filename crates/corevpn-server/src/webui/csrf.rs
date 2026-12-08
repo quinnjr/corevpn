@@ -18,19 +18,48 @@ const TOKEN_LIFETIME: Duration = Duration::from_secs(3600);
 /// web UI replica shares, so a form one renders posts to another (e.g.
 /// behind a Kubernetes Service); one who knows the password signs in
 /// anyway, and a token is still bound to its browser's session cookie,
-/// which no other site can read
-static TOKEN_KEY: LazyLock<[u8; 32]> =
-    LazyLock::new(|| token_key_from(super::auth::get_admin_password().as_deref()));
+/// which no other site can read. The derivation is Argon2id, as a password
+/// hash, so a leaked cookie and token are as slow to guess the password
+/// from as one
+static TOKEN_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    token_key_from(
+        super::auth::get_admin_password().as_deref(),
+        &token_key_params(),
+    )
+});
 
-/// The token key for admin password `password`; random (this process's
-/// alone) with none, as the web UI then serves no form anyway
-fn token_key_from(password: Option<&str>) -> [u8; 32] {
+/// Derives the token key now (a moment's work), rather than in the first
+/// page that needs it
+pub fn prepare_token_key() {
+    LazyLock::force(&TOKEN_KEY);
+}
+
+/// The token key's Argon2id cost: OWASP's for password storage (19 MiB,
+/// two passes, one lane)
+fn token_key_params() -> argon2::Params {
+    argon2::Params::new(19 * 1024, 2, 1, Some(32)).expect("valid Argon2 parameters")
+}
+
+/// The token key for admin password `password`, at cost `params`; random
+/// (this process's alone) with none, as the web UI then serves no form
+/// anyway
+fn token_key_from(password: Option<&str>, params: &argon2::Params) -> [u8; 32] {
     match password {
         Some(password) if !password.is_empty() => {
-            let mut mac = Hmac::<Sha256>::new_from_slice(password.as_bytes())
-                .expect("HMAC takes any key length");
-            mac.update(b"corevpn web UI CSRF token key v1");
-            mac.finalize().into_bytes().into()
+            let argon = argon2::Argon2::new(
+                argon2::Algorithm::Argon2id,
+                argon2::Version::V0x13,
+                params.clone(),
+            );
+            let mut key = [0u8; 32];
+            argon
+                .hash_password_into(
+                    password.as_bytes(),
+                    b"corevpn web UI CSRF token key v1",
+                    &mut key,
+                )
+                .expect("Argon2 takes this password, salt and length");
+            key
         }
         _ => rand::thread_rng().r#gen(),
     }
@@ -119,9 +148,11 @@ fn session_from_cookies<'a>(name: &str, cookies: impl Iterator<Item = &'a str>) 
     cookies
         .flat_map(|header| header.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(n, _)| *n == name)
+        .filter(|(n, _)| *n == name)
         .map(|(_, value)| value.trim())
-        .filter(|value| value.len() == 32 && value.bytes().all(|b| b.is_ascii_alphanumeric()))
+        // (the first well-formed one: another app on this host, whose
+        // cookies a browser sends here too, may set one of this name first)
+        .find(|value| value.len() == 32 && value.bytes().all(|b| b.is_ascii_alphanumeric()))
         .map(str::to_string)
 }
 
@@ -426,16 +457,50 @@ mod tests {
 
     #[test]
     fn every_replica_signs_with_one_key_from_the_password() {
+        // (cheap parameters: the derivation, not its cost, is tested)
+        let params = argon2::Params::new(8, 1, 1, Some(32)).unwrap();
+        let token_key_from = |password| token_key_from(password, &params);
         let a = token_key_from(Some("Zk3+q0r1/aB9xYw="));
         let b = token_key_from(Some("Zk3+q0r1/aB9xYw="));
         assert_eq!(a, b);
         assert_ne!(a, token_key_from(Some("another password")));
+        // (Argon2id, never a fast hash of the password)
+        let mut argon2id = [0u8; 32];
+        argon2::Argon2::new(
+            argon2::Algorithm::Argon2id,
+            argon2::Version::V0x13,
+            params.clone(),
+        )
+        .hash_password_into(
+            b"Zk3+q0r1/aB9xYw=",
+            b"corevpn web UI CSRF token key v1",
+            &mut argon2id,
+        )
+        .unwrap();
+        assert_eq!(a, argon2id);
+        assert_eq!(token_key_params().m_cost(), 19 * 1024);
+        assert_eq!(token_key_params().t_cost(), 2);
         // (a token one replica made is good on another)
         let token = token_for(&a, "mine", 1_000);
         assert!(token_valid(&b, "mine", &token, 1_000));
         // (none: this process's own, random)
         assert_ne!(token_key_from(None), token_key_from(None));
         assert_ne!(token_key_from(Some("")), token_key_from(Some("")));
+    }
+
+    #[test]
+    fn another_apps_cookie_of_this_name_never_hides_ours() {
+        let ours = "A".repeat(32);
+        let header = format!("corevpn_session=abc; corevpn_session={ours}");
+        assert_eq!(
+            session_from_cookies("corevpn_session", std::iter::once(header.as_str())),
+            Some(ours.clone())
+        );
+        let header = "corevpn_session=bad; other=1";
+        assert_eq!(
+            session_from_cookies("corevpn_session", std::iter::once(header)),
+            None
+        );
     }
 
     #[test]

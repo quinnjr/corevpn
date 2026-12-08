@@ -114,6 +114,30 @@ async fn dashboard(State(state): State<WebUiState>) -> Html<String> {
     Html(html)
 }
 
+/// The notice for a form whose CSRF token was refused
+const FORM_EXPIRED: &str = "The form expired (e.g. the web UI restarted, or another page \
+                            signed in this browser anew); nothing was changed. Reload the \
+                            page and try again.";
+
+/// The sessions page's query: the outcome of a disconnect it redirects from
+#[derive(Deserialize)]
+struct SessionsQuery {
+    error: Option<String>,
+}
+
+impl SessionsQuery {
+    fn notice(&self) -> Option<templates::Notice> {
+        use templates::Notice;
+        self.error.as_deref().map(|error| {
+            Notice::Error(match error {
+                "csrf" => FORM_EXPIRED,
+                "invalid_id" => "That is not a valid session; nothing was disconnected.",
+                _ => "The action failed.",
+            })
+        })
+    }
+}
+
 /// Result of a client action, from the query string of the redirect after it
 #[derive(Deserialize, Default)]
 struct ClientsQuery {
@@ -126,11 +150,7 @@ impl ClientsQuery {
         use templates::Notice;
         if let Some(error) = &self.error {
             return Some(Notice::Error(match error.as_str() {
-                "csrf" => {
-                    "The form expired (e.g. the web UI restarted, or another page signed \
-                     in this browser anew); nothing was changed. Reload the page and try \
-                     again."
-                }
+                "csrf" => FORM_EXPIRED,
                 "invalid_id" => "That is not a valid client name; nothing was revoked.",
                 "revoke_failed" => {
                     "Revocation FAILED: the revoked-clients list could not be written \
@@ -544,6 +564,7 @@ async fn quick_generate_download(
 async fn sessions_list(
     State(state): State<WebUiState>,
     axum::Extension(session): axum::Extension<csrf::SessionId>,
+    axum::extract::Query(query): axum::extract::Query<SessionsQuery>,
 ) -> Html<String> {
     // Get active sessions from session manager
     let sessions = {
@@ -583,7 +604,11 @@ async fn sessions_list(
     let session_id = session.0.clone();
     let csrf_token = csrf::generate_token(&session_id);
 
-    Html(templates::sessions_list(&session_infos, &csrf_token))
+    Html(templates::sessions_list(
+        &session_infos,
+        &csrf_token,
+        query.notice().as_ref(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1012,6 +1037,28 @@ mod tests {
         let (status, _) =
             ta_key_failure(&std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         assert_eq!(status, 500);
+    }
+
+    #[tokio::test]
+    async fn a_refused_disconnect_is_told_on_the_sessions_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = |error: Option<&str>| {
+            sessions_list(
+                State(test_state(dir.path())),
+                axum::Extension(csrf::SessionId("test-session".into())),
+                axum::extract::Query(SessionsQuery {
+                    error: error.map(str::to_string),
+                }),
+            )
+        };
+        assert!(page(Some("csrf")).await.0.contains("The form expired"));
+        assert!(
+            page(Some("invalid_id"))
+                .await
+                .0
+                .contains("not a valid session")
+        );
+        assert!(!page(None).await.0.contains("role=\"status\""));
     }
 
     #[tokio::test]

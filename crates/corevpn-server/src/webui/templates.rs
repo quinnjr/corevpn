@@ -604,7 +604,11 @@ pub fn new_client(csrf_token: &str) -> String {
 }
 
 /// Sessions list page
-pub fn sessions_list(sessions: &[SessionInfo], csrf_token: &str) -> String {
+pub fn sessions_list(
+    sessions: &[SessionInfo],
+    csrf_token: &str,
+    notice: Option<&Notice>,
+) -> String {
     // Escaped once for every form below (format! captures it by name)
     let csrf_token = &html_escape(csrf_token);
     let mut rows = String::new();
@@ -663,6 +667,7 @@ pub fn sessions_list(sessions: &[SessionInfo], csrf_token: &str) -> String {
                 <h1 class="text-3xl font-bold text-void-50">Active Sessions</h1>
                 <p class="text-void-400 mt-1">Currently connected VPN clients</p>
             </header>
+            {notice}
 
             <div class="glass rounded-xl overflow-hidden">
                 <table class="w-full">
@@ -684,6 +689,7 @@ pub fn sessions_list(sessions: &[SessionInfo], csrf_token: &str) -> String {
         </main>
     "##,
         nav = nav("sessions"),
+        notice = notice.map(Notice::html).unwrap_or_default(),
         rows = rows,
     );
 
@@ -1146,7 +1152,7 @@ mod tests {
         let pages = [
             clients_list(&[client], token, None),
             new_client(token),
-            sessions_list(&[session], token),
+            sessions_list(&[session], token, None),
             quick_generate(token),
         ];
         for page in &pages {

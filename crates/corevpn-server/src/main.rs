@@ -131,7 +131,7 @@ enum Commands {
         /// front says the request came over HTTPS), always, or never (e.g.
         /// behind a proxy that passes on a client's own X-Forwarded-Proto).
         /// Default: COREVPN_WEB_SECURE_COOKIE, else auto
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, ignore_case = true)]
         secure_cookie: Option<webui::csrf::SecureCookie>,
     },
 }
@@ -289,6 +289,7 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("Failed to load config from {:?}", config))?;
 
             setup_logging(&server_config);
+            webui::csrf::prepare_token_key();
             run_web_ui(server_config, listen).await?;
         }
     }

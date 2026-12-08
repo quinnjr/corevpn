@@ -10,7 +10,7 @@ extra_started_commands="claim"
 description_claim="Record the running process in this service's own pidfile"
 
 command="/usr/bin/corevpn-server"
-command_args="web --config ${COREVPN_CONFIG:-/etc/corevpn/config.toml} --listen ${COREVPN_WEB_LISTEN:-127.0.0.1:8080}${COREVPN_WEB_SECURE_COOKIE:+ --secure-cookie ${COREVPN_WEB_SECURE_COOKIE}}"
+command_args="web --config ${COREVPN_CONFIG:-/etc/corevpn/config.toml} --listen ${COREVPN_WEB_LISTEN:-127.0.0.1:8080}"
 # (as older scripts ran it: see own_pidfile)
 command_args_old="${command_args}"
 # Its own user, the only one that can read the CA private key (the
@@ -406,6 +406,12 @@ start_pre() {
     fi
 
     export COREVPN_ADMIN_PASSWORD
+    # (the session cookie's mode, read by the web UI from its environment:
+    # never on its command line, by which a web UI an older script started
+    # is found)
+    if [ -n "${COREVPN_WEB_SECURE_COOKIE}" ]; then
+        export COREVPN_WEB_SECURE_COOKIE
+    fi
 
     return 0
 }
