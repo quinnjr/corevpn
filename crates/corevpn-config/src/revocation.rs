@@ -84,11 +84,12 @@ impl RevocationList {
     ) -> Result<T> {
         let _in_process = in_process_lock();
         let held = held_since();
+        // (held since a full wait timed out, until the lock is taken or
+        // fails otherwise: never a full wait again meanwhile)
         let recently_held = held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(path)
-            .is_some_and(|since| since.elapsed() < timeout);
+            .contains(path);
         // (one short retry even then: a lock file replaced or removed while
         // it was opened, e.g. a stale one cleared, is opened again, never
         // taken for one that kept changing)
@@ -104,12 +105,11 @@ impl RevocationList {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match &taken {
                 Err(e) if Self::held_by_another(e) => {
-                    // (a full wait timed out starts a new window, so a holder
-                    // stuck for good never has requests wait in turn again; a
-                    // short retry missed within one never extends it)
-                    if !recently_held {
-                        held.insert(path.to_path_buf(), std::time::Instant::now());
-                    }
+                    // (a full wait timed out: later ones only retry briefly
+                    // until the lock is taken, so a holder stuck for good
+                    // never has requests wait in turn, each in the
+                    // process-wide lock)
+                    held.insert(path.to_path_buf());
                 }
                 _ => {
                     held.remove(path);
@@ -608,12 +608,11 @@ fn is_quota(code: i32) -> bool {
     }
 }
 
-/// When a wait for each list's lock last timed out on another holder (see
-/// [`RevocationList::with_lock`])
-fn held_since()
--> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Instant>> {
+/// The lists whose lock a full wait timed out on, another process holding
+/// it, and that has not been taken since (see [`RevocationList::with_lock`])
+fn held_since() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
     static HELD: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Instant>>,
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
     > = std::sync::OnceLock::new();
     HELD.get_or_init(Default::default)
 }
@@ -893,7 +892,7 @@ mod tests {
     fn lock_wait_is_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("revoked-clients.json");
-        let _held = RevocationList::lock(&path).unwrap();
+        let held_lock = RevocationList::lock(&path).unwrap();
         let started = std::time::Instant::now();
         let err =
             RevocationList::lock_within(&path, std::time::Duration::from_millis(200)).unwrap_err();
@@ -923,33 +922,26 @@ mod tests {
             again_started.elapsed() < std::time::Duration::from_secs(5),
             "waited again"
         );
-        // (past that window, the lock still held: one full wait, then a new
-        // window, never a full wait each time)
+        // (long after, the lock still held: still only a short retry,
+        // never a full wait again)
         std::thread::sleep(std::time::Duration::from_millis(250));
         let short = std::time::Duration::from_millis(200);
         let read = |list: &RevocationList| Ok(list.current_generation("alice"));
-        assert!(RevocationList::with_lock_within(&path, short, read).is_err());
-        let third_started = std::time::Instant::now();
+        let later = std::time::Instant::now();
         assert!(RevocationList::with_lock_within(&path, short, read).is_err());
         assert!(
-            third_started.elapsed() < std::time::Duration::from_millis(150),
-            "a new window after a timed-out wait"
+            later.elapsed() < std::time::Duration::from_millis(150),
+            "waited in full again while still held"
         );
-        // (short retries missed within the window never extend it: once it
-        // ends, a full wait again; the window opened as the full wait above
-        // ended, at about `third_started`)
-        while third_started.elapsed() < std::time::Duration::from_millis(120) {
-            assert!(RevocationList::with_lock_within(&path, short, read).is_err());
-        }
-        let window_end = std::time::Duration::from_millis(230);
-        if let Some(left) = window_end.checked_sub(third_started.elapsed()) {
-            std::thread::sleep(left);
-        }
-        let fourth_started = std::time::Instant::now();
+        // (once free, taken; held again later: a full wait first)
+        drop(held_lock);
+        assert!(RevocationList::with_lock_within(&path, short, read).is_ok());
+        let _again = RevocationList::lock(&path).unwrap();
+        let fresh = std::time::Instant::now();
         assert!(RevocationList::with_lock_within(&path, short, read).is_err());
         assert!(
-            fourth_started.elapsed() >= std::time::Duration::from_millis(150),
-            "the window was extended by short retries"
+            fresh.elapsed() >= std::time::Duration::from_millis(150),
+            "no full wait after the lock was taken"
         );
     }
 
