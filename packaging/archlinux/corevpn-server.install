@@ -35,7 +35,7 @@ post_install() {
     echo "  1. Edit /etc/corevpn/config.toml"
     echo "  2. Run: sudo corevpn-server setup --data-dir /var/lib/corevpn"
     echo "  3. Set admin password in /etc/corevpn/environment:"
-    echo "     echo 'COREVPN_ADMIN_PASSWORD=your-secure-password' >> /etc/corevpn/environment"
+    echo "     echo \"COREVPN_ADMIN_PASSWORD=\$(openssl rand -base64 32)\" | sudo tee -a /etc/corevpn/environment"
     echo "  4. Enable and start:"
     echo "     systemctl enable --now corevpn-server"
     echo ""

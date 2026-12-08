@@ -1021,6 +1021,15 @@ mod tests {
             let page = router.clone().oneshot(get(uri)).await.unwrap();
             assert_eq!(page.status(), 401, "{uri}");
         }
+        // (saying why, here none being set)
+        if std::env::var_os(super::super::ADMIN_PASSWORD_ENV).is_none() {
+            let page = router.clone().oneshot(get("/admin")).await.unwrap();
+            let body = axum::body::to_bytes(page.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(body.contains("Admin password is not set"), "{body}");
+        }
     }
 
     #[test]

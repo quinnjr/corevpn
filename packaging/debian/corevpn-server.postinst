@@ -129,7 +129,7 @@ case "$1" in
         echo "Quick start:"
         echo "  1. Edit /etc/corevpn/config.toml"
         echo "  2. Run: sudo corevpn-server setup --data-dir /var/lib/corevpn"
-        echo "  3. Set admin password: echo 'COREVPN_ADMIN_PASSWORD=your-password' >> /etc/corevpn/environment"
+        echo "  3. Set admin password: echo \"COREVPN_ADMIN_PASSWORD=\$(openssl rand -base64 32)\" | sudo tee -a /etc/corevpn/environment"
         echo "  4. Enable and start: sudo systemctl enable --now corevpn-server"
         echo ""
         echo "For ghost mode (no logging): Add '--ghost' to ExecStart in service file"

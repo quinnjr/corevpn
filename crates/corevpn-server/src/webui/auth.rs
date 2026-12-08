@@ -16,10 +16,19 @@ pub const ADMIN_PASSWORD_ENV: &str = "COREVPN_ADMIN_PASSWORD";
 /// Default admin username
 pub const ADMIN_USERNAME: &str = "admin";
 
-/// Passwords this project once published, which anyone could sign in with:
-/// the literal text an older `install.sh` hint wrote (single-quoted, so
-/// never run), and the Compose file's old default
-const PUBLISHED_PASSWORDS: &[&str] = &["$(openssl rand -base64 32)", "changeme"];
+/// Passwords this project published, which anyone could sign in with: the
+/// literal text an older `install.sh` hint wrote (single-quoted, so never
+/// run), the Compose file's old default, the placeholders older package
+/// hints printed, and those the Kubernetes manifests still hold for the
+/// admin to replace (applied unchanged, the web UI refuses to start)
+const PUBLISHED_PASSWORDS: &[&str] = &[
+    "$(openssl rand -base64 32)",
+    "changeme",
+    "your-secure-password",
+    "your-password",
+    "CHANGE_ME_GENERATE_SECURE_PASSWORD",
+    "YOUR_PASSWORD_HERE",
+];
 
 /// Why `password` cannot be the admin password, if it cannot: empty (which
 /// no login matches), or one this project published
@@ -57,13 +66,14 @@ pub fn get_admin_password() -> Option<String> {
 /// Username is always "admin".
 pub async fn require_auth(request: Request<Body>, next: Next) -> Response<Body> {
     // Get expected password from environment
-    let expected_password = match get_admin_password() {
-        Some(p) if password_problem(&p).is_none() => p,
-        _ => {
-            // No password configured - return error
-            return unauthorized_response(Some(
-                "Admin password not configured. Set COREVPN_ADMIN_PASSWORD environment variable.",
-            ));
+    // (one that cannot be used: refused, saying why)
+    let expected_password = match (get_admin_password(), auth_problem()) {
+        (Some(p), None) => p,
+        (_, problem) => {
+            let problem = problem.unwrap_or("is not set");
+            return unauthorized_response(Some(&format!(
+                "Admin password {problem}: set {ADMIN_PASSWORD_ENV} to a random password."
+            )));
         }
     };
 
@@ -141,6 +151,18 @@ mod tests {
         assert!(super::password_problem("  ").is_some());
         assert!(super::password_problem("$(openssl rand -base64 32)").is_some());
         assert!(super::password_problem("changeme").is_some());
+        // (every placeholder a hint or manifest printed)
+        for placeholder in [
+            "your-secure-password",
+            "your-password",
+            "CHANGE_ME_GENERATE_SECURE_PASSWORD",
+            "YOUR_PASSWORD_HERE",
+        ] {
+            assert!(
+                super::password_problem(placeholder).is_some(),
+                "{placeholder}"
+            );
+        }
         assert!(super::password_problem("Zk3+q0r1/aB9xYw=").is_none());
     }
 

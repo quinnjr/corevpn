@@ -9,7 +9,7 @@
 //! The username is always `admin`.
 //!
 //! ```bash
-//! export COREVPN_ADMIN_PASSWORD="your-secure-password"
+//! export COREVPN_ADMIN_PASSWORD="$(openssl rand -base64 32)"
 //! ```
 
 pub mod auth;
