@@ -1478,6 +1478,9 @@ clear_stale_rev_files() {
             3) warn "${rev_file}, a revocation list's lock, is not ${WEB_USER}'s, and" \
                     "another process holds it now: remove it yourself once no revocation" \
                     "runs (its list stays as it is until then)" ;;
+            4) warn "${rev_file}, a revocation list's lock, was replaced while it was" \
+                    "being removed (a process may be using the list now): remove it" \
+                    "yourself once no revocation runs (its list stays as it is until then)" ;;
             *) warn "${rev_file}, a revocation list's lock, is not ${WEB_USER}'s, and" \
                     "could not be removed${rev_why:+ (${rev_why})}: remove it yourself" \
                     "once no revocation runs (its list stays as it is until then)" ;;

@@ -99,7 +99,8 @@ enum Commands {
     /// Remove a stale revocation-list lock file (for the upgrade helper):
     /// only an empty regular file with one name, never followed through a
     /// link, taken without waiting. Exits 0 when removed or not there, 3 when
-    /// another process holds it, 2 when it is no such file
+    /// another process holds it, 4 when another file took its name
+    /// meanwhile, 2 when it is no such file
     #[command(hide = true)]
     ClearStaleLock {
         /// The lock file
@@ -1024,19 +1025,12 @@ async fn run_doctor(
 }
 
 /// The exit status of `clear-stale-lock` for the lock file at `path`, its
-/// refusal said on stderr: 0 removed (or not there), 3 held, 2 refused
+/// refusal said on stderr: 0 removed (or not there), 3 held, 4 replaced
+/// meanwhile, 2 refused
 fn clear_stale_lock_status(path: &Path) -> i32 {
     #[cfg(unix)]
     {
-        use corevpn_config::revocation::StaleLock;
-        match corevpn_config::RevocationList::clear_stale_lock(path) {
-            Ok(StaleLock::Removed | StaleLock::Gone) => 0,
-            Ok(StaleLock::Held) => 3,
-            Err(e) => {
-                eprintln!("{}: {e}", path.display());
-                2
-            }
-        }
+        stale_lock_status(path, corevpn_config::RevocationList::clear_stale_lock(path))
     }
     #[cfg(not(unix))]
     {
@@ -1075,8 +1069,44 @@ fn revoke_failure(e: corevpn_config::ConfigError, path: &Path, user: &str) -> an
     }
 }
 
+/// See [`clear_stale_lock_status`]: `outcome` what clearing it did
+#[cfg(unix)]
+fn stale_lock_status(
+    path: &Path,
+    outcome: corevpn_config::Result<corevpn_config::revocation::StaleLock>,
+) -> i32 {
+    use corevpn_config::revocation::StaleLock;
+    match outcome {
+        Ok(StaleLock::Removed | StaleLock::Gone) => 0,
+        Ok(StaleLock::Held) => 3,
+        Ok(StaleLock::Replaced) => {
+            eprintln!(
+                "{}: another file took its name meanwhile (e.g. a lock made by a \
+                 process using the list now): left as it is",
+                path.display()
+            );
+            4
+        }
+        Err(e) => {
+            eprintln!("{}: {e}", path.display());
+            2
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(unix)]
+    fn a_lock_replaced_meanwhile_is_never_said_removed() {
+        use corevpn_config::revocation::StaleLock;
+        let p = std::path::Path::new("x.json.lock");
+        assert_eq!(super::stale_lock_status(p, Ok(StaleLock::Replaced)), 4);
+        assert_eq!(super::stale_lock_status(p, Ok(StaleLock::Gone)), 0);
+        assert_eq!(super::stale_lock_status(p, Ok(StaleLock::Removed)), 0);
+        assert_eq!(super::stale_lock_status(p, Ok(StaleLock::Held)), 3);
+    }
+
     #[cfg(unix)]
     #[test]
     fn clear_stale_lock_says_by_its_status_what_it_did() {

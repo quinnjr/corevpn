@@ -102,13 +102,13 @@ pub async fn require_auth(request: Request<Body>, next: Next) -> Response<Body> 
         (_, problem) => {
             // (why, in the log only: a client, signed in or not, is never
             // told how the password is misconfigured)
-            // (once: `run_web_ui` refuses to start with such a password, so
-            // this answers only a router served some other way, never a log
-            // line for each request)
-            static WARNED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
+            // (once for each reason in turn: `run_web_ui` refuses to start
+            // with such a password, so this answers only a router served
+            // some other way, never a log line for each request, yet a new
+            // reason is always said)
+            static LAST: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
             let problem = problem.unwrap_or("is not set");
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if newly_told(&LAST, problem) {
                 tracing::warn!("{}", refusal(problem));
             }
             return unavailable_response();
@@ -192,8 +192,27 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
+/// Whether `problem` is not the one `last` holds, now holding it: a reason
+/// logged once while it lasts, and again once another came between
+fn newly_told(last: &std::sync::Mutex<Option<&'static str>>, problem: &'static str) -> bool {
+    let mut last = last
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    last.replace(problem) != Some(problem)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_new_reason_for_an_unusable_password_is_logged_again() {
+        let last = std::sync::Mutex::new(None);
+        assert!(super::newly_told(&last, "is not set"));
+        assert!(!super::newly_told(&last, "is not set"));
+        assert!(super::newly_told(&last, "is a published example"));
+        assert!(!super::newly_told(&last, "is a published example"));
+        assert!(super::newly_told(&last, "is not set"));
+    }
+
     #[test]
     fn a_password_that_cannot_be_used_is_told_why() {
         use std::env::VarError;

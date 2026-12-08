@@ -337,7 +337,7 @@ impl RevocationList {
         #[allow(clippy::unnecessary_cast)]
         let same = seen.st_dev as u64 == meta.dev() && seen.st_ino as u64 == meta.ino();
         if !same {
-            return Ok(StaleLock::Gone);
+            return Ok(StaleLock::Replaced);
         }
         if !meta.file_type().is_file() || meta.nlink() != 1 || meta.len() != 0 {
             return Err(ConfigError::ValidationError(format!(
@@ -357,7 +357,8 @@ impl RevocationList {
                 unlinkat(&dir, name, UnlinkatFlags::NoRemoveDir).map_err(errno)?;
                 Ok(StaleLock::Removed)
             }
-            Ok(_) | Err(Errno::ENOENT) => Ok(StaleLock::Gone),
+            Ok(_) => Ok(StaleLock::Replaced),
+            Err(Errno::ENOENT) => Ok(StaleLock::Gone),
             Err(e) => Err(errno(e)),
         }
     }
@@ -1051,8 +1052,11 @@ pub enum StaleLock {
     Removed,
     /// Held by another process: left
     Held,
-    /// Not there (or replaced since): nothing to do
+    /// Not there (removed meanwhile): nothing to do
     Gone,
+    /// Another file put at its name while it was looked at (e.g. a lock
+    /// made by a process using the list now): left
+    Replaced,
 }
 
 /// A list's lock file refused for what it is (see
