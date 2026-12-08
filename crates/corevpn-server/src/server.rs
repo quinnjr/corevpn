@@ -3316,13 +3316,20 @@ impl ServerStats {
     }
 }
 
+/// The soft limit to set under the hard limit `hard`: within `floor` and
+/// `ceiling`, but never above `hard` (a hard limit below the floor, which a
+/// server without root cannot raise, is kept, never refused as EINVAL)
+fn soft_limit_under(hard: u64, floor: u64, ceiling: u64) -> u64 {
+    hard.min(ceiling).max(floor.min(hard))
+}
+
 /// Set resource limits for the server process
 fn set_resource_limits() -> Result<()> {
     use nix::sys::resource::{Resource, getrlimit, setrlimit};
 
     // Set RLIMIT_NOFILE (file descriptors) - available on all Unix platforms
     let (_, hard_limit) = getrlimit(Resource::RLIMIT_NOFILE)?;
-    let soft_limit = hard_limit.clamp(1024, 65536); // At least 1024, max 65536
+    let soft_limit = soft_limit_under(hard_limit, 1024, 65536); // At least 1024, max 65536
     setrlimit(Resource::RLIMIT_NOFILE, soft_limit, hard_limit)?;
     info!("Set RLIMIT_NOFILE to {}", soft_limit);
 
@@ -3330,7 +3337,7 @@ fn set_resource_limits() -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         let (_, hard_limit_proc) = getrlimit(Resource::RLIMIT_NPROC)?;
-        let soft_limit_proc = hard_limit_proc.clamp(256, 4096);
+        let soft_limit_proc = soft_limit_under(hard_limit_proc, 256, 4096);
         setrlimit(Resource::RLIMIT_NPROC, soft_limit_proc, hard_limit_proc)?;
         info!("Set RLIMIT_NPROC to {}", soft_limit_proc);
     }
@@ -4347,6 +4354,18 @@ async fn oauth_complete(
 
 #[cfg(test)]
 mod revocation_tests {
+    #[test]
+    fn a_soft_limit_never_exceeds_the_hard_one() {
+        use super::soft_limit_under as soft_limit;
+        // (a hard limit below the floor: kept, never EINVAL)
+        assert_eq!(soft_limit(512, 1024, 65536), 512);
+        assert_eq!(soft_limit(4096, 1024, 65536), 4096);
+        assert_eq!(soft_limit(1_000_000, 1024, 65536), 65536);
+        // (unlimited)
+        assert_eq!(soft_limit(u64::MAX, 256, 4096), 4096);
+        assert_eq!(soft_limit(100, 256, 4096), 100);
+    }
+
     use super::*;
     use corevpn_protocol::RevocationCheck;
 

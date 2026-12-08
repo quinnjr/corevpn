@@ -41,7 +41,7 @@ enum Commands {
         /// Make the PKI for a Kubernetes Secret (as the Helm notes and
         /// deploy/kubernetes run setup): the next steps say how to load it
         /// there, never how to start services here
-        #[arg(long)]
+        #[arg(long, conflicts_with = "web")]
         kubernetes: bool,
     },
 

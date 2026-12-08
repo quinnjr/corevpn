@@ -218,7 +218,8 @@ secrets:
   adminPassword: ""
   # -- Existing secret name for admin password
   existingSecret: ""
-  # -- Key in existing secret for admin password
+  # -- Key in existing secret for admin password (with existingSecret only:
+  # the chart's own Secret uses admin-password)
   existingSecretKey: "admin-password"
 
 # Service configuration

@@ -46,7 +46,7 @@ Login credentials:
   Password: <from secret {{ include "corevpn.secretName" . }}>
 
 Get password:
-  kubectl get secret {{ include "corevpn.secretName" . }} -n {{ .Release.Namespace }} -o jsonpath='{.data.{{ .Values.secrets.existingSecretKey | default "admin-password" }}}' | base64 -d
+  kubectl get secret {{ include "corevpn.secretName" . }} -n {{ .Release.Namespace }} -o jsonpath='{.data.{{ include "corevpn.adminPasswordKey" . }}}' | base64 -d
 {{- end }}
 
 === Generate Client Config ===

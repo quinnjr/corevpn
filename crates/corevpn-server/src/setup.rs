@@ -27,6 +27,39 @@ static GEAR: Emoji<'_, '_> = Emoji("⚙️  ", "");
 struct PkiLocations {
     ca_key: Option<PathBuf>,
     revocation_list: Option<PathBuf>,
+    /// What to tell the admin of the CA key's place, if anything: see
+    /// [`key_place_note`]
+    key_note: Option<String>,
+}
+
+/// The note on a CA key `key` in the data directory `data_dir`, within the
+/// VPN server's reach (a relative one, too): the server's user owns the
+/// directory, so it can replace the key and the CA certificate there,
+/// whoever writes them
+fn key_place_note(key: &Path, data_dir: &Path) -> Option<String> {
+    key_in_data_dir(key, data_dir).then(|| {
+        format!(
+            "Note: the CA key {} is in the data directory, within the VPN server's \
+             reach whoever writes it: the server's user can replace it and the CA \
+             certificate there with its own pair. (Written by root it stays root's, \
+             mode 0600, so only a web UI run as root can issue from it.) Set \
+             COREVPN_CA_KEY to a place only the issuing user can read instead (e.g. \
+             /var/lib/corevpn-ca/ca.key, owned by the web UI's user, as the packages \
+             do).",
+            key.display()
+        )
+    })
+}
+
+/// The CA key note setup shows: none when it makes the PKI for a Kubernetes
+/// Secret (`kubernetes`), in a throwaway container, where the key goes into
+/// the Secret, never into a data directory a server runs from
+fn shown_key_note(locations: &PkiLocations, kubernetes: bool) -> Option<&str> {
+    if kubernetes {
+        None
+    } else {
+        locations.key_note.as_deref()
+    }
 }
 
 /// Whether `key` is the revocation list `list` or its lock file
@@ -1343,7 +1376,7 @@ fn client_steps(init: bool, container: bool) -> (Option<&'static str>, Vec<&'sta
         (
             Some(
                 "on the Docker host, in deploy/: with docker-compose.yaml, or with \
-                 docker-compose.ghost.yaml (Helm: its notes)",
+                 docker-compose.ghost.yaml (Helm: its notes):",
             ),
             vec![CONTAINER_CLIENT_STEP, GHOST_CLIENT_STEP],
         )
@@ -1783,23 +1816,12 @@ fn new_pki_locations_with(
         }
     }
     // (a key in the data directory, e.g. a relative one, is within the VPN
-    // server's reach, whoever writes it: the server's user owns the
-    // directory, so it can replace the key and the CA certificate there)
-    if key_in_data_dir(&key_path, data_dir) {
-        eprintln!(
-            "Note: the CA key {} is in the data directory, within the VPN server's \
-             reach whoever writes it: the server's user can replace it and the CA \
-             certificate there with its own pair. (Written by root it stays root's, \
-             mode 0600, so only a web UI run as root can issue from it.) Set \
-             COREVPN_CA_KEY to a place only the issuing user can read instead (e.g. \
-             /var/lib/corevpn-ca/ca.key, owned by the web UI's user, as the packages \
-             do).",
-            key_path.display()
-        );
-    }
+    // server's reach: told, by the caller)
+    let key_note = key_place_note(&key_path, data_dir);
     Ok(PkiLocations {
         ca_key,
         revocation_list,
+        key_note,
     })
 }
 
@@ -1823,6 +1845,9 @@ pub async fn run_interactive_setup(data_dir: &Path, kubernetes: bool) -> Result<
     // Where the new PKI's CA key and revocation list go, decided (or
     // refused) before any question is asked
     let locations = new_pki_locations(Path::new("/etc/corevpn"), data_dir)?;
+    if let Some(note) = shown_key_note(&locations, kubernetes) {
+        eprintln!("{note}");
+    }
     check_no_staged_config(Path::new("/etc/corevpn/config.toml"))?;
     // (and a config that cannot be saved, as far as known before the
     // answers: checked again, with them, before anything is written)
@@ -3664,6 +3689,25 @@ mod tests {
     }
 
     #[test]
+    fn the_ca_key_note_is_told_except_for_a_kubernetes_secret() {
+        let data = Path::new("/tmp/pki");
+        let note = key_place_note(&data.join("ca.key"), data);
+        assert!(
+            note.as_deref()
+                .is_some_and(|n| n.contains("/tmp/pki/ca.key")),
+            "{note:?}"
+        );
+        assert!(key_place_note(Path::new("/var/lib/corevpn-ca/ca.key"), data).is_none());
+        let locations = PkiLocations {
+            ca_key: None,
+            revocation_list: None,
+            key_note: note,
+        };
+        assert!(shown_key_note(&locations, false).is_some());
+        assert!(shown_key_note(&locations, true).is_none());
+    }
+
+    #[test]
     fn setups_next_steps_for_kubernetes_load_the_secret_never_start_here() {
         let text = |lines: Vec<(StepLine, &str)>| {
             lines.iter().map(|(_, t)| *t).collect::<Vec<_>>().join("\n")
@@ -3744,6 +3788,8 @@ mod tests {
             assert_eq!(client_steps(init, container), (None, vec![CLIENT_STEP]));
         }
         let (place, steps) = client_steps(false, true);
+        // (introducing the commands after it)
+        assert!(place.is_some_and(|p| p.ends_with(':')), "{place:?}");
         assert!(
             place.is_some_and(|p| p.contains("Docker host")),
             "{place:?}"

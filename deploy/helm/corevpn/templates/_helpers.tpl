@@ -207,3 +207,15 @@ the web pod's checksum of it always agree.
 {{- end }}
 {{- index .Values "_corevpnAdminPassword" }}
 {{- end }}
+
+{{/*
+The admin password's key in its Secret: secrets.existingSecretKey in an
+existing one, else the key the chart's own Secret writes
+*/}}
+{{- define "corevpn.adminPasswordKey" -}}
+{{- if .Values.secrets.existingSecret }}
+{{- .Values.secrets.existingSecretKey | default "admin-password" }}
+{{- else }}
+{{- "admin-password" }}
+{{- end }}
+{{- end }}

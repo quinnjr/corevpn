@@ -54,7 +54,7 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ include "corevpn.secretName" . }}
-                  key: {{ .Values.secrets.existingSecretKey | default "admin-password" }}
+                  key: {{ include "corevpn.adminPasswordKey" . }}
           ports:
             - name: http
               containerPort: {{ .Values.web.port }}
