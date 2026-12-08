@@ -9,7 +9,10 @@ note_stopped() {
         if systemctl is-active --quiet "${unit}" 2>/dev/null; then
             continue
         fi
-        when="$(TZ=UTC systemctl show -p InactiveEnterTimestamp --value "${unit}" 2>/dev/null)"
+        # (under set -e: a manager that cannot be reached skips the unit,
+        # never failing the upgrade with the services stopped)
+        when="$(TZ=UTC systemctl show -p InactiveEnterTimestamp --value "${unit}" 2>/dev/null)" \
+            || continue
         if [ -z "${when}" ]; then
             continue
         fi
