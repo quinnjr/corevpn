@@ -205,6 +205,20 @@ impl RevocationList {
                 lock_path.display()
             ));
         }
+        // (anything else there that is no regular file, e.g. a FIFO with no
+        // reader or a socket, whatever the open said (ENXIO, ENODEV, ...):
+        // no lock, and removing it fixes it)
+        #[cfg(unix)]
+        if let Ok(there) = std::fs::symlink_metadata(lock_path) {
+            let kind = there.file_type();
+            if !kind.is_file() && !kind.is_symlink() && !kind.is_dir() {
+                return Self::bad_lock(format!(
+                    "{} is no regular file (e.g. a FIFO or socket): remove it, and it is \
+                     made afresh",
+                    lock_path.display()
+                ));
+            }
+        }
         // (a directory there: no regular file)
         #[cfg(unix)]
         if e.raw_os_error() == Some(libc::EISDIR) {
@@ -1949,7 +1963,19 @@ mod tests {
             .unwrap();
         assert!(status.success());
         // Without O_NONBLOCK this open would block forever (no reader)
-        assert!(RevocationList::update(&path, |list| list.revoke("alice")).is_err());
+        let err = RevocationList::update(&path, |list| list.revoke("alice")).unwrap_err();
+        // (told as a lock file to remove, in revokes and issues alike)
+        assert!(RevocationList::lock_is_bad(&err), "{err}");
+        assert!(err.to_string().contains("remove it"), "{err}");
+        let err = RevocationList::with_lock(&path, |_| Ok(())).unwrap_err();
+        assert!(RevocationList::lock_is_bad(&err), "{err}");
+        // (a socket there, too)
+        let socket_list = dir.path().join("socket.json");
+        let _socket =
+            std::os::unix::net::UnixListener::bind(RevocationList::lock_path_of(&socket_list))
+                .unwrap();
+        let err = RevocationList::update(&socket_list, |list| list.revoke("alice")).unwrap_err();
+        assert!(RevocationList::lock_is_bad(&err), "{err}");
     }
 
     #[cfg(unix)]
