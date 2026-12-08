@@ -36,11 +36,20 @@ const PUBLISHED_PASSWORDS: &[&str] = &[
 /// Why `password` cannot be the admin password, if it cannot: empty (which
 /// no login matches), or one this project published
 pub fn password_problem(password: &str) -> Option<&'static str> {
-    let password = password.trim();
-    if password.is_empty() {
+    let trimmed = password.trim();
+    if trimmed.is_empty() {
         return Some("is empty");
     }
-    if PUBLISHED_PASSWORDS.contains(&password) {
+    // (e.g. a Secret made from a file, ending in its newline: no login
+    // typed matches it, compared as it is)
+    if trimmed.len() != password.len() {
+        return Some("begins or ends with whitespace, which no login matches: remove it");
+    }
+    // (in any case: `Admin` or `CHANGEME` is as easily guessed)
+    if PUBLISHED_PASSWORDS
+        .iter()
+        .any(|published| published.eq_ignore_ascii_case(trimmed))
+    {
         return Some(
             "is one this project published as an example or default, which anyone \
              could sign in with (e.g. what an older install.sh hint wrote)",
@@ -185,6 +194,12 @@ mod tests {
         assert!(super::password_problem("changeme").is_some());
         assert!(super::password_problem("admin").is_some());
         assert!(super::password_problem("password").is_some());
+        // (in any case)
+        assert!(super::password_problem("Admin").is_some());
+        assert!(super::password_problem("CHANGEME").is_some());
+        // (whitespace around it, which no login matches)
+        assert!(super::password_problem("Zk3+q0r1/aB9xYw=\n").is_some());
+        assert!(super::password_problem(" Zk3+q0r1/aB9xYw=").is_some());
         // (every placeholder a hint or manifest printed)
         for placeholder in [
             "your-secure-password",

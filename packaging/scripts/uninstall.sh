@@ -45,15 +45,30 @@ fi
 # Stop services
 echo "Stopping services..."
 if command -v systemctl &> /dev/null; then
-    systemctl stop corevpn-server corevpn-web 2>/dev/null || true
-    systemctl disable corevpn-server corevpn-web 2>/dev/null || true
+    # (the instances too, corevpn-server@NAME: running ones, and enabled
+    # ones, as their links under /etc/systemd/system name them)
+    instances="$( {
+        systemctl list-units --all --plain --no-legend 'corevpn-server@*' 2>/dev/null \
+            | awk '{ print $1 }'
+        find /etc/systemd/system -name 'corevpn-server@?*.service' 2>/dev/null \
+            | sed 's|.*/||'
+    } | sort -u)"
+    # shellcheck disable=SC2086 # (unit names, never blank)
+    systemctl stop corevpn-web corevpn-server ${instances} 2>/dev/null || true
+    # shellcheck disable=SC2086
+    systemctl disable corevpn-web corevpn-server ${instances} 2>/dev/null || true
 fi
 
 if command -v rc-service &> /dev/null; then
-    rc-service corevpn-server stop 2>/dev/null || true
-    rc-service corevpn-web stop 2>/dev/null || true
-    rc-update del corevpn-server 2>/dev/null || true
-    rc-update del corevpn-web 2>/dev/null || true
+    # (the copies too, corevpn-web.NAME and corevpn-server.NAME, links to
+    # the scripts removed below: web UIs first, as they need their servers)
+    for service in /etc/init.d/corevpn-web.* /etc/init.d/corevpn-web \
+        /etc/init.d/corevpn-server.* /etc/init.d/corevpn-server; do
+        if [[ -e "${service}" || -L "${service}" ]]; then
+            rc-service "${service##*/}" stop 2>/dev/null || true
+            rc-update del "${service##*/}" 2>/dev/null || true
+        fi
+    done
 fi
 
 # Remove binaries
@@ -77,10 +92,12 @@ rm -f /etc/init.d/corevpn-server
 rm -f /etc/init.d/corevpn-web
 # (the conf.d files are the admin's settings, e.g. the CA key's and
 # revocation list's places the upgrade may have written there, which a
-# reinstall keeps: removed only with --purge, as /etc/corevpn is)
+# reinstall keeps: removed only with --purge, as /etc/corevpn is; so are
+# the copies' links, which work again once the scripts are reinstalled)
 if [[ "${PURGE}" == "true" ]]; then
-    rm -f /etc/conf.d/corevpn-server
-    rm -f /etc/conf.d/corevpn-web
+    rm -f /etc/conf.d/corevpn-server /etc/conf.d/corevpn-server.*
+    rm -f /etc/conf.d/corevpn-web /etc/conf.d/corevpn-web.*
+    rm -f /etc/init.d/corevpn-server.* /etc/init.d/corevpn-web.*
 fi
 
 # Purge data if requested
@@ -105,8 +122,11 @@ else
     echo ""
     echo "Data directories preserved:"
     echo "  /var/lib/corevpn (certificates, state)"
-    echo "  /var/log/corevpn (logs)"
+    echo "  /var/lib/corevpn-ca (the CA private key)"
+    echo "  /var/lib/corevpn-revocation (the revoked clients list)"
+    echo "  /var/log/corevpn, /var/log/corevpn-web (logs)"
     echo "  /etc/corevpn (configuration)"
+    echo "  /etc/conf.d/corevpn-* (OpenRC settings), where there"
     echo ""
     echo "To completely remove, run: $0 --purge"
 fi
