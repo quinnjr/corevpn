@@ -919,7 +919,15 @@ const PACKAGED_UNITS: [&str; 4] = [
 /// `ETC/NAME/config.toml`); else none (e.g. a container, whose services
 /// get their environment from the container alone, as `client` and
 /// `revoke` take it there, or a config no packaged unit runs)
-fn packaged_environment(config: &Path, etc: &Path, units: &[&str]) -> Option<ServiceEnvironment> {
+/// (`config` relative to `cwd`, e.g. `config.toml` from an instance's
+/// directory, as [`service_environment`] takes it)
+fn packaged_environment(
+    config: &Path,
+    cwd: Option<&Path>,
+    etc: &Path,
+    units: &[&str],
+) -> Option<ServiceEnvironment> {
+    let config = &cwd.map_or_else(|| config.to_path_buf(), |cwd| absolute_from(config, cwd));
     let masked =
         |unit: &&str| std::fs::canonicalize(unit).is_ok_and(|real| real == Path::new("/dev/null"));
     // (a systemd unit masked anywhere, e.g. in /etc/systemd/system over
@@ -1031,9 +1039,12 @@ pub(crate) fn follow_service_environment(
     let (server, web) = (server.ok().flatten(), web.ok().flatten());
     // (none running it here: as setup takes it, see packaged_environment)
     let server = match (&server, &web, &problem) {
-        (None, None, None) => {
-            packaged_environment(config_path, Path::new("/etc/corevpn"), &PACKAGED_UNITS)
-        }
+        (None, None, None) => packaged_environment(
+            config_path,
+            std::env::current_dir().ok().as_deref(),
+            Path::new("/etc/corevpn"),
+            &PACKAGED_UNITS,
+        ),
         _ => server,
     };
     if let Some(problem) = &problem {
@@ -1250,7 +1261,12 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
     // packaged units, which read it, are installed, as `client` and
     // `revoke` take it: never a container's stray file)
     let services = services_with(&config_dir.join("config.toml"), |config| {
-        packaged_environment(config, Path::new("/etc/corevpn"), &PACKAGED_UNITS)
+        packaged_environment(
+            config,
+            std::env::current_dir().ok().as_deref(),
+            Path::new("/etc/corevpn"),
+            &PACKAGED_UNITS,
+        )
     })?;
     new_pki_locations_with(config_dir, data_dir, &services, &|var| {
         std::env::var_os(var)
@@ -2253,28 +2269,39 @@ mod tests {
         let unit = dir.path().join("corevpn-server.service");
         let units = [unit.to_str().unwrap()];
         // (none installed, e.g. a container: none)
-        assert_eq!(packaged_environment(&config, &etc, &units), None);
+        assert_eq!(packaged_environment(&config, None, &etc, &units), None);
         // (masked: none, the packaged unit beside the mask included)
         std::os::unix::fs::symlink("/dev/null", &unit).unwrap();
-        assert_eq!(packaged_environment(&config, &etc, &units), None);
+        assert_eq!(packaged_environment(&config, None, &etc, &units), None);
         let packaged = dir.path().join("lib-corevpn-server.service");
         std::fs::write(&packaged, "").unwrap();
         let both = [unit.to_str().unwrap(), packaged.to_str().unwrap()];
-        assert_eq!(packaged_environment(&config, &etc, &both), None);
+        assert_eq!(packaged_environment(&config, None, &etc, &both), None);
         std::fs::remove_file(&unit).unwrap();
-        assert!(packaged_environment(&config, &etc, &both).is_some());
+        assert!(packaged_environment(&config, None, &etc, &both).is_some());
         std::fs::write(&unit, "").unwrap();
         assert_eq!(
-            packaged_environment(&config, &etc, &units).map(|e| e.files),
+            packaged_environment(&config, None, &etc, &units).map(|e| e.files),
             Some(vec![etc.join("environment")])
+        );
+        // (one named from its directory: as from there)
+        assert_eq!(
+            packaged_environment(
+                Path::new("config.toml"),
+                Some(&etc.join("lab")),
+                &etc,
+                &units
+            )
+            .map(|e| e.files),
+            Some(vec![etc.join("lab/environment")])
         );
         // (an instance's: its own; a config no packaged unit runs: none)
         assert_eq!(
-            packaged_environment(&etc.join("lab/config.toml"), &etc, &units).map(|e| e.files),
+            packaged_environment(&etc.join("lab/config.toml"), None, &etc, &units).map(|e| e.files),
             Some(vec![etc.join("lab/environment")])
         );
         assert_eq!(
-            packaged_environment(&dir.path().join("staging/config.toml"), &etc, &units),
+            packaged_environment(&dir.path().join("staging/config.toml"), None, &etc, &units),
             None
         );
     }
