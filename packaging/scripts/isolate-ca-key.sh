@@ -2082,8 +2082,11 @@ restart_running() {
                 rr_needs=corevpn-server
             fi
             if ! rc_running "${rr_needs}"; then
-                warn "${rr_web} was running and is stopped now: ${rr_needs}, which it" \
-                     "needs, could not be restarted; start it once that server runs"
+                # (the main server's failed restart said so, for its web UIs)
+                if [ "${rr_needs}" != corevpn-server ] || [ -z "${main_failed}" ]; then
+                    warn "${rr_web} was running and is stopped now: ${rr_needs}, which" \
+                         "it needs, could not be restarted; start it once that server runs"
+                fi
             elif ! rc-service "${rr_web}" start >/dev/null 2>&1 9>&-; then
                 warn "${rr_web} was running and is stopped now, and does not start:" \
                      "run \`rc-service ${rr_web} start\` to see why"
@@ -2092,12 +2095,33 @@ restart_running() {
     fi
     # (a web UI the run before left stopped for this: started now, once;
     # but with the main server's restart failed, leaving it stopped (never
-    # one only refused), the web UI, bound to it, stays stopped: starting
-    # it would start that server again, warned of once)
+    # one only refused), a web UI that needs it stays stopped: starting it
+    # would start that server again; a copy with its own instance is
+    # started as usual)
     if [ -n "${main_failed:-}" ] && [ -f "${WEB_PAUSED_MARK}" ]; then
+        rp_kind="$(cat "${WEB_PAUSED_MARK}" 2>/dev/null)"
         rm -f "${WEB_PAUSED_MARK}"
-        warn "the web UI, stopped for the upgrade, stays stopped with the main" \
-             "server (corevpn-server, above): start it once that one runs"
+        case "${rp_kind}" in
+            openrc*)
+                rp_keep=""
+                for rp_svc in ${rp_kind#openrc}; do
+                    if [ "${rp_svc}" != corevpn-web ] \
+                        && [ -e "/etc/init.d/corevpn-server${rp_svc#corevpn-web}" ]; then
+                        rp_keep="${rp_keep} ${rp_svc}"
+                    fi
+                done
+                # (the stopped main web UI: said with the main server's
+                # failed restart, above)
+                if [ -n "${rp_keep}" ] \
+                    && printf 'openrc%s\n' "${rp_keep}" > "${WEB_PAUSED_MARK}" 2>/dev/null; then
+                    start_paused_web
+                fi
+                ;;
+            *)
+                warn "the web UI, stopped for the upgrade, stays stopped with the main" \
+                     "server (corevpn-server, above): start it once that one runs"
+                ;;
+        esac
     else
         start_paused_web
     fi

@@ -176,11 +176,12 @@ impl RevocationList {
                 Err(e) => {
                     // (a lock file that kept changing, e.g. a stale one
                     // cleared, is no holder: said as it is, no window)
-                    if Self::held_by_another(&e) && !e.to_string().contains(KEPT_CHANGING) {
+                    let changing = e.to_string().contains(KEPT_CHANGING);
+                    if Self::held_by_another(&e) {
                         // (only a full wait timed out on a holder opens the
                         // window, never one ended by the cap, whose last try
                         // was a moment's)
-                        if !capped {
+                        if !capped && !changing {
                             held_since()
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -197,10 +198,15 @@ impl RevocationList {
                         } else {
                             format!("waited {timeout:?}")
                         };
+                        let what = if changing {
+                            format!("{KEPT_CHANGING} each time it was tried")
+                        } else {
+                            "is locked by another process".to_string()
+                        };
                         return Err(ConfigError::IoError(std::io::Error::new(
                             std::io::ErrorKind::WouldBlock,
                             format!(
-                                "{} is locked by another process ({waited})",
+                                "{} {what} ({waited})",
                                 path.with_extension("json.lock").display()
                             ),
                         )));
