@@ -27,6 +27,11 @@ pub fn is_valid_client_name(name: &str) -> bool {
 /// How long to wait for another process holding the list's lock
 const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The least time a use waits to be let in by this process's others (see
+/// `lock_in_tries`): only a bound against a stall, never one a short wait
+/// (whose time counts once it is let in) or a busy moment reaches
+const MIN_QUEUE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// A revoked client
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokedClient {
@@ -472,7 +477,7 @@ impl RevocationList {
     /// process for the process-wide lock, before or between tries; yet
     /// never past three times `wait` in all, however long the queue. Nor is
     /// the process-wide lock waited for past `queue_limit` (at least three
-    /// times `wait`) from the start: a use of the list stalled under it
+    /// times `wait`, and [`MIN_QUEUE_LIMIT`]) from the start: a use of the list stalled under it
     /// (e.g. a read on a hung mount) never hangs every other for good.
     /// Returns the process-wide lock, held from the last try on (none when
     /// it was never had), what that try gave (a holder or a lock file that
@@ -490,7 +495,7 @@ impl RevocationList {
         let mut left = wait;
         let started = std::time::Instant::now();
         let overall = started + wait * 3;
-        let queue_deadline = started + queue_limit.max(wait * 3);
+        let queue_deadline = started + queue_limit.max(wait * 3).max(MIN_QUEUE_LIMIT);
         let mut capped = false;
         // (a holder an earlier try met, and whether its lock kept changing)
         let mut met_holder: Option<bool> = None;
@@ -1488,7 +1493,7 @@ mod tests {
             assert!(!RevocationList::held_by_another(&e), "{e}");
             assert!(!RevocationList::expected_lock_failure(&e), "{e}");
             assert!(e.to_string().contains("busy with its other uses"), "{e}");
-            assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+            assert!(took < MIN_QUEUE_LIMIT * 2, "{took:?}");
         }
         // (no holder met: no window noted)
         assert!(
@@ -1497,6 +1502,29 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains(&list_key(&path))
         );
+    }
+
+    #[test]
+    fn a_short_wait_is_never_given_up_for_a_busy_moment_here() {
+        let _serial = timing_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        // (this process busy for a second, far past three times the wait,
+        // yet well within the least queue bound)
+        let (ready, go) = std::sync::mpsc::channel();
+        let busy = std::thread::spawn(move || {
+            let in_process = in_process_lock();
+            ready.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            drop(in_process);
+        });
+        go.recv().unwrap();
+        let revoked =
+            RevocationList::update_within(&path, std::time::Duration::from_millis(100), |list| {
+                list.revoke("alice")
+            });
+        busy.join().unwrap();
+        assert!(revoked.is_ok(), "{:?}", revoked.err());
     }
 
     #[test]
