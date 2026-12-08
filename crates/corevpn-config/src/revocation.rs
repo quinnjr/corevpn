@@ -229,8 +229,10 @@ impl RevocationList {
         match &taken {
             Err(e) if Self::held_by_another(e) => {
                 held.insert(path.to_path_buf());
-                // (a holder stuck since: never told as a brief wait)
-                if recently_held {
+                // (a holder stuck since: never told as a brief wait; a lock
+                // file that kept changing, e.g. a stale one cleared, said as
+                // it is)
+                if recently_held && !e.to_string().contains(KEPT_CHANGING) {
                     return Err(ConfigError::IoError(std::io::Error::new(
                         std::io::ErrorKind::WouldBlock,
                         format!(
@@ -277,7 +279,7 @@ impl RevocationList {
                     return Err(ConfigError::IoError(std::io::Error::new(
                         std::io::ErrorKind::WouldBlock,
                         format!(
-                            "{} kept changing while it was opened (waited {:?})",
+                            "{} {KEPT_CHANGING} while it was opened (waited {:?})",
                             path.with_extension("json.lock").display(),
                             timeout
                         ),
@@ -303,7 +305,7 @@ impl RevocationList {
                         return Err(ConfigError::IoError(std::io::Error::new(
                             std::io::ErrorKind::WouldBlock,
                             format!(
-                                "{} kept changing while it was locked (waited {:?})",
+                                "{} {KEPT_CHANGING} while it was locked (waited {:?})",
                                 path.with_extension("json.lock").display(),
                                 timeout
                             ),
@@ -700,6 +702,10 @@ fn is_quota(code: i32) -> bool {
         false
     }
 }
+
+/// What a lock file's error says when it kept changing as it was opened or
+/// locked (contention, e.g. a stale lock cleared), never a holder
+const KEPT_CHANGING: &str = "kept changing";
 
 /// The lists whose lock a full wait timed out on, another process holding
 /// it, and that has not been taken since (see [`RevocationList::with_lock`])

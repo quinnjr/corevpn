@@ -1306,13 +1306,14 @@ fn ca_key_environment(server: &ServiceEnvironment) -> ServiceEnvironment {
     env
 }
 
-/// Setup's next step for a client config: issued first, then saved to a
-/// new file this user owns, private (never one root owns in the current
-/// directory, never an existing one written over, e.g. another user's,
-/// and none left empty when issuing fails)
-const CLIENT_STEP: &str = "cfg=\"$(sudo corevpn-server client -u user@example.com --output \
-                           /dev/stdout)\" && (umask 077; set -C; printf '%s\\n' \"$cfg\" > \
-                           user.ovpn)";
+/// Setup's next step for a client config: saved to a new file this user
+/// owns, private (never one root owns in the current directory), once
+/// issued; never issued over an existing file (e.g. another user's), none
+/// left empty when issuing fails, and the config never left in the
+/// admin's shell (all in one subshell)
+const CLIENT_STEP: &str = "(umask 077; set -C; [ ! -e user.ovpn ] && cfg=\"$(sudo corevpn-server \
+                           client -u user@example.com --output /dev/stdout)\" && printf '%s\\n' \
+                           \"$cfg\" > user.ovpn)";
 
 /// What setup says before the commands that start the services through an
 /// init system (`init`): the web UI refuses to start without its admin
@@ -3568,10 +3569,13 @@ mod tests {
         }
         // (a client config: saved only once issued, private, never over
         // an existing file)
+        let refuse = CLIENT_STEP.find("[ ! -e user.ovpn ]").unwrap();
         let issue = CLIENT_STEP.find("sudo corevpn-server client").unwrap();
         let save = CLIENT_STEP.find("> user.ovpn").unwrap();
-        assert!(issue < save && CLIENT_STEP.contains("&&"), "{CLIENT_STEP}");
+        assert!(refuse < issue && issue < save, "{CLIENT_STEP}");
         assert!(CLIENT_STEP.contains("set -C") && CLIENT_STEP.contains("umask 077"));
+        // (one subshell: the config never left in the admin's shell)
+        assert!(CLIENT_STEP.starts_with('(') && CLIENT_STEP.ends_with(')'));
         let openrc = start_steps(false, true).concat();
         assert!(openrc.contains("rc-update add corevpn-web"), "{openrc}");
         assert!(openrc.contains("rc-service corevpn-web start"), "{openrc}");
