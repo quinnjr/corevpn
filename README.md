@@ -80,7 +80,10 @@ Requirements and migration:
 
 ## Quick Start
 
-### Docker (Fastest)
+### Docker Compose
+
+Builds the image from this checkout (a Rust release build: the first run
+takes a while).
 
 ```bash
 git clone https://github.com/quinnjr/corevpn.git && cd corevpn/deploy
@@ -91,8 +94,9 @@ docker compose run --rm corevpn-setup
 
 # The VPN server, and the web UI that issues client configs: the server
 # never gets the admin password or the CA key
-export COREVPN_ADMIN_PASSWORD="$(openssl rand -base64 32)"
-echo "Web UI password: ${COREVPN_ADMIN_PASSWORD}"
+# (kept in .env, private, which Compose reads on every later run)
+(umask 077; printf 'COREVPN_ADMIN_PASSWORD=%s\n' "$(openssl rand -base64 32)" > .env)
+cat .env
 docker compose up -d
 ```
 

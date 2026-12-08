@@ -56,8 +56,11 @@ depend() {
 # `;`, `&`, `|`, redirection or backquote outside quotes, a quote or `$(`
 # left open at its end, `readonly` naming VAR, or VAR other than set or
 # read), and VAR's own value where the shell would expand it (`$`, a
-# backquote, `~`). Another variable's value may expand (e.g. the admin
-# password's `$(openssl ...)`): it cannot set VAR
+# backquote, a leading `~`), or VAR not the first assignment on its line,
+# or carried over lines. Another variable's value may expand (e.g. the
+# admin password's `$(openssl ...)`): it cannot set VAR; but a quote inside
+# a `$(...)` inside double quotes is read as closing the outer one, as the
+# upgrade helper reads it, so such a line may make the file unclear
 env_read() {
     if [ ! -f "$1" ]; then
         return 0
@@ -139,7 +142,10 @@ env_read() {
                     continue
                 }
                 if (c ~ /[;&|()<>`]/) { return "UNCLEAR" }
-                if (c == "$" || c == "~") { pl = 0 }
+                if (c == "$") { pl = 0 }
+                # (`~` only where the shell expands it: starting the value,
+                # or after a `:`)
+                if (c == "~" && (dec ~ /^[A-Za-z_][A-Za-z0-9_]*=$/ || dec ~ /:$/)) { pl = 0 }
                 inw = 1
                 w = w c
                 dec = dec c
@@ -163,7 +169,8 @@ env_read() {
         BEGIN { var = ENVIRON["VAR"] }
         { sub(/\r$/, "") }
         {
-            logical = (pending == "") ? $0 : pending "\n" $0
+            multi = (pending != "")
+            logical = multi ? pending "\n" $0 : $0
             r = scan(logical)
             if (r == "OPEN") { pending = logical; next }
             pending = ""
@@ -187,6 +194,9 @@ env_read() {
                 }
                 if (name == var && words[1] == "readonly") { unclear = 1; break }
                 if (words[k] ~ ("^" var "=")) {
+                    # (only as the assignment opening its line, on one line,
+                    # as setup and the upgrade helper read it)
+                    if (k != st || multi) { unclear = 1; break }
                     if (plains[k]) {
                         last = "OK" substr(vals[k], index(vals[k], "=") + 1)
                     } else {
