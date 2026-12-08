@@ -65,7 +65,7 @@ fn shown_key_note(locations: &PkiLocations, kubernetes: bool) -> Option<&str> {
 /// Whether `key` is the revocation list `list` or its lock file
 fn key_is_list(key: &Path, list: &Path) -> bool {
     // (named as RevocationList names it)
-    let lock = list.with_extension("json.lock");
+    let lock = corevpn_config::RevocationList::lock_path_of(list);
     corevpn_config::server::same_place(key, list) || corevpn_config::server::same_place(key, &lock)
 }
 
@@ -172,7 +172,7 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
         }
         lists.extend(ServerConfig::revocation_list_of(config).map_err(anyhow::Error::msg)?);
         for list in lists {
-            if is_key(&list) || is_key(&list.with_extension("json.lock")) {
+            if is_key(&list) || is_key(&corevpn_config::RevocationList::lock_path_of(&list)) {
                 anyhow::bail!(
                     "The CA key cannot be {}, which is {}'s revocation list (or its \
                      lock) {}: set COREVPN_CA_KEY (or security.ca_key) to another place",

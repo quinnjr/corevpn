@@ -45,14 +45,14 @@ pub struct RevocationList {
 }
 
 impl RevocationList {
-    /// The lock file of the list at `path`: its whole name and `.lock`
-    /// (`revoked-clients.json.lock`), so lists named alike but for their
-    /// extension never share one, and the upgrade helper finds it beside
-    /// its list
+    /// The lock file of the list at `path`: its extension replaced with
+    /// `json.lock` (`revoked-clients.json.lock`), the name every release has
+    /// locked, so older writers sharing a list lock the same file (lists
+    /// named alike but for their extension share one: their writes then
+    /// only wait for each other). Setup and the upgrade helper name it so
+    /// too.
     pub fn lock_path_of(path: &Path) -> std::path::PathBuf {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(".lock");
-        std::path::PathBuf::from(name)
+        path.with_extension("json.lock")
     }
 
     /// Load the list; a missing or empty file is an empty list. Read
@@ -899,22 +899,21 @@ fn lock_takes_dir_owner(lock: (u32, u32), dir: (u32, u32), dir_mode: u32) -> boo
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_lists_lock_is_its_whole_name_and_lock() {
+    fn a_lists_lock_is_named_as_every_release_names_it() {
         use super::RevocationList;
         use std::path::Path;
-        assert_eq!(
-            RevocationList::lock_path_of(Path::new("/x/revoked-clients.json")),
-            Path::new("/x/revoked-clients.json.lock")
-        );
-        // (never sharing one with a list named alike but its extension)
-        assert_eq!(
-            RevocationList::lock_path_of(Path::new("/x/clients.list")),
-            Path::new("/x/clients.list.lock")
-        );
-        assert_ne!(
-            RevocationList::lock_path_of(Path::new("/x/clients.list")),
-            RevocationList::lock_path_of(Path::new("/x/clients.json"))
-        );
+        // (the name older writers lock too, and the upgrade helper's)
+        for (list, lock) in [
+            ("/x/revoked-clients.json", "/x/revoked-clients.json.lock"),
+            ("/x/clients.list", "/x/clients.json.lock"),
+            ("/x/revoked", "/x/revoked.json.lock"),
+            ("/x/.hidden", "/x/.hidden.json.lock"),
+        ] {
+            assert_eq!(
+                RevocationList::lock_path_of(Path::new(list)),
+                Path::new(lock)
+            );
+        }
     }
 
     #[cfg(unix)]

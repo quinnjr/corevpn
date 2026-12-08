@@ -1412,9 +1412,13 @@ clear_stale_rev_files() {
     # starting meanwhile then waits for it, never has its change copied
     # over)
     # (every list there, whatever its name, as COREVPN_REVOCATION_LIST may
-    # name any: the web UI may write only there; a lock is the list's whole
-    # name and .lock; a write's temporary file, never)
-    for rev_file in "${REV_ROOT}"/* "${REV_ROOT}"/*/*; do
+    # name any: the web UI may write only there; a write's temporary file,
+    # never. A list's lock is its name with its extension replaced by
+    # json.lock, as the server names it; a file so named is taken as a lock,
+    # but copied over itself as a list is, never removed, so a list named
+    # like one keeps its entries)
+    for rev_file in "${REV_ROOT}"/* "${REV_ROOT}"/.[!.]* "${REV_ROOT}"/*/* \
+        "${REV_ROOT}"/*/.[!.]*; do
         case "${rev_file}" in
             *.tmp | *.corevpn-tmp) continue ;;
         esac
@@ -1427,9 +1431,17 @@ clear_stale_rev_files() {
                  "lock: give it to ${WEB_USER} yourself (a lock may simply be removed)"
             continue
         fi
+        rev_base="${rev_file##*/}"
         case "${rev_file}" in
-            *.lock) rev_lock="${rev_file}" ;;
-            *) rev_lock="${rev_file}.lock" ;;
+            *.json.lock) rev_lock="${rev_file}" ;;
+            *)
+                # (the extension: after the last dot, but a leading dot
+                # alone starts no extension, as for the server)
+                case "${rev_base}" in
+                    ?*.*) rev_lock="${rev_file%.*}.json.lock" ;;
+                    *) rev_lock="${rev_file}.json.lock" ;;
+                esac
+                ;;
         esac
         as_user "${WEB_USER}" '
             # (a lock only as a regular file, never through a link or at a
@@ -1452,11 +1464,8 @@ clear_stale_rev_files() {
                 exit 1
             fi
             flock -n 8 || exit 1
-            case "$0" in
-                *.lock) rm -f -- "$0" ;;
-                *) umask 022; t="$0.corevpn-tmp"; rm -f -- "$t" \
-                    && cp -- "$0" "$t" && mv -f -- "$t" "$0" ;;
-            esac' "${rev_file}" "${rev_lock}" \
+            umask 022; t="$0.corevpn-tmp"; rm -f -- "$t" \
+                && cp -- "$0" "$t" && mv -f -- "$t" "$0"' "${rev_file}" "${rev_lock}" \
             || warn "${rev_file} is not ${WEB_USER}'s, and could not be made so now" \
                     "(its lock is held, or unreadable): give it to ${WEB_USER} yourself"
     done
