@@ -862,7 +862,7 @@ set_env() {
             done
             IFS="${old_ifs}"
             set +f
-            end_critical
+            # (warned before a signal deferred meanwhile ends the run)
             if [ -n "${unrestored}" ]; then
                 warn "could not rename over ${w}, nor put back ${unrestored_shown}: they name" \
                      "$2 for $1; their originals are beside them, as .corevpn-orig:" \
@@ -870,6 +870,7 @@ set_env() {
             else
                 warn "could not rename over ${w} (all left as they were)"
             fi
+            end_critical
             return 1
         fi
         done_renames="${done_renames}${w}${nl}"
@@ -2054,8 +2055,17 @@ restart_running() {
             fi
         done
     fi
-    # (a web UI the run before left stopped for this: started now, once)
-    start_paused_web
+    # (a web UI the run before left stopped for this: started now, once;
+    # but with the main server's restart refused or failed, the web UI,
+    # bound to it, stays stopped: starting it would start that server
+    # again, warned of once)
+    if [ -n "${main_failed:-}" ] && [ -f "${WEB_PAUSED_MARK}" ]; then
+        rm -f "${WEB_PAUSED_MARK}"
+        warn "the web UI, stopped for the upgrade, stays stopped with" \
+             "corevpn-server.service (above): start it once that one runs"
+    else
+        start_paused_web
+    fi
 }
 
 # web_can_use PATH key|list: warns unless the web UI's user, which issues

@@ -145,11 +145,14 @@ impl RevocationList {
         // (yet never past three times `timeout` in all, however long the
         // queue: the request or command gives up in the end)
         let mut left = timeout;
-        let overall = std::time::Instant::now() + timeout * 3;
+        let started = std::time::Instant::now();
+        let overall = started + timeout * 3;
+        let mut capped = false;
         loop {
             let in_process = in_process_lock();
             if std::time::Instant::now() >= overall {
                 left = std::time::Duration::ZERO;
+                capped = true;
             }
             let tried = std::time::Instant::now();
             match Self::lock_within(path, std::time::Duration::from_millis(50).min(left)) {
@@ -176,13 +179,22 @@ impl RevocationList {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .insert(path.to_path_buf());
-                        // (the whole wait named, never the last short try's)
+                        // (the whole wait named, never the last short try's;
+                        // or, past the cap, the time given up after)
+                        let waited = if capped {
+                            format!(
+                                "gave up after {:?} in all, queued behind this \
+                                 process's other uses of the list",
+                                started.elapsed()
+                            )
+                        } else {
+                            format!("waited {timeout:?}")
+                        };
                         return Err(ConfigError::IoError(std::io::Error::new(
                             std::io::ErrorKind::WouldBlock,
                             format!(
-                                "{} is locked by another process (waited {:?})",
-                                path.with_extension("json.lock").display(),
-                                timeout
+                                "{} is locked by another process ({waited})",
+                                path.with_extension("json.lock").display()
                             ),
                         )));
                     }
@@ -1001,9 +1013,9 @@ mod tests {
         let _serial = timing_serial();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("revoked-clients.json");
-        // (this process's lock held past three times the revoke's 200ms,
-        // the list's lock 100ms more: let in only then, the revoke tries
-        // once and gives up, never waiting its 200ms again for the lock)
+        // (this process's lock held past three times the revoke's 400ms,
+        // the list's lock 300ms more: let in only then, the revoke tries
+        // once and gives up, never waiting its 400ms again for the lock)
         let (ready, go) = std::sync::mpsc::channel();
         let holder = {
             let path = path.clone();
@@ -1011,19 +1023,20 @@ mod tests {
                 let file = RevocationList::lock(&path).unwrap();
                 let in_process = in_process_lock();
                 ready.send(()).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(700));
+                std::thread::sleep(std::time::Duration::from_millis(1300));
                 drop(in_process);
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(300));
                 drop(file);
             })
         };
         go.recv().unwrap();
         let revoked =
-            RevocationList::update_within(&path, std::time::Duration::from_millis(200), |list| {
+            RevocationList::update_within(&path, std::time::Duration::from_millis(400), |list| {
                 list.revoke("alice")
             });
         holder.join().unwrap();
-        assert!(revoked.is_err(), "waited past three times its timeout");
+        let e = revoked.expect_err("waited past three times its timeout");
+        assert!(e.to_string().contains("gave up after"), "{e}");
     }
 
     #[test]
@@ -1079,12 +1092,14 @@ mod tests {
         // (long after, the lock still held: still only a short retry,
         // never a full wait again)
         std::thread::sleep(std::time::Duration::from_millis(250));
-        let short = std::time::Duration::from_millis(200);
+        // (wide margins: other tests in this binary, e.g. issuing ones, take
+        // the process-wide lock too)
+        let short = std::time::Duration::from_secs(1);
         let read = |list: &RevocationList| Ok(list.current_generation("alice"));
         let later = std::time::Instant::now();
         assert!(RevocationList::with_lock_within(&path, short, read).is_err());
         assert!(
-            later.elapsed() < std::time::Duration::from_millis(150),
+            later.elapsed() < std::time::Duration::from_millis(600),
             "waited in full again while still held"
         );
         // (a revoke waits the whole time, never failing fast, and issuing
@@ -1117,7 +1132,7 @@ mod tests {
         let fresh = std::time::Instant::now();
         assert!(RevocationList::with_lock_within(&path, short, read).is_err());
         assert!(
-            fresh.elapsed() >= std::time::Duration::from_millis(150),
+            fresh.elapsed() >= std::time::Duration::from_millis(900),
             "no full wait after the lock was taken"
         );
     }
