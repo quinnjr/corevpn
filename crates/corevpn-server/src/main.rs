@@ -676,6 +676,9 @@ async fn run_doctor(
         }
 
         // Check certificates
+        // (one to issue from: only then is the CA key checked against it, never
+        // blamed for the certificate's own problem)
+        let mut ca_cert_usable = false;
         print!("Checking CA certificate... ");
         // (checked as the web UI checks it at start: one it cannot issue
         // from, e.g. an intermediate CA's, is an issue, not "found")
@@ -701,7 +704,10 @@ async fn run_doctor(
             // loop: its own error said, never "not found" and setup advised
             // over it)
             match ca_certificate_problem(&config.ca_cert_path(), &config.ca_key_path()) {
-                None => println!("{} Found", CHECK),
+                None => {
+                    println!("{} Found", CHECK);
+                    ca_cert_usable = true;
+                }
                 Some(problem) => {
                     println!("{} {}", CROSS, problem);
                     issues.push(problem);
@@ -749,7 +755,10 @@ async fn run_doctor(
                 config.ca_key_path().display()
             ),
             // (as issuing loads it: one that is not the certificate's, e.g.
-            // restored from another backup, is an issue)
+            // restored from another backup, is an issue; checked only beside
+            // a certificate to issue from, whose own problems are said above;
+            // the key read and parsed as `client` reads it to issue)
+            Ok(_) if !ca_cert_usable => println!("{} Found", CHECK),
             Ok(_) => {
                 match corevpn_config::generator::read_regular_file(&config.ca_cert_path(), 1 << 20)
                     .ok()
@@ -1112,9 +1121,25 @@ mod tests {
             "{issues:?}"
         );
         std::fs::write(config.ca_key_path(), other.private_key_pem()).unwrap();
-        let issues = doctor_with(config, None, true);
+        let issues = doctor_with(config.clone(), None, true);
         assert!(
             issues.iter().any(|i| i.contains("cannot issue")),
+            "{issues:?}"
+        );
+        // (a certificate not to issue from, its own key beside it: said of
+        // the certificate alone, the key never blamed)
+        let relabelled = ca
+            .certificate_pem()
+            .replace("CERTIFICATE-----", "TRUSTED CERTIFICATE-----");
+        std::fs::write(config.ca_cert_path(), relabelled).unwrap();
+        std::fs::write(config.ca_key_path(), ca.private_key_pem()).unwrap();
+        let issues = doctor_with(config, None, true);
+        assert!(
+            !issues.iter().any(|i| i.contains("cannot issue with")),
+            "{issues:?}"
+        );
+        assert!(
+            issues.iter().any(|i| i.contains("CA certificate")),
             "{issues:?}"
         );
     }

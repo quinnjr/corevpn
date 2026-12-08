@@ -522,7 +522,7 @@ enum Init {
 
 /// Where the services running a config get their environment, as their
 /// init system gives it
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct ServiceEnvironment {
     /// Environment files, in the order read
     files: Vec<PathBuf>,
@@ -847,16 +847,14 @@ fn openrc_service_environment(
             if let Some(e) = web_unclear {
                 return Err(e);
             }
-            // (the web UI's script never reads the server's conf.d: where
-            // its own names another config, the environment file beside
-            // this one alone, never a value no web UI uses)
-            let files = if role == Role::Web {
-                vec![beside(main_runs)]
-            } else {
-                vec![beside(main_runs), server_confd]
-            };
+            // (the web UI's conf.d names another config: no web UI runs
+            // this one, so none is compared with the server's, nor its
+            // CA key taken from the server's conf.d, see roles_value)
+            if role == Role::Web {
+                return Ok(None);
+            }
             return Ok(Some(ServiceEnvironment {
-                files,
+                files: vec![beside(main_runs), server_confd],
                 init: Init::OpenRc,
                 settings: Vec::new(),
             }));
@@ -1150,23 +1148,108 @@ pub(crate) fn web_ui_runs(config_path: &Path) -> bool {
     };
     let etc = Path::new("/etc/corevpn");
     if Path::new("/run/systemd/system").is_dir() {
-        return systemd_unit_of(&config_path, etc, Role::Web)
-            .filter(|unit| unit == "corevpn-web.service")
-            .and_then(|unit| systemd_unit_environment(&unit))
-            .is_some();
+        let show = |unit: &str, property: &str| {
+            std::process::Command::new("systemctl")
+                .args(["show", "-p", property, "--value", unit])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        return systemd_web_runs(&config_path, etc, &show);
     }
-    if Path::new("/run/openrc").is_dir() && Path::new("/etc/init.d/corevpn-web").exists() {
-        let confd = Path::new("/etc/conf.d");
-        return openrc_service_environment(
+    if Path::new("/run/openrc").is_dir() {
+        return openrc_web_runs(
             &config_path,
-            Role::Web,
             etc,
-            confd,
+            Path::new("/etc/conf.d"),
             Path::new("/etc/init.d"),
+            Path::new("/etc/runlevels"),
+            Path::new("/run/openrc/started"),
+        );
+    }
+    false
+}
+
+/// [`web_ui_runs`] under systemd: the web UI's unit loaded and enabled or
+/// running (one installed but neither, e.g. Debian's, not enabled by the
+/// package, runs nothing), `show` giving a unit's property
+fn systemd_web_runs(
+    config_path: &Path,
+    etc: &Path,
+    show: &dyn Fn(&str, &str) -> Option<String>,
+) -> bool {
+    // (only the main config has a web UI unit: an instance's is its
+    // server's own)
+    let Some(unit) =
+        systemd_unit_of(config_path, etc, Role::Web).filter(|unit| unit == "corevpn-web.service")
+    else {
+        return false;
+    };
+    if show(&unit, "LoadState").as_deref() != Some("loaded") {
+        return false;
+    }
+    let enabled = show(&unit, "UnitFileState").is_some_and(|s| {
+        matches!(
+            s.as_str(),
+            "enabled" | "enabled-runtime" | "linked" | "linked-runtime" | "alias"
         )
-        .ok()
-        .flatten()
-        .is_some_and(|env| env.files.iter().any(|f| f == &confd.join("corevpn-web")));
+    });
+    let active = show(&unit, "ActiveState")
+        .is_some_and(|s| matches!(s.as_str(), "active" | "activating" | "reloading"));
+    enabled || active
+}
+
+/// [`web_ui_runs`] under OpenRC: a corevpn-web script, or a copy of it
+/// (`corevpn-web.NAME`), in a runlevel or started, whose conf.d names the
+/// config (a copy's own conf.d over the one OpenRC also loads for it, the
+/// main one's, as its script reads them); one that cannot be told is not
+/// taken to run it
+fn openrc_web_runs(
+    config_path: &Path,
+    etc: &Path,
+    confd: &Path,
+    initd: &Path,
+    runlevels: &Path,
+    started: &Path,
+) -> bool {
+    use corevpn_config::server::same_place;
+    let named = |file: &Path| {
+        corevpn_config::server::env_file_value_as(file, "COREVPN_CONFIG", true)
+            .map(|v| v.map(|v| Path::new("/").join(v)))
+    };
+    let scripts = std::fs::read_dir(initd).into_iter().flatten().flatten();
+    for script in scripts {
+        let name = script.file_name().to_string_lossy().into_owned();
+        if name != "corevpn-web" && !name.starts_with("corevpn-web.") {
+            continue;
+        }
+        let wanted = started.join(&name).exists()
+            || std::fs::read_dir(runlevels)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|level| level.path().join(&name).exists());
+        if !wanted {
+            continue;
+        }
+        let own = match named(&confd.join(&name)) {
+            Ok(own) => own,
+            Err(_) => continue,
+        };
+        let runs = match own {
+            Some(runs) => runs,
+            None if name == "corevpn-web" => etc.join("config.toml"),
+            None => match named(&confd.join("corevpn-web")) {
+                Ok(runs) => runs.unwrap_or_else(|| etc.join("config.toml")),
+                Err(_) => continue,
+            },
+        };
+        if same_place(&runs, config_path) {
+            return true;
+        }
     }
     false
 }
@@ -1203,7 +1286,17 @@ fn roles_value(
         None => Ok(ServiceValue::Unknown),
     };
     if var == "COREVPN_CA_KEY" {
-        return value(web.or(server));
+        // (no web UI's: under OpenRC the environment file beside the config
+        // alone, never the server's conf.d, which no web UI reads)
+        let shared = match (web, server) {
+            (None, Some(server)) if server.init == Init::OpenRc => Some(ServiceEnvironment {
+                files: server.files.iter().take(1).cloned().collect(),
+                init: server.init,
+                settings: server.settings.clone(),
+            }),
+            _ => None,
+        };
+        return value(web.or(shared.as_ref()).or(server));
     }
     let theirs = value(server.or(web))?;
     if let (Some(_), Some(_)) = (server, web) {
@@ -3103,8 +3196,8 @@ mod tests {
                 .map(|e| e.files),
             Some(vec![etc.join("environment"), confd.join("corevpn-web")])
         );
-        // (the web UI's conf.d naming another config: never the server's
-        // conf.d, which its script never reads)
+        // (the web UI's conf.d naming another config: no web UI's
+        // environment for this one, never compared with the server's)
         std::fs::write(
             confd.join("corevpn-web"),
             "COREVPN_CONFIG=/elsewhere/web.toml\n",
@@ -3114,7 +3207,7 @@ mod tests {
             openrc_service_environment(&cm.join("config.toml"), Role::Web, &etc, &confd, &initd)
                 .unwrap()
                 .map(|e| e.files),
-            Some(vec![etc.join("environment")])
+            None
         );
         std::fs::remove_file(confd.join("corevpn-web")).unwrap();
         // (an instance's, either role: its environment file alone)
@@ -3258,5 +3351,105 @@ mod tests {
             env.value("COREVPN_REVOCATION_LIST").unwrap(),
             ServiceValue::Unset
         );
+    }
+
+    #[test]
+    fn a_ca_key_no_web_ui_reads_is_never_taken_from_the_servers_confd() {
+        let dir = tempfile::tempdir().unwrap();
+        let environment = dir.path().join("environment");
+        let confd = dir.path().join("corevpn-server");
+        std::fs::write(&environment, "").unwrap();
+        std::fs::write(
+            &confd,
+            "COREVPN_CA_KEY=/srv/old/ca.key\nCOREVPN_REVOCATION_LIST=/srv/r.json\n",
+        )
+        .unwrap();
+        let server = ServiceEnvironment {
+            files: vec![environment, confd],
+            init: Init::OpenRc,
+            settings: Vec::new(),
+        };
+        let set = |v: ServiceValue| match v {
+            ServiceValue::Set { value, .. } => Some(value),
+            _ => None,
+        };
+        assert_eq!(
+            set(roles_value(Some(&server), None, "COREVPN_CA_KEY").unwrap()),
+            None
+        );
+        // (the server's own, the revocation list, still read there)
+        assert_eq!(
+            set(roles_value(Some(&server), None, "COREVPN_REVOCATION_LIST").unwrap()).as_deref(),
+            Some("/srv/r.json")
+        );
+    }
+
+    #[test]
+    fn a_web_ui_runs_only_where_enabled_or_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("etc");
+        std::fs::create_dir(&etc).unwrap();
+        let main = etc.join("config.toml");
+        let show = |state: &'static str, active: &'static str| {
+            move |_: &str, property: &str| match property {
+                "LoadState" => Some("loaded".to_string()),
+                "UnitFileState" => Some(state.to_string()),
+                "ActiveState" => Some(active.to_string()),
+                _ => None,
+            }
+        };
+        assert!(!systemd_web_runs(
+            &main,
+            &etc,
+            &show("disabled", "inactive")
+        ));
+        assert!(systemd_web_runs(&main, &etc, &show("enabled", "inactive")));
+        assert!(systemd_web_runs(&main, &etc, &show("disabled", "active")));
+        assert!(!systemd_web_runs(
+            &etc.join("site2/config.toml"),
+            &etc,
+            &show("enabled", "active")
+        ));
+        // (OpenRC: in a runlevel or started, copies too, by their conf.d)
+        let confd = dir.path().join("conf.d");
+        let initd = dir.path().join("init.d");
+        let levels = dir.path().join("runlevels");
+        let started = dir.path().join("started");
+        for d in [&confd, &initd, &levels.join("default"), &started] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let runs = |config: &Path| openrc_web_runs(config, &etc, &confd, &initd, &levels, &started);
+        std::fs::write(initd.join("corevpn-web"), "").unwrap();
+        assert!(!runs(&main));
+        std::fs::write(levels.join("default/corevpn-web"), "").unwrap();
+        assert!(runs(&main));
+        let site2 = etc.join("site2/config.toml");
+        assert!(!runs(&site2));
+        std::fs::write(initd.join("corevpn-web.site2"), "").unwrap();
+        std::fs::write(
+            confd.join("corevpn-web.site2"),
+            format!("COREVPN_CONFIG={}\n", site2.display()),
+        )
+        .unwrap();
+        assert!(!runs(&site2));
+        std::fs::write(started.join("corevpn-web.site2"), "").unwrap();
+        assert!(runs(&site2));
+        // (a copy without its own conf.d: the main one's, which OpenRC
+        // loads for it too)
+        std::fs::remove_file(confd.join("corevpn-web.site2")).unwrap();
+        assert!(!runs(&site2));
+        std::fs::write(
+            confd.join("corevpn-web"),
+            format!("COREVPN_CONFIG={}\n", site2.display()),
+        )
+        .unwrap();
+        assert!(runs(&site2));
+        // (the main one's conf.d naming another config: not this one)
+        std::fs::write(
+            confd.join("corevpn-web"),
+            "COREVPN_CONFIG=/elsewhere.toml\n",
+        )
+        .unwrap();
+        assert!(!runs(&main));
     }
 }

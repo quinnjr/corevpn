@@ -106,8 +106,11 @@ impl CaSigningKey {
     /// Parse a PEM private key, trying ML-DSA first
     pub fn from_pem(key_pem: &str) -> Result<Self> {
         let block = pem::parse(key_pem).map_err(|e| CryptoError::InvalidPem(e.to_string()))?;
-        let ml_dsa_error = if block.tag() == "PRIVATE KEY" {
-            match MlDsaSigningKey::from_pkcs8_der(block.contents()) {
+        // (the decoded key wiped when done with)
+        let private_key = block.tag() == "PRIVATE KEY";
+        let der = zeroize::Zeroizing::new(block.into_contents());
+        let ml_dsa_error = if private_key {
+            match MlDsaSigningKey::from_pkcs8_der(&der) {
                 Ok(key) => return Ok(Self::MlDsa(key)),
                 Err(e) => Some(e),
             }
