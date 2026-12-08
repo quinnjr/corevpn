@@ -1413,6 +1413,19 @@ clear_stale_rev_files() {
     done
 }
 
+# pause_failed SERVICE: warns that the running web UI SERVICE could not
+# be stopped (refused by the local policy, see unit_do, or failed)
+pause_failed() {
+    if [ -n "${unit_refused:-}" ]; then
+        pf_why="the local policy (policy-rc.d) refused to stop it"
+    else
+        pf_why="it could not be stopped"
+    fi
+    warn "$1 keeps running while the CA key and revocation list move, as" \
+         "${pf_why}: a revocation made in it meanwhile may be lost; revoke" \
+         "again once the upgrade is done"
+}
+
 # pause_web: stops a running web UI while keys and lists move (an old one,
 # still able to write the data directory, would otherwise record a
 # revocation in a list nothing reads any more); resumed when this exits,
@@ -1420,9 +1433,12 @@ clear_stale_rev_files() {
 pause_web() {
     web_paused=""
     if [ -d /run/systemd/system ]; then
-        if systemctl is-active --quiet corevpn-web.service 2>/dev/null \
-            && unit_do stop corevpn-web.service >/dev/null 2>&1; then
-            web_paused=systemd
+        if systemctl is-active --quiet corevpn-web.service 2>/dev/null; then
+            if unit_do stop corevpn-web.service >/dev/null 2>&1; then
+                web_paused=systemd
+            else
+                pause_failed corevpn-web.service
+            fi
         fi
     elif [ -d /run/openrc ] && command -v rc-service >/dev/null 2>&1; then
         # (and each copy, corevpn-web.NAME, for an instance's config: as
@@ -1457,9 +1473,13 @@ pause_web() {
                 continue
             fi
             pw_svc="${pw_script##*/}"
-            if rc_running "${pw_svc}" \
-                && rc-service "${pw_svc}" stop >/dev/null 2>&1; then
-                web_paused="${web_paused:-openrc} ${pw_svc}"
+            if rc_running "${pw_svc}"; then
+                unit_refused=""
+                if rc-service "${pw_svc}" stop >/dev/null 2>&1; then
+                    web_paused="${web_paused:-openrc} ${pw_svc}"
+                else
+                    pause_failed "${pw_svc}"
+                fi
             fi
         done
     fi
@@ -1769,8 +1789,9 @@ restarted_since() {
     fi
 }
 
-# restart_failed UNIT BEFORE: warns of UNIT, whose restart (see unit_do)
-# failed, BEFORE its `systemctl is-active` state ahead of it: only one
+# restart_failed UNIT BEFORE [WEB_BEFORE]: warns of UNIT, whose restart
+# (see unit_do) failed, BEFORE its `systemctl is-active` state ahead of it
+# (WEB_BEFORE the web UI's, for the main server, whose stop stops it): only one
 # that ran then (a stopped or masked one is never restarted, nothing to
 # warn of): refused by the local policy, still running its old self;
 # stopped; or failed and being restarted by systemd
@@ -1795,7 +1816,8 @@ restart_failed() {
             return 0
             ;;
     esac
-    if [ "$1" = corevpn-server.service ]; then
+    if [ "$1" = corevpn-server.service ] \
+        && { [ "${3:-}" = active ] || [ "${3:-}" = reloading ]; }; then
         warn "could not restart $1: it is stopped, and the web UI, bound to it," \
              "with it: run \`journalctl -u $1\` to see why, then start both"
     else
@@ -1848,12 +1870,13 @@ restart_running() {
                 continue
             fi
             rr_before="$(systemctl is-active "${unit}" 2>/dev/null)"
+            rr_web_before="$(systemctl is-active corevpn-web.service 2>/dev/null)"
             if unit_do try-restart "${unit}" >/dev/null 2>&1; then
                 if [ "${unit}" = corevpn-server.service ]; then
                     main_restarted=1
                 fi
             else
-                restart_failed "${unit}" "${rr_before}"
+                restart_failed "${unit}" "${rr_before}" "${rr_web_before}"
             fi
         done
         # (restarting the main server restarts the web UI with it, bound to

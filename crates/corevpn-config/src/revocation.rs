@@ -140,16 +140,12 @@ impl RevocationList {
         // `timeout` for another holder, never failing fast as issuing does;
         // in short tries, each in the process-wide lock, so issuing is
         // never queued behind its wait)
-        // (the deadline from when the process-wide lock is first taken:
-        // never time spent queued behind an issue in this process)
-        let mut first = Some(in_process_lock());
-        let deadline = std::time::Instant::now() + timeout;
+        // (only time spent trying counts: never time queued behind an issue
+        // in this process for the process-wide lock, before or between tries)
+        let mut left = timeout;
         loop {
-            let in_process = match first.take() {
-                Some(taken) => taken,
-                None => in_process_lock(),
-            };
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let in_process = in_process_lock();
+            let tried = std::time::Instant::now();
             match Self::lock_within(path, std::time::Duration::from_millis(50).min(left)) {
                 Ok(lock) => {
                     held_since()
@@ -166,6 +162,7 @@ impl RevocationList {
                 Err(e) if Self::held_by_another(&e) && !left.is_zero() => {
                     drop(in_process);
                     std::thread::sleep(std::time::Duration::from_millis(50).min(left));
+                    left = left.saturating_sub(tried.elapsed());
                 }
                 Err(e) => {
                     if Self::held_by_another(&e) {
@@ -959,8 +956,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("revoked-clients.json");
         // (an issue in this process holds the process-wide lock 400ms,
-        // another process the list's lock 500ms: a revoke given 300ms
-        // waits its 300ms from when it is let in, so gets it)
+        // another process the list's lock 150ms more: a revoke given 300ms
+        // counts only its tries, never its wait to be let in, so gets it)
         let (ready, go) = std::sync::mpsc::channel();
         let holder = {
             let path = path.clone();
@@ -970,7 +967,7 @@ mod tests {
                 ready.send(()).unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(400));
                 drop(in_process);
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(150));
                 drop(file);
             })
         };

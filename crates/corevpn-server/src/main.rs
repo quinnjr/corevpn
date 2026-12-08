@@ -1017,7 +1017,6 @@ fn revoke_failure(e: corevpn_config::ConfigError, path: &Path, user: &str) -> an
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     #[test]
     fn a_revoke_on_a_held_lock_says_to_try_again() {
         let path = std::path::Path::new("/l/revoked-clients.json");
@@ -1036,6 +1035,7 @@ mod tests {
         assert!(format!("{other:#}").contains("Failed to update"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn doctor_never_hangs_on_a_fifo_at_the_ca_certificate() {
         let dir = tempfile::tempdir().unwrap();
