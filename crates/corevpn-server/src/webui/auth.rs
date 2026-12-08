@@ -104,7 +104,7 @@ pub async fn require_auth(request: Request<Body>, next: Next) -> Response<Body> 
             // told how the password is misconfigured)
             let problem = problem.unwrap_or("is not set");
             tracing::warn!("{}", refusal(problem));
-            return unauthorized_response(Some(SIGN_IN_UNAVAILABLE));
+            return unavailable_response();
         }
     };
 
@@ -160,6 +160,17 @@ fn unauthorized_response(message: Option<&str>) -> Response<Body> {
         )
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+/// Sign-in unavailable, the admin password not usable: 503, without a
+/// Basic-auth challenge, so a browser shows the text, never a login prompt
+/// no password could pass
+fn unavailable_response() -> Response<Body> {
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Body::from(SIGN_IN_UNAVAILABLE))
         .unwrap()
 }
 

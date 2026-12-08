@@ -175,8 +175,8 @@ echo ""
 echo "Quick start:"
 echo "  1. Edit %{_sysconfdir}/corevpn/config.toml"
 echo "  2. Run: sudo corevpn-server setup --data-dir %{_sharedstatedir}/corevpn"
-echo "  3. Set admin password in %{_sysconfdir}/corevpn/environment"
-echo "  4. Enable and start: sudo systemctl enable --now corevpn-server"
+echo "  3. Set admin password: echo \"COREVPN_ADMIN_PASSWORD=\$(openssl rand -base64 32)\" | sudo tee -a %{_sysconfdir}/corevpn/environment >/dev/null"
+echo "  4. Enable and start: sudo systemctl enable --now corevpn-server corevpn-web"
 echo ""
 
 %preun server

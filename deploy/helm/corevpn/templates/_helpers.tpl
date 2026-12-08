@@ -184,3 +184,26 @@ required_groups = {{ .Values.oauth.requiredGroups | toJson }}
 {{- end }}
 {{- end }}
 {{- end }}
+
+{{/*
+The admin password the chart's Secret holds: secrets.adminPassword, else the
+one the Secret already holds (helm upgrade), else a new random one. Made once
+per render (kept in .Values, which every template shares), so the Secret and
+the web pod's checksum of it always agree.
+*/}}
+{{- define "corevpn.adminPassword" -}}
+{{- if not (hasKey .Values "_corevpnAdminPassword") }}
+{{- $password := .Values.secrets.adminPassword }}
+{{- if not $password }}
+{{- $name := printf "%s-secrets" (include "corevpn.fullname" .) }}
+{{- $stored := dig "data" "admin-password" "" (lookup "v1" "Secret" .Release.Namespace $name) }}
+{{- if $stored }}
+{{- $password = b64dec $stored }}
+{{- else }}
+{{- $password = randAlphaNum 32 }}
+{{- end }}
+{{- end }}
+{{- $_ := set .Values "_corevpnAdminPassword" $password }}
+{{- end }}
+{{- index .Values "_corevpnAdminPassword" }}
+{{- end }}
