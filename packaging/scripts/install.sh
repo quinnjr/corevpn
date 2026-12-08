@@ -84,7 +84,13 @@ fi
 echo "Installing binaries..."
 install -d -m 0755 "${PREFIX}/bin"
 install -m 0755 "${PROJECT_ROOT}/target/release/corevpn-server" "${PREFIX}/bin/"
-install -m 0755 "${PROJECT_ROOT}/target/release/corevpn-cli" "${PREFIX}/bin/" 2>/dev/null || true
+# (the CLI client, the corevpn-cli crate's `corevpn`, if it was built:
+# installed as corevpn-cli, as the packages do; said when it is not)
+if [ -f "${PROJECT_ROOT}/target/release/corevpn" ]; then
+    install -m 0755 "${PROJECT_ROOT}/target/release/corevpn" "${PREFIX}/bin/corevpn-cli"
+else
+    echo "Note: the CLI client (target/release/corevpn) was not built: corevpn-cli not installed" >&2
+fi
 
 # Create directories
 echo "Creating directories..."

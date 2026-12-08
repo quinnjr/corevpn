@@ -89,7 +89,7 @@ package_corevpn-cli() {
     cd "${srcdir}/${pkgbase}-${pkgver}"
 
     # Install binary
-    install -Dm755 target/release/corevpn-cli "${pkgdir}/usr/bin/corevpn-cli"
+    install -Dm755 target/release/corevpn "${pkgdir}/usr/bin/corevpn-cli"
 
     # Install license files
     install -Dm644 LICENSE-MIT "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"

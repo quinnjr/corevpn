@@ -67,7 +67,7 @@ install -d %{buildroot}%{_docdir}/%{name}
 
 # Install binaries
 install -m 0755 target/release/corevpn-server %{buildroot}%{_bindir}/
-install -m 0755 target/release/corevpn-cli %{buildroot}%{_bindir}/
+install -m 0755 target/release/corevpn %{buildroot}%{_bindir}/corevpn-cli
 
 # Install systemd units
 install -m 0644 packaging/systemd/corevpn-server.service %{buildroot}%{_unitdir}/

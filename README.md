@@ -88,10 +88,9 @@ takes a while).
 ```bash
 git clone https://github.com/quinnjr/corevpn.git && cd corevpn/deploy
 
-# The web UI's admin password, kept in .env, private, which Compose reads
-# on every run
+# The web UI's admin password, kept in deploy/.env (mode 0600), which
+# Compose reads on every run: read it there when you sign in, never printed
 (umask 077; printf 'COREVPN_ADMIN_PASSWORD=%s\n' "$(openssl rand -base64 32)" > .env)
-cat .env
 
 # Once: create the config and PKI (asks for the server's address), with
 # the CA key in a volume only the web UI mounts
@@ -184,8 +183,10 @@ sudo make install-openrc # OpenRC
 git clone https://github.com/quinnjr/corevpn.git
 cd corevpn/deploy
 
-# Standard deployment: create the PKI once (the CA key goes in a volume
-# only the web UI mounts), then start
+# Standard deployment: the web UI's admin password, kept in .env (mode
+# 0600), which the web UI refuses to start without; create the PKI once
+# (the CA key goes in a volume only the web UI mounts), then start
+(umask 077; printf 'COREVPN_ADMIN_PASSWORD=%s\n' "$(openssl rand -base64 32)" > .env)
 docker compose run --rm corevpn-setup
 docker compose up -d
 

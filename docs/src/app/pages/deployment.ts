@@ -226,9 +226,9 @@ export class DeploymentComponent implements OnInit {
 
   dockerQuick = `git clone https://github.com/quinnjr/corevpn.git && cd corevpn/deploy
 
-# The web UI's admin password, kept in .env, private, which Compose reads
+# The web UI's admin password, kept in deploy/.env (mode 0600), which
+# Compose reads: read it there when you sign in, never printed here
 (umask 077; printf 'COREVPN_ADMIN_PASSWORD=%s\\n' "$(openssl rand -base64 32)" > .env)
-cat .env
 
 # Once: create the config and PKI, with the CA key in a volume only the
 # web UI mounts

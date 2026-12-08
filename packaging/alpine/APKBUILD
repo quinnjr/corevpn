@@ -70,7 +70,7 @@ cli() {
 	depends="$pkgname"
 
 	# Install CLI binary
-	install -Dm755 "$builddir"/target/release/corevpn-cli "$subpkgdir"/usr/bin/corevpn-cli
+	install -Dm755 "$builddir"/target/release/corevpn "$subpkgdir"/usr/bin/corevpn-cli
 }
 
 server_openrc() {

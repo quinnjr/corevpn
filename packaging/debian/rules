@@ -12,7 +12,7 @@ override_dh_auto_build:
 override_dh_auto_install:
 	# Install binaries
 	install -D -m 0755 target/release/corevpn-server $(CURDIR)/debian/corevpn-server/usr/bin/corevpn-server
-	install -D -m 0755 target/release/corevpn-cli $(CURDIR)/debian/corevpn-cli/usr/bin/corevpn-cli
+	install -D -m 0755 target/release/corevpn $(CURDIR)/debian/corevpn-cli/usr/bin/corevpn-cli
 
 	# Install systemd units
 	install -D -m 0644 packaging/systemd/corevpn-server.service $(CURDIR)/debian/corevpn-server/lib/systemd/system/corevpn-server.service
