@@ -55,10 +55,16 @@ if command -v systemctl &> /dev/null; then
     } | sort -u)"
     # shellcheck disable=SC2086 # (unit names, never blank)
     systemctl stop corevpn-web corevpn-server ${instances} 2>/dev/null || true
-    # shellcheck disable=SC2086
-    systemctl disable corevpn-web corevpn-server ${instances} 2>/dev/null || true
+    # (one at a time: one unit with no file, e.g. removed earlier, would
+    # fail a single call for all, leaving the others' links behind)
+    for unit in corevpn-web corevpn-server ${instances}; do
+        systemctl disable "${unit}" 2>/dev/null || true
+    done
 fi
 
+# (the runlevels each OpenRC service is taken out of, told at the end, as a
+# reinstall adds none back)
+readd=()
 if command -v rc-service &> /dev/null; then
     # (the copies too, corevpn-web.NAME and corevpn-server.NAME, links to
     # the scripts removed below: web UIs first, as they need their servers)
@@ -66,6 +72,12 @@ if command -v rc-service &> /dev/null; then
         /etc/init.d/corevpn-server.* /etc/init.d/corevpn-server; do
         if [[ -e "${service}" || -L "${service}" ]]; then
             rc-service "${service##*/}" stop 2>/dev/null || true
+            for level in /etc/runlevels/*/; do
+                if [[ -e "${level}${service##*/}" || -L "${level}${service##*/}" ]]; then
+                    level="${level%/}"
+                    readd+=("rc-update add ${service##*/} ${level##*/}")
+                fi
+            done
             # (from every runlevel, e.g. boot too, not only the current one)
             rc-update -a del "${service##*/}" 2>/dev/null || true
         fi
@@ -130,6 +142,14 @@ else
     echo "  /etc/conf.d/corevpn-* (OpenRC settings), where there"
     echo ""
     echo "To completely remove, run: $0 --purge"
+    if [[ ${#readd[@]} -gt 0 ]]; then
+        echo ""
+        echo "OpenRC services taken out of their runlevels; after reinstalling,"
+        echo "add them back (servers first):"
+        for ((i = ${#readd[@]} - 1; i >= 0; i--)); do
+            echo "  ${readd[i]}"
+        done
+    fi
 fi
 
 echo ""
