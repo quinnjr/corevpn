@@ -1344,8 +1344,10 @@ start_enabled() {
                  "(held, see above): start it once that one runs"
             continue
         fi
+        # (which ran before is not known: every enabled one is started)
         if unit_do start "${unit}" >/dev/null 2>&1; then
-            warn "${unit} was stopped for the upgrade and is started again"
+            echo "corevpn: ${unit} is enabled, so started after the upgrade (it" \
+                 "may not have been running before)" >&2
         else
             start_failed "${unit}"
         fi
@@ -1604,7 +1606,10 @@ resume_web() {
             if grep -q "^command_user=\"${WEB_USER}:" /etc/init.d/corevpn-web 2>/dev/null \
                 || ! printf '%s\n' "${web_paused}" > "${WEB_PAUSED_MARK}" 2>/dev/null; then
                 for rw_svc in ${rw_svcs}; do
-                    rc-service "${rw_svc}" start >/dev/null 2>&1 9>&- || true
+                    if ! rc-service "${rw_svc}" start >/dev/null 2>&1 9>&-; then
+                        warn "could not start ${rw_svc} again after the upgrade: run" \
+                             "\`rc-service ${rw_svc} start\` to see why"
+                    fi
                 done
             elif [ "${COREVPN_WEB_OPENRC_NEXT:-}" = 1 ]; then
                 warn "the web UI stays stopped until its new init script is" \
@@ -1839,7 +1844,7 @@ start_failed() {
 }
 
 restart_running() {
-    main_restarted="" rr_instances=""
+    main_restarted="" main_failed="" rr_instances=""
     # (after a run that refused an environment file: nothing was checked
     # or changed, so no service is restarted, the web UI included; the
     # rest, each server's pidfile claimed as for a held one, a paused web
@@ -1876,12 +1881,17 @@ restart_running() {
                     main_restarted=1
                 fi
             else
+                if [ "${unit}" = corevpn-server.service ]; then
+                    main_failed=1
+                fi
                 restart_failed "${unit}" "${rr_before}" "${rr_web_before}"
             fi
         done
         # (restarting the main server restarts the web UI with it, bound to
         # it: never a second time)
-        if [ -z "${main_restarted:-}" ] && [ -z "${rr_refused}" ] \
+        # (nor after the main server's restart was refused or failed: the
+        # web UI, bound to it, shares its fate, warned of once)
+        if [ -z "${main_restarted:-}" ] && [ -z "${main_failed}" ] && [ -z "${rr_refused}" ] \
             && { [ -z "${since}" ] || ! restarted_since corevpn-web.service; }; then
             rr_before="$(systemctl is-active corevpn-web.service 2>/dev/null)"
             if ! unit_do try-restart corevpn-web.service >/dev/null 2>&1; then

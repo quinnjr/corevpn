@@ -142,9 +142,15 @@ impl RevocationList {
         // never queued behind its wait)
         // (only time spent trying counts: never time queued behind an issue
         // in this process for the process-wide lock, before or between tries)
+        // (yet never past three times `timeout` in all, however long the
+        // queue: the request or command gives up in the end)
         let mut left = timeout;
+        let overall = std::time::Instant::now() + timeout * 3;
         loop {
             let in_process = in_process_lock();
+            if std::time::Instant::now() >= overall {
+                left = std::time::Duration::ZERO;
+            }
             let tried = std::time::Instant::now();
             match Self::lock_within(path, std::time::Duration::from_millis(50).min(left)) {
                 Ok(lock) => {
@@ -951,8 +957,18 @@ mod tests {
         assert_eq!(mode(&path), 0o644);
     }
 
+    /// Held by the tests that time waits on the process-wide lock, which
+    /// would otherwise lengthen each other's (tests run in parallel)
+    fn timing_serial() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn a_revokes_wait_starts_once_this_process_lets_it_in() {
+        let _serial = timing_serial();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("revoked-clients.json");
         // (an issue in this process holds the process-wide lock 400ms,
@@ -981,7 +997,38 @@ mod tests {
     }
 
     #[test]
+    fn a_revoke_queued_in_this_process_still_gives_up_in_the_end() {
+        let _serial = timing_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        // (this process's lock held past three times the revoke's 200ms,
+        // the list's lock 100ms more: let in only then, the revoke tries
+        // once and gives up, never waiting its 200ms again for the lock)
+        let (ready, go) = std::sync::mpsc::channel();
+        let holder = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let file = RevocationList::lock(&path).unwrap();
+                let in_process = in_process_lock();
+                ready.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                drop(in_process);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                drop(file);
+            })
+        };
+        go.recv().unwrap();
+        let revoked =
+            RevocationList::update_within(&path, std::time::Duration::from_millis(200), |list| {
+                list.revoke("alice")
+            });
+        holder.join().unwrap();
+        assert!(revoked.is_err(), "waited past three times its timeout");
+    }
+
+    #[test]
     fn a_revoke_given_up_names_its_whole_wait() {
+        let _serial = timing_serial();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("revoked-clients.json");
         let _held = RevocationList::lock(&path).unwrap();
@@ -996,6 +1043,7 @@ mod tests {
 
     #[test]
     fn lock_wait_is_bounded() {
+        let _serial = timing_serial();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("revoked-clients.json");
         let held_lock = RevocationList::lock(&path).unwrap();
