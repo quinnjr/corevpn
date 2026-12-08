@@ -2,7 +2,8 @@
 set -e
 
 # note_stopped NOW SINCE: "recorded", then each CoreVPN unit gone inactive
-# in the SINCE seconds before NOW, one per line
+# in the SINCE seconds before NOW, one per line; status 1 when an inactive
+# unit's stop cannot be read, as none can then be told apart
 note_stopped() {
     echo recorded
     # (these two alone: no older prerm ever stopped an instance)
@@ -10,14 +11,27 @@ note_stopped() {
         if systemctl is-active --quiet "${unit}" 2>/dev/null; then
             continue
         fi
-        # (under set -e: a manager that cannot be reached skips the unit,
-        # never failing the upgrade with the services stopped)
-        when="$(TZ=UTC systemctl show -p InactiveEnterTimestamp --value "${unit}" 2>/dev/null)" \
-            || continue
-        if [ -z "${when}" ]; then
-            continue
-        fi
-        at="$(TZ=UTC date -d "${when}" +%s 2>/dev/null)" || continue
+        # (seconds since the epoch, as systemd gives them, with no text to
+        # read; else its text in the C locale and UTC, which date reads)
+        # (under set -e: a manager that cannot be reached, never failing
+        # the upgrade with the services stopped)
+        when="$(LC_ALL=C systemctl show --timestamp=unix -p InactiveEnterTimestamp \
+            --value "${unit}" 2>/dev/null)" || when=""
+        case "${when}" in
+            @*) at="${when#@}" ;;
+            *)
+                when="$(LC_ALL=C TZ=UTC systemctl show -p InactiveEnterTimestamp \
+                    --value "${unit}" 2>/dev/null)" || return 1
+                # (never active: no stop to note)
+                if [ -z "${when}" ] || [ "${when}" = n/a ]; then
+                    continue
+                fi
+                at="$(LC_ALL=C TZ=UTC date -d "${when}" +%s 2>/dev/null)" || return 1
+                ;;
+        esac
+        case "${at}" in
+            "" | *[!0-9]*) return 1 ;;
+        esac
         if [ "$(($1 - at))" -ge 0 ] && [ "$(($1 - at))" -le "$2" ]; then
             echo "${unit}"
         fi
@@ -57,7 +71,10 @@ case "$1" in
             if [ -z "${since}" ]; then
                 : > /run/corevpn-stopped-for-upgrade
             else
-                note_stopped "${now}" "${since}" > /run/corevpn-stopped-for-upgrade
+                # (a stop that cannot be read: none noted, as above)
+                if ! note_stopped "${now}" "${since}" > /run/corevpn-stopped-for-upgrade; then
+                    : > /run/corevpn-stopped-for-upgrade
+                fi
             fi
         fi
         ;;

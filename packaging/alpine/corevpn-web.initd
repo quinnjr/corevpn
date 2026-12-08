@@ -39,62 +39,85 @@ depend() {
     use logger
 }
 
-# env_read FILE VAR: VAR's value in FILE, an environment file of NAME=value
-# lines, read as text, as systemd reads it, never run as shell code: the
-# last line setting it, unquoted when quoted whole. For a path (any VAR but
-# the admin password), one the shell would read otherwise (e.g. a blank or
-# `$`) is refused, never guessed
+# env_read FILE VAR: VAR's value in FILE, read as the shell would read its
+# NAME=value lines (the last assignment, quotes and escapes resolved, a
+# comment after a blank dropped), but never run: a value the shell would
+# expand or run (`$`, a backquote, a command after it), a quote left open,
+# or a line a value carries on is refused, the value never shown
 env_read() {
     if [ ! -f "$1" ]; then
         return 0
     fi
-    er_raw="$(VAR="$2" awk '
+    er_out="$(VAR="$2" awk '
+        # (a value as the shell reads one word of it: "OPEN" when a quote
+        # or a backslash carries it to the next line, "BAD" when the shell
+        # would expand or run something, else "OK" and the value)
+        function word(s,    i, n, c, d, q, out) {
+            n = length(s)
+            q = ""
+            out = ""
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (q == "\047") {
+                    if (c == "\047") { q = "" } else { out = out c }
+                    continue
+                }
+                if (q == "\"") {
+                    if (c == "\"") { q = ""; continue }
+                    if (c == "$" || c == "`") { return "BAD" }
+                    if (c == "\\") {
+                        if (i == n) { return "OPEN" }
+                        d = substr(s, i + 1, 1)
+                        if (d ~ /[$`"\\]/) { out = out d; i++; continue }
+                    }
+                    out = out c
+                    continue
+                }
+                if (c == "\047" || c == "\"") { q = c; continue }
+                if (c == "\\") {
+                    if (i == n) { return "OPEN" }
+                    i++
+                    out = out substr(s, i, 1)
+                    continue
+                }
+                if (c ~ /[ \t]/) {
+                    if (substr(s, i) ~ /^[ \t]*(#.*)?$/) { break }
+                    return "BAD"
+                }
+                if (c ~ /[;&|<>()$`]/) { return "BAD" }
+                if (c == "~" && (i == 1 || substr(s, i - 1, 1) == ":")) { return "BAD" }
+                out = out c
+            }
+            if (q != "") { return "OPEN" }
+            return "OK" out
+        }
         { sub(/\r$/, "") }
-        $0 ~ ("^[ \t]*(export[ \t]+)?" ENVIRON["VAR"] "=") {
+        /^[ \t]*(export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=/ {
             v = $0
             sub(/^[^=]*=/, "", v)
-            sub(/[ \t]+$/, "", v)
-            found = 1
+            r = word(v)
+            if (r == "OPEN") { open = 1 }
+            if ($0 ~ ("^[ \t]*(export[ \t]+)?" ENVIRON["VAR"] "=")) { last = r }
         }
         END {
-            if (found) {
-                printf "%s", v
-            }
+            if (open || last ~ /^(BAD|OPEN)$/) { print "BAD"; exit }
+            printf "%s", last
         }' "$1")" || return 1
-    er_plain=yes
-    case "${er_raw}" in
-        \'*\')
-            er_value="${er_raw#\'}"
-            er_value="${er_value%\'}"
-            case "${er_value}" in
-                *\'*) er_plain="" ;;
-            esac
-            ;;
-        \"*\")
-            er_value="${er_raw#\"}"
-            er_value="${er_value%\"}"
-            case "${er_value}" in
-                *[\"\$\`\\]*) er_plain="" ;;
-            esac
-            ;;
-        *)
-            er_value="${er_raw}"
-            case "${er_raw}" in
-                *[!A-Za-z0-9_./:@%+,=-]*) er_plain="" ;;
-            esac
+    case "${er_out}" in
+        BAD)
+            eerror "$2 in $1 (or a value there carried over lines) is not one this"
+            eerror "script can read without running it: write one NAME=value per line,"
+            eerror "quoted with '...' where it holds blanks, \$ or quotes"
+            return 1
             ;;
     esac
-    if [ -z "${er_plain}" ] && [ "$2" != COREVPN_ADMIN_PASSWORD ]; then
-        eerror "$2 in $1 is not a plain value (${er_raw}): write it as"
-        eerror "$2=/a/path, with no blanks or shell syntax"
-        return 1
-    fi
-    printf '%s' "${er_value}"
+    printf '%s' "${er_out#OK}"
 }
 
-# env_file_safe FILE: whether FILE, which this script runs as shell code as
-# root, is root's alone (as is its directory): one another user can write
-# would let that user run commands as root
+# env_file_safe FILE: whether FILE, which this script reads as root, is
+# root's alone (as is its directory): one another user can write would let
+# that user choose the CA key's and revocation list's places, or the admin
+# password
 env_file_safe() {
     # (the file a link leads to, every directory above it, and every
     # directory above the name itself: whoever can write one can replace
@@ -141,9 +164,9 @@ start_pre() {
     # could put one there after this check)
     if [ -e "${env_file}" ] || [ -L "${env_file}" ]; then
         if ! env_file_safe "${env_file}"; then
-            eerror "${env_file} (or a directory above it) is not root's alone: this"
-            eerror "script runs it as root, so another user could; make them root's,"
-            eerror "not group- or world-writable"
+            eerror "${env_file} (or a directory above it) is not root's alone: another"
+            eerror "user could choose the CA key's and list's places or the password"
+            eerror "through it; make them root's, not group- or world-writable"
             return 1
         fi
     elif ! dir_safe "${env_file%/*}"; then
@@ -252,7 +275,7 @@ start_pre() {
         if [ -z "${COREVPN_ADMIN_PASSWORD}" ] && [ -f /etc/corevpn/environment ] \
             && ! env_file_safe /etc/corevpn/environment; then
             eerror "/etc/corevpn/environment (or its directory) is not root's alone:"
-            eerror "this script runs it as root, so another user could; make both"
+            eerror "another user could choose the password through it; make both"
             eerror "root's, not group- or world-writable"
             return 1
         fi
@@ -260,7 +283,7 @@ start_pre() {
             COREVPN_ADMIN_PASSWORD="$(env_read /etc/corevpn/environment COREVPN_ADMIN_PASSWORD)"
         fi
         # (the CA key's and revocation list's places chosen above, which
-        # sourcing the file may have changed, e.g. to an empty value)
+        # reading the files may have changed, e.g. to an empty value)
         # (none chosen: unset, never one the main file set, perhaps on an
         # `export` line)
         for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do

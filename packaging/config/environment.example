@@ -1,9 +1,11 @@
 # CoreVPN Environment Configuration
 # This file contains sensitive settings that should not be in the main config
 #
-# Under OpenRC the init scripts read this file as shell code, as root: quote
-# a value holding blanks, `$`, backquotes or quotes (e.g. VAR='a b'), which
-# systemd would take as written. Keep it owned by root, mode 0600. They
+# Under OpenRC the init scripts read this file as the shell reads its
+# NAME=value lines, never running it: quote a value holding blanks or
+# quotes (e.g. VAR='a b'), which systemd would take as written; one the
+# shell would expand or run (`$`, backquotes) is refused. Keep it owned by
+# root, mode 0600. They
 # take only COREVPN_CA_KEY, COREVPN_REVOCATION_LIST and (the web UI)
 # COREVPN_ADMIN_PASSWORD from it; other settings for the services, e.g.
 # RUST_LOG, go in /etc/conf.d/corevpn-server or corevpn-web there. Write

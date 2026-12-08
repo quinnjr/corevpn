@@ -81,8 +81,13 @@ case "$1" in
             # stopped, as preinst noted, are started again; with no note of
             # which, e.g. written by an older preinst, the enabled ones.
             # Before the restart below, which may start a paused web UI:
-            # bound to its server, that would start a held one, unchecked)
+            # bound to its server, that would start a held one, unchecked.
+            # Marked first, so that restart skips the ones started here:
+            # one restart, never two)
+            since_mark=""
             if [ -e /run/corevpn-stopped-for-upgrade ]; then
+                /usr/lib/corevpn/isolate-ca-key --mark-restart || true
+                since_mark=--since-mark
                 if [ "$(head -n 1 /run/corevpn-stopped-for-upgrade)" = recorded ]; then
                     COREVPN_STOPPED_UNITS="$(tail -n +2 /run/corevpn-stopped-for-upgrade)"
                     export COREVPN_STOPPED_UNITS
@@ -101,7 +106,7 @@ case "$1" in
             # which would not start again; and none, nor the web UI, after
             # an environment file was refused: isolate-ca-key said how to
             # fix it)
-            /usr/lib/corevpn/isolate-ca-key --restart-running || true
+            /usr/lib/corevpn/isolate-ca-key --restart-running ${since_mark} || true
         fi
 
         # Create environment file if it doesn't exist
