@@ -255,7 +255,9 @@ async fn main() -> Result<()> {
 /// be restored (a new CA would leave every client config issued unable to
 /// verify)
 fn missing_ca_key(key: &std::path::Path, cert: &std::path::Path) -> String {
-    if std::fs::symlink_metadata(cert).is_ok() {
+    // (one this user cannot look at may well be there: setup advised only
+    // where it is surely missing)
+    if !std::fs::symlink_metadata(cert).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         format!(
             "No CA key at {}, beside the CA certificate {}: client configs cannot be \
              issued until it is there (check what is mounted there and security.ca_key / \
@@ -563,7 +565,8 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
 
 /// Check the setup and print what is wrong, returning those issues (what
 /// could not be checked here, e.g. as this user, is printed as notes, never
-/// returned: doctor fails on issues alone)
+/// returned: doctor fails on issues alone, among them a tls-auth key the
+/// config asks for that the server runs without, being empty or missing)
 async fn run_doctor(
     _config_path: &std::path::Path,
     config_result: Result<ServerConfig, corevpn_config::ConfigError>,
@@ -585,6 +588,8 @@ async fn run_doctor(
     let mut notes = Vec::new();
     // (where the services' environment files could not be followed: said,
     // the config's own places checked)
+    // (the CA key's place then unconfirmed: one missing there is a note)
+    let key_place_unsure = environment_problem.is_some();
     if let Some(problem) = environment_problem {
         println!("{} {problem}", WARN);
         notes.push(problem);
@@ -703,6 +708,18 @@ async fn run_doctor(
         print!("Checking CA key... ");
         match corevpn_config::generator::open_regular_file(&config.ca_key_path()) {
             Ok(_) => println!("{} Found", CHECK),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && key_place_unsure => {
+                println!(
+                    "{} Not at {} (where the services take it is unclear)",
+                    WARN,
+                    config.ca_key_path().display()
+                );
+                notes.push(format!(
+                    "No CA key at {}, but where the services take it could not be told \
+                     (see above): check COREVPN_CA_KEY there",
+                    config.ca_key_path().display()
+                ));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let problem = missing_ca_key(&config.ca_key_path(), &config.ca_cert_path());
                 println!("{} {}", CROSS, problem);
@@ -919,8 +936,39 @@ mod tests {
         let mut config = corevpn_config::ServerConfig::default_config("");
         config.server.data_dir = dir.path().to_path_buf();
         std::fs::write(config.ca_cert_path(), "c").unwrap();
-        let issues = doctor_issues(config);
+        let issues = doctor_issues(config.clone());
         assert!(issues.iter().any(|i| i.contains("No CA key")), "{issues:?}");
+        // (where the services take it unclear: a note, never a failure)
+        let issues = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(super::run_doctor(
+                std::path::Path::new("x"),
+                Ok(config),
+                Some("unclear".to_string()),
+            ))
+            .unwrap();
+        assert!(
+            !issues.iter().any(|i| i.contains("No CA key")),
+            "{issues:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_ca_certificate_this_user_cannot_see_is_never_taken_as_none() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = dir.path().join("hidden");
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let said = super::missing_ca_key(&dir.path().join("ca.key"), &hidden.join("ca.crt"));
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!said.contains("run setup"), "{said}");
     }
 
     #[test]
@@ -985,6 +1033,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_ca_certificate_nothing_can_be_issued_from_is_said_at_the_web_uis_start() {
         let dir = tempfile::tempdir().unwrap();
