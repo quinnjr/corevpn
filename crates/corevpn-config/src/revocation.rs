@@ -83,45 +83,12 @@ impl RevocationList {
         f: impl FnOnce(&Self) -> Result<T>,
     ) -> Result<T> {
         let _in_process = in_process_lock();
-        let held = held_since();
-        // (held since a full wait timed out, until the lock is taken or
-        // fails otherwise: never a full wait again meanwhile)
-        let recently_held = held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(path);
-        // (one short retry even then: a lock file replaced or removed while
-        // it was opened, e.g. a stale one cleared, is opened again, never
-        // taken for one that kept changing)
-        let wait = if recently_held {
-            std::time::Duration::from_millis(50).min(timeout)
-        } else {
-            timeout
-        };
-        let taken = Self::lock_within(path, wait);
-        {
-            let mut held = held
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match &taken {
-                Err(e) if Self::held_by_another(e) => {
-                    // (a full wait timed out: later ones only retry briefly
-                    // until the lock is taken, so a holder stuck for good
-                    // never has requests wait in turn, each in the
-                    // process-wide lock)
-                    held.insert(path.to_path_buf());
-                }
-                _ => {
-                    held.remove(path);
-                }
-            }
-        }
+        let taken = Self::lock_windowed(path, timeout);
         let _lock = match taken {
             Ok(lock) => Some(lock),
             Err(e) if Self::held_by_another(&e) => return Err(e),
-            // (one its place gives, e.g. a read-only mount, said quietly;
-            // any other, e.g. a lock with other names or one that kept
-            // changing, which `update` refuses, warned of)
+            // (one its place gives, e.g. a read-only mount: read past
+            // quietly, as issuing only reads the list)
             Err(e) if Self::expected_lock_failure(&e) => {
                 tracing::debug!("Reading {} without its lock: {e}", path.display());
                 None
@@ -161,12 +128,61 @@ impl RevocationList {
     /// concurrent writers (e.g. several web UI replicas) cannot lose an
     /// update
     pub fn update(path: &Path, change: impl FnOnce(&mut Self)) -> Result<Self> {
+        Self::update_within(path, LOCK_TIMEOUT, change)
+    }
+
+    fn update_within(
+        path: &Path,
+        timeout: std::time::Duration,
+        change: impl FnOnce(&mut Self),
+    ) -> Result<Self> {
         let _in_process = in_process_lock();
-        let _lock = Self::lock(path)?;
+        // (as issuing: a lock held for good is never waited for in full
+        // again, the process-wide lock held, until it is taken)
+        let _lock = Self::lock_windowed(path, timeout)?;
         let mut list = Self::load(path)?;
         change(&mut list);
         list.save(path)?;
         Ok(list)
+    }
+
+    /// [`lock_within`](Self::lock_within) `timeout`, unless a full wait
+    /// for this list timed out on another holder and the lock has not been
+    /// taken since: then one short retry, never a full wait again, each in
+    /// the process-wide lock (a holder stuck for good never queues every
+    /// issue and revoke behind it). Called with the process-wide lock held.
+    fn lock_windowed(path: &Path, timeout: std::time::Duration) -> Result<std::fs::File> {
+        let held = held_since();
+        let recently_held = held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(path);
+        // (one short retry even then: a lock file replaced or removed while
+        // it was opened, e.g. a stale one cleared, is opened again)
+        let wait = if recently_held {
+            std::time::Duration::from_millis(50).min(timeout)
+        } else {
+            timeout
+        };
+        let taken = Self::lock_within(path, wait);
+        let mut held = held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &taken {
+            Err(e) if Self::held_by_another(e) => {
+                held.insert(path.to_path_buf());
+            }
+            _ => {
+                held.remove(path);
+            }
+        }
+        taken
+    }
+
+    /// [`lock_within`](Self::lock_within) the usual time
+    #[cfg(test)]
+    fn lock(path: &Path) -> Result<std::fs::File> {
+        Self::lock_within(path, LOCK_TIMEOUT)
     }
 
     /// Take the exclusive lock (released when the returned file is dropped).
@@ -178,10 +194,7 @@ impl RevocationList {
     /// replace the lock anyway), so no other user, e.g. the VPN server's in
     /// the directory's group, can open it to hold the lock and block every
     /// revocation.
-    fn lock(path: &Path) -> Result<std::fs::File> {
-        Self::lock_within(path, LOCK_TIMEOUT)
-    }
-
+    /// Waits up to `timeout` for another holder.
     fn lock_within(path: &Path, timeout: std::time::Duration) -> Result<std::fs::File> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -189,10 +202,15 @@ impl RevocationList {
             // one the upgrade cleared; opened again, as one replaced below)
             let Some(lock) = Self::lock_until(path, timeout, deadline)? else {
                 if std::time::Instant::now() >= deadline {
-                    return Err(ConfigError::ValidationError(format!(
-                        "{} kept changing while it was opened (waited {:?})",
-                        path.with_extension("json.lock").display(),
-                        timeout
+                    // (contention, e.g. a stale lock cleared meanwhile: one to
+                    // try again, as one another holds)
+                    return Err(ConfigError::IoError(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        format!(
+                            "{} kept changing while it was opened (waited {:?})",
+                            path.with_extension("json.lock").display(),
+                            timeout
+                        ),
                     )));
                 }
                 // (paused, as for a held lock: never spinning on one a
@@ -210,10 +228,15 @@ impl RevocationList {
                 let named = std::fs::symlink_metadata(path.with_extension("json.lock"));
                 if !named.is_ok_and(|n| n.dev() == held.dev() && n.ino() == held.ino()) {
                     if std::time::Instant::now() >= deadline {
-                        return Err(ConfigError::ValidationError(format!(
-                            "{} kept changing while it was locked (waited {:?})",
-                            path.with_extension("json.lock").display(),
-                            timeout
+                        // (contention, e.g. a stale lock cleared meanwhile: one to
+                        // try again, as one another holds)
+                        return Err(ConfigError::IoError(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            format!(
+                                "{} kept changing while it was locked (waited {:?})",
+                                path.with_extension("json.lock").display(),
+                                timeout
+                            ),
                         )));
                     }
                     drop(lock);
@@ -932,6 +955,18 @@ mod tests {
         assert!(
             later.elapsed() < std::time::Duration::from_millis(150),
             "waited in full again while still held"
+        );
+        // (a revoke, too: never a full wait in the process-wide lock again)
+        let revoke = std::time::Instant::now();
+        assert!(
+            RevocationList::update_within(&path, std::time::Duration::from_secs(30), |list| {
+                list.revoke("alice")
+            })
+            .is_err()
+        );
+        assert!(
+            revoke.elapsed() < std::time::Duration::from_secs(5),
+            "a revoke waited in full"
         );
         // (once free, taken; held again later: a full wait first)
         drop(held_lock);
