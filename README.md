@@ -83,18 +83,19 @@ Requirements and migration:
 ### Docker (Fastest)
 
 ```bash
-# Pull and run
+# The VPN server alone (never given the admin password, nor the CA key)
 docker run -d \
   --name corevpn \
   --cap-add NET_ADMIN \
   --device /dev/net/tun \
   -p 1194:1194/udp \
-  -p 8080:8080 \
-  -e COREVPN_ADMIN_PASSWORD=changeme \
   ghcr.io/quinnjr/corevpn:latest
-
-# Access web UI at http://localhost:8080
 ```
+
+The web UI, which holds the CA key and issues client configs, runs in a
+container of its own: start both with Docker Compose
+(`COREVPN_ADMIN_PASSWORD=... docker compose -f deploy/docker-compose.yaml up -d`),
+then open http://localhost:8080.
 
 ### One-Line Install (Linux)
 

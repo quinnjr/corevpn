@@ -50,9 +50,12 @@ depend() {
 
 # env_read FILE VAR: VAR's value in FILE, read as the shell would read its
 # NAME=value lines (the last assignment, quotes and escapes resolved, a
-# comment after a blank dropped), but never run: a value the shell would
-# expand or run (`$`, a backquote, a command after it), a quote left open,
-# or a line a value carries on is refused, the value never shown
+# comment after a blank dropped), but never run. The whole file is refused,
+# the value never shown, unless every line is blank, a comment, or one
+# plain [export] NAME=value assignment the shell reads without expanding or
+# running anything (`$`, a backquote, a command or another assignment after
+# it) and without a quote left open: on any other, e.g. a heredoc's or
+# `readonly`'s, what the shell sets cannot be told, as setup refuses it
 env_read() {
     if [ ! -f "$1" ]; then
         return 0
@@ -112,22 +115,25 @@ env_read() {
             return "OK" out
         }
         { sub(/\r$/, "") }
+        /^[ \t]*(#.*)?$/ { next }
         /^[ \t]*(export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=/ {
             v = $0
             sub(/^[^=]*=/, "", v)
             r = word(v)
-            if (r == "OPEN") { open = 1 }
+            if (r !~ /^OK/) { unclear = 1 }
             if ($0 ~ ("^[ \t]*(export[ \t]+)?" ENVIRON["VAR"] "=")) { last = r }
+            next
         }
+        { unclear = 1 }
         END {
-            if (open || last ~ /^(BAD|OPEN)$/) { print "BAD"; exit }
+            if (unclear) { print "BAD"; exit }
             printf "%s", last
         }' "$1")" || return 1
     case "${er_out}" in
         BAD)
-            eerror "$2 in $1 (or a value there carried over lines) is not one this"
-            eerror "script can read without running it: write one NAME=value per line,"
-            eerror "quoted with '...' where it holds blanks, \$ or quotes"
+            eerror "$1 is not one this script can read without running it, so"
+            eerror "$2 there cannot be told: write only NAME=value lines (and"
+            eerror "comments), quoted with '...' where a value holds blanks, \$ or quotes"
             return 1
             ;;
     esac
@@ -172,6 +178,11 @@ dir_safe() {
 }
 
 start_pre() {
+    # (the web UI's admin password, which an exported conf.d or rc.conf
+    # setting may pass on, never reaches the server, as systemd's units
+    # unset it: with it, a compromised server could sign in to the web UI
+    # and have it issue the certificates its missing CA key cannot)
+    unset COREVPN_ADMIN_PASSWORD
     # The CA key's and revocation list's places, as systemd's units take
     # them: from the environment file beside the config this service runs
     # (/etc/corevpn/environment for the main one, an instance's own for
