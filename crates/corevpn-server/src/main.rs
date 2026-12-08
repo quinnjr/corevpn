@@ -641,8 +641,21 @@ async fn run_doctor(
         };
 
         print!("Checking data directory... ");
+        // (a link to nothing, e.g. to a volume not mounted: its mount to
+        // restore, never a new directory, nor setup over its PKI)
+        let data_dir_dangling = std::fs::metadata(data_dir)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && std::fs::symlink_metadata(data_dir).is_ok();
         match there(data_dir, &mut notes) {
             Some(true) => println!("{} {:?} exists", CHECK, data_dir),
+            Some(false) if data_dir_dangling => {
+                let problem = format!(
+                    "{} is a link to nothing: check what is mounted there, or restore it",
+                    data_dir.display()
+                );
+                println!("{} {}", CROSS, problem);
+                issues.push(problem);
+            }
             Some(false) => {
                 println!("{} {:?} not found", CROSS, data_dir);
                 issues.push(format!("Create data directory: mkdir -p {:?}", data_dir));
@@ -699,6 +712,17 @@ async fn run_doctor(
             );
             println!("{} {}", CROSS, problem);
             issues.push(problem);
+        } else if data_dir_dangling || key_place_unsure {
+            // (its data directory not there to look in, or its key's place
+            // unclear: one to restore, never setup advised over a CA that
+            // may well be there)
+            let problem = format!(
+                "No CA certificate at {}: restore it (or the mount of its directory); \
+                 setup only where this is a new install, as it makes a new CA",
+                config.ca_cert_path().display()
+            );
+            println!("{} {}", CROSS, problem);
+            issues.push(problem);
         } else {
             println!("{} Not found", CROSS);
             issues.push("Run 'corevpn-server setup' to initialize PKI".to_string());
@@ -707,23 +731,31 @@ async fn run_doctor(
         // (the CA key, where the services take it: issuing needs it)
         print!("Checking CA key... ");
         match corevpn_config::generator::open_regular_file(&config.ca_key_path()) {
+            Ok(_) if key_place_unsure => println!(
+                "{} Found at {}, which may not be where the services take it (see above)",
+                WARN,
+                config.ca_key_path().display()
+            ),
             Ok(_) => println!("{} Found", CHECK),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && key_place_unsure => {
-                println!(
-                    "{} Not at {} (where the services take it is unclear)",
-                    WARN,
-                    config.ca_key_path().display()
-                );
-                notes.push(format!(
-                    "No CA key at {}, but where the services take it could not be told \
-                     (see above): check COREVPN_CA_KEY there",
-                    config.ca_key_path().display()
-                ));
-            }
+            // (the web UI's alone, which a server's container or pod never
+            // holds, and may be kept elsewhere: a note, never a failure;
+            // a missing CA certificate, which the server needs, is the
+            // issue)
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let problem = missing_ca_key(&config.ca_key_path(), &config.ca_cert_path());
-                println!("{} {}", CROSS, problem);
-                issues.push(problem);
+                let problem = if key_place_unsure {
+                    format!(
+                        "No CA key at {}, but where the services take it could not be told \
+                         (see above): check COREVPN_CA_KEY there",
+                        config.ca_key_path().display()
+                    )
+                } else {
+                    format!(
+                        "{} (where the web UI runs, e.g. its own container, check it there)",
+                        missing_ca_key(&config.ca_key_path(), &config.ca_cert_path())
+                    )
+                };
+                println!("{} {}", WARN, problem);
+                notes.push(problem);
             }
             // (the web UI's alone to read: a note for any other user)
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -931,14 +963,20 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_ca_key_is_an_issue() {
+    fn a_missing_ca_key_is_a_note_and_setup_never_advised_where_unsure() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = corevpn_config::ServerConfig::default_config("");
         config.server.data_dir = dir.path().to_path_buf();
         std::fs::write(config.ca_cert_path(), "c").unwrap();
+        // (the web UI's, which a server's container never holds: a note)
         let issues = doctor_issues(config.clone());
-        assert!(issues.iter().any(|i| i.contains("No CA key")), "{issues:?}");
-        // (where the services take it unclear: a note, never a failure)
+        assert!(
+            !issues.iter().any(|i| i.contains("No CA key")),
+            "{issues:?}"
+        );
+        // (where the services take it unclear: a note, never a failure;
+        // nor setup advised for a missing certificate)
+        std::fs::remove_file(config.ca_cert_path()).unwrap();
         let issues = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -951,6 +989,10 @@ mod tests {
             .unwrap();
         assert!(
             !issues.iter().any(|i| i.contains("No CA key")),
+            "{issues:?}"
+        );
+        assert!(
+            !issues.iter().any(|i| i.contains("corevpn-server setup")),
             "{issues:?}"
         );
     }
@@ -1008,6 +1050,16 @@ mod tests {
             issues
                 .iter()
                 .any(|i| i.contains("Cannot read the CA certificate")),
+            "{issues:?}"
+        );
+        // (a data directory that is a link to nothing: never setup)
+        let mut linked = config.clone();
+        linked.server.data_dir = dir.path().join("unmounted");
+        std::os::unix::fs::symlink(dir.path().join("mnt"), &linked.server.data_dir).unwrap();
+        let issues = doctor_issues(linked);
+        assert!(!setup(&issues), "{issues:?}");
+        assert!(
+            issues.iter().any(|i| i.contains("link to nothing")),
             "{issues:?}"
         );
         // (a relative data_dir, checked away from `/`, where the tests
