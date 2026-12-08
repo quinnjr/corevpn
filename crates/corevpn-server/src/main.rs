@@ -295,10 +295,20 @@ fn ca_certificate_problem(path: &std::path::Path, key: &std::path::Path) -> Opti
             // (none: the CA key's check says so; one it cannot look at,
             // e.g. in a directory this user cannot search, may well be
             // there, so the missing certificate is said too)
-            if std::fs::symlink_metadata(key)
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            {
-                return None;
+            let seen = match std::fs::symlink_metadata(key) {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(_) => false,
+            };
+            // (a key this user cannot look at never said to be there)
+            if !seen {
+                return Some(format!(
+                    "No CA certificate at {}; whether the CA key {} is there could not be \
+                     told as this user: if it is, client configs cannot be issued until the \
+                     certificate is restored (check as root, or what is mounted there)",
+                    path.display(),
+                    key.display()
+                ));
             }
             return Some(format!(
                 "No CA certificate at {}, beside the CA key {}: client configs cannot be \
@@ -1255,7 +1265,16 @@ mod tests {
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
         // (root looks anyway: there it is missing)
         if !nix::unistd::geteuid().is_root() {
-            assert!(unseen.is_some_and(|s| s.contains("No CA certificate")));
+            assert!(
+                unseen
+                    .as_ref()
+                    .is_some_and(|s| s.contains("No CA certificate"))
+            );
+            // (the key never said to be there, unseen)
+            assert!(
+                unseen.is_some_and(|s| s.contains("could not be told")),
+                "the key said to be there"
+            );
         }
         std::fs::write(&key, "k").unwrap();
         let ca = corevpn_crypto::CertificateAuthority::new("CA", "Org", 30).unwrap();

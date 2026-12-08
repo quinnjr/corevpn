@@ -592,8 +592,8 @@ env_overrides() {
         "${soh}"*) as_written=1 value="${value#?}" aw_line="${value%%"${soh}"*}" \
             value="${value#*"${soh}"}" ;;
     esac
-    if [ -z "${value}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ] \
-        && [ "$3" = COREVPN_CA_KEY ] && runs_main /etc/conf.d/corevpn-web; then
+    if [ -z "${value}" ] && [ -d /run/openrc ] && [ "$3" = COREVPN_CA_KEY ] \
+        && runs_config /etc/conf.d/corevpn-web "$1"; then
         # (the CA key is the web UI's alone, as its script and setup take
         # it: the server's conf.d, which the server never reads it from,
         # need not agree)
@@ -606,8 +606,9 @@ env_overrides() {
         if [ -n "${value}" ]; then
             env_files=/etc/conf.d/corevpn-web
         fi
-    elif [ -z "${value}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ] \
-        && [ "$3" != COREVPN_CA_KEY ]; then
+    elif [ -z "${value}" ] && [ -d /run/openrc ] && [ "$3" != COREVPN_CA_KEY ] \
+        && { runs_config /etc/conf.d/corevpn-server "$1" \
+            || runs_config /etc/conf.d/corevpn-web "$1"; }; then
         # (never the CA key, the web UI's alone: where no web UI runs this
         # config, the environment file above alone gives it, as setup and
         # effective take it)
@@ -618,11 +619,11 @@ env_overrides() {
         web_value=""
         rv_server=""
         rv_web=""
-        if runs_main /etc/conf.d/corevpn-server; then
+        if runs_config /etc/conf.d/corevpn-server "$1"; then
             rv_server=1
             server_value="$(env_value /etc/conf.d/corevpn-server "$3" mark)"
         fi
-        if runs_main /etc/conf.d/corevpn-web; then
+        if runs_config /etc/conf.d/corevpn-web "$1"; then
             rv_web=1
             web_value="$(env_value /etc/conf.d/corevpn-web "$3" mark)"
         fi
@@ -1210,12 +1211,26 @@ conf_config() {
     esac
 }
 
-# runs_main CONFD: whether the service whose conf.d file is CONFD runs the
-# main config, as its script takes COREVPN_CONFIG (one that cannot be read
-# plainly: taken to, so its values are still compared, never skipped)
-runs_main() {
-    rm_v="$(env_value "$1" COREVPN_CONFIG)" || return 0
-    [ "$(norm "$(conf_config "${rm_v}")")" = /etc/corevpn/config.toml ]
+# runs_config CONFD CONFIG: whether the main service whose conf.d file is
+# CONFD runs CONFIG, as its script takes COREVPN_CONFIG, by the place each
+# names (links, `.` and `//` resolved, as setup and the init scripts
+# compare them); one that cannot be read plainly: taken to run the main
+# config, so its values are still compared there, never skipped
+runs_config() {
+    rc_b="$(norm "$2")"
+    rc_r="$(readlink -f -- "${rc_b}" 2>/dev/null)"
+    if [ -n "${rc_r}" ]; then
+        rc_b="${rc_r}"
+    fi
+    if ! rc_v="$(env_value "$1" COREVPN_CONFIG)"; then
+        rc_v=/etc/corevpn/config.toml
+    fi
+    rc_a="$(norm "$(conf_config "${rc_v}")")"
+    rc_r="$(readlink -f -- "${rc_a}" 2>/dev/null)"
+    if [ -n "${rc_r}" ]; then
+        rc_a="${rc_r}"
+    fi
+    [ "${rc_a}" = "${rc_b}" ]
 }
 
 # unit_of CONFIG: the systemd unit running CONFIG's VPN server
@@ -2032,17 +2047,17 @@ effective() {
             "$(dirname "$1")/environment" 2>/dev/null; then
         v=""
     fi
-    if [ -z "${v}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
+    if [ -z "${v}" ] && [ -d /run/openrc ]; then
         # (the CA key as the web UI takes it, the list as the server does,
         # else the web UI; each conf.d only where its service runs this
         # config, as env_overrides reads them)
         if [ "$5" = COREVPN_CA_KEY ]; then
-            if runs_main /etc/conf.d/corevpn-web; then
+            if runs_config /etc/conf.d/corevpn-web "$1"; then
                 v="$(env_value /etc/conf.d/corevpn-web "$5")"
             fi
-        elif runs_main /etc/conf.d/corevpn-server; then
+        elif runs_config /etc/conf.d/corevpn-server "$1"; then
             v="$(env_value /etc/conf.d/corevpn-server "$5")"
-        elif runs_main /etc/conf.d/corevpn-web; then
+        elif runs_config /etc/conf.d/corevpn-web "$1"; then
             v="$(env_value /etc/conf.d/corevpn-web "$5")"
         fi
     fi

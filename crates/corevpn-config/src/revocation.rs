@@ -91,13 +91,16 @@ impl RevocationList {
     /// share, or that is not there) or another process holding it, never a
     /// lock file refused for what it is
     fn expected_lock_failure(e: &ConfigError) -> bool {
+        // (a filesystem without locks, e.g. NFS without lockd: ENOLCK, or
+        // EOPNOTSUPP, for its place too)
         matches!(e, ConfigError::IoError(io) if matches!(
             io.kind(),
             std::io::ErrorKind::ReadOnlyFilesystem
                 | std::io::ErrorKind::PermissionDenied
                 | std::io::ErrorKind::NotFound
                 | std::io::ErrorKind::WouldBlock
-        ))
+                | std::io::ErrorKind::Unsupported
+        ) || io.raw_os_error() == Some(libc::ENOLCK))
     }
 
     /// Load, change and save the list under an exclusive file lock, so
@@ -938,6 +941,12 @@ mod tests {
         }
         assert!(!RevocationList::expected_lock_failure(
             &ConfigError::ValidationError("has other names".into())
+        ));
+        assert!(RevocationList::expected_lock_failure(
+            &ConfigError::IoError(std::io::Error::from_raw_os_error(libc::ENOLCK))
+        ));
+        assert!(RevocationList::expected_lock_failure(
+            &ConfigError::IoError(ErrorKind::Unsupported.into())
         ));
         assert!(!RevocationList::expected_lock_failure(
             &ConfigError::IoError(ErrorKind::InvalidData.into())
