@@ -204,8 +204,23 @@ async fn main() -> Result<()> {
             show_status(&server_config).await?;
         }
         Commands::Doctor { config } => {
-            let config_result = ServerConfig::load(&config);
-            run_doctor(&config, config_result).await?;
+            let mut config_result = ServerConfig::load(&config);
+            // (the CA key the services use, from their environment files,
+            // as `client` takes it: never `data_dir/ca.key` said missing,
+            // and setup advised, beside a key kept elsewhere)
+            let mut environment_problem = None;
+            if let Ok(server_config) = &mut config_result {
+                if let Err(e) =
+                    setup::follow_service_environment(&config, server_config, &["COREVPN_CA_KEY"])
+                {
+                    environment_problem = Some(format!("{e:#}"));
+                }
+            }
+            let issues = run_doctor(&config, config_result, environment_problem).await?;
+            // (a failing exit, for scripts and monitoring that run it)
+            if !issues.is_empty() {
+                std::process::exit(1);
+            }
         }
         Commands::Web { config, listen } => {
             let server_config = ServerConfig::load(&config)
@@ -217,6 +232,29 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// What to say of a CA key missing at `key`: setup advised only where
+/// there is no CA certificate at `cert` either; beside one, the key is to
+/// be restored (a new CA would leave every client config issued unable to
+/// verify)
+fn missing_ca_key(key: &std::path::Path, cert: &std::path::Path) -> String {
+    if std::fs::symlink_metadata(cert).is_ok() {
+        format!(
+            "No CA key at {}, beside the CA certificate {}: client configs cannot be \
+             issued until it is there (check what is mounted there and security.ca_key / \
+             COREVPN_CA_KEY, or restore it from a backup; setup would make a new CA, \
+             which no client issued before verifies)",
+            key.display(),
+            cert.display()
+        )
+    } else {
+        format!(
+            "No CA key at {}: client configs cannot be issued until there is one (run \
+             setup, or check security.ca_key / COREVPN_CA_KEY)",
+            key.display()
+        )
+    }
 }
 
 /// Why client configs cannot be issued from the CA certificate at `path`,
@@ -422,11 +460,7 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
     let ca_key = config.ca_key_path();
     if let Err(e) = corevpn_config::generator::open_regular_file(&ca_key) {
         if e.kind() == std::io::ErrorKind::NotFound {
-            warn!(
-                "No CA key at {}: client configs cannot be issued until there is one \
-                 (run setup, or check security.ca_key / COREVPN_CA_KEY)",
-                ca_key.display()
-            );
+            warn!("{}", missing_ca_key(&ca_key, &config.ca_cert_path()));
         } else if e.kind() == std::io::ErrorKind::PermissionDenied {
             error!(
                 "Cannot read the CA key {}: {e}. Client configs cannot be issued until this \
@@ -515,6 +549,7 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
 async fn run_doctor(
     _config_path: &std::path::Path,
     config_result: Result<ServerConfig, corevpn_config::ConfigError>,
+    environment_problem: Option<String>,
 ) -> Result<Vec<String>> {
     use console::{Emoji, style};
 
@@ -527,6 +562,12 @@ async fn run_doctor(
     println!();
 
     let mut issues = Vec::new();
+    // (where the services' environment files could not be followed: said,
+    // the config's own places checked)
+    if let Some(problem) = environment_problem {
+        println!("{} {problem}", WARN);
+        issues.push(problem);
+    }
 
     // Check config file
     print!("Checking configuration file... ");
@@ -681,7 +722,9 @@ async fn run_doctor(
                 }
             }
         }
-
+    }
+    // (these need no data directory: checked whatever it is)
+    if let Ok(config) = &config_result {
         // Check network
         print!("Checking network configuration... ");
         if config.network.subnet.parse::<ipnet::Ipv4Net>().is_ok() {
@@ -738,7 +781,11 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            let _ = runtime.block_on(super::run_doctor(std::path::Path::new("x"), Ok(config)));
+            let _ = runtime.block_on(super::run_doctor(
+                std::path::Path::new("x"),
+                Ok(config),
+                None,
+            ));
             let _ = done.send(());
         });
         assert!(
@@ -755,7 +802,11 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(super::run_doctor(std::path::Path::new("x"), Ok(config)))
+            .block_on(super::run_doctor(
+                std::path::Path::new("x"),
+                Ok(config),
+                None,
+            ))
             .unwrap()
     }
 
@@ -790,8 +841,24 @@ mod tests {
         // (a relative data_dir, checked away from `/`, where the tests
         // never run: refused, never setup)
         config.server.data_dir = std::path::PathBuf::from("var/lib/corevpn");
+        config.network.subnet = "not a subnet".to_string();
         let issues = doctor_issues(config);
         assert!(!setup(&issues), "{issues:?}");
+        // (the checks that need no data directory still made)
+        assert!(issues.iter().any(|i| i.contains("subnet")), "{issues:?}");
+    }
+
+    #[test]
+    fn a_missing_ca_key_beside_a_certificate_is_to_be_restored_not_set_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, cert) = (dir.path().join("ca.key"), dir.path().join("ca.crt"));
+        assert!(super::missing_ca_key(&key, &cert).contains("run setup"));
+        std::fs::write(&cert, "c").unwrap();
+        let said = super::missing_ca_key(&key, &cert);
+        assert!(
+            !said.contains("run setup") && said.contains("restore"),
+            "{said}"
+        );
     }
 
     #[test]

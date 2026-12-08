@@ -930,18 +930,24 @@ fn packaged_environment(
     let config = &cwd.map_or_else(|| config.to_path_buf(), |cwd| absolute_from(config, cwd));
     let masked =
         |unit: &&str| std::fs::canonicalize(unit).is_ok_and(|real| real == Path::new("/dev/null"));
-    // (a systemd unit masked anywhere, e.g. in /etc/systemd/system over
-    // the packaged one in /usr/lib: none of systemd's counts)
-    let systemd_masked = units
-        .iter()
-        .any(|unit| unit.ends_with(".service") && masked(unit));
+    let unit = systemd_unit_of(config, etc, Role::Server)?;
+    // (the main server's unit masked anywhere, e.g. in /etc/systemd/system
+    // over the packaged one in /usr/lib: none of systemd's counts for the
+    // main config; an instance runs from corevpn-server@.service, which
+    // that mask leaves alone)
+    let systemd_masked = unit == "corevpn-server.service"
+        && units
+            .iter()
+            .any(|unit| unit.ends_with(".service") && masked(unit));
     // (a link to nothing, e.g. a stale one in /etc/systemd/system: none)
     let installed = |unit: &&str| {
         std::fs::metadata(unit).is_ok()
             && !masked(unit)
             && !(systemd_masked && unit.ends_with(".service"))
     };
-    (units.iter().any(installed) && systemd_unit_of(config, etc, Role::Server).is_some())
+    units
+        .iter()
+        .any(installed)
         .then(|| environment_beside(config))
 }
 
@@ -2281,6 +2287,12 @@ mod tests {
         std::fs::write(&packaged, "").unwrap();
         let both = [unit.to_str().unwrap(), packaged.to_str().unwrap()];
         assert_eq!(packaged_environment(&config, None, &etc, &both), None);
+        // (an instance's, the main unit masked: its own, as
+        // corevpn-server@.service runs it)
+        assert_eq!(
+            packaged_environment(&etc.join("lab/config.toml"), None, &etc, &both).map(|e| e.files),
+            Some(vec![etc.join("lab/environment")])
+        );
         std::fs::remove_file(&unit).unwrap();
         assert!(packaged_environment(&config, None, &etc, &both).is_some());
         std::fs::write(&unit, "").unwrap();
