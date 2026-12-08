@@ -104,9 +104,12 @@ impl RevocationList {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match &taken {
                 Err(e) if Self::held_by_another(e) => {
-                    // (each timed-out wait starts a new window, so a holder stuck
-                    // for good never has requests wait in turn again)
-                    held.insert(path.to_path_buf(), std::time::Instant::now());
+                    // (a full wait timed out starts a new window, so a holder
+                    // stuck for good never has requests wait in turn again; a
+                    // short retry missed within one never extends it)
+                    if !recently_held {
+                        held.insert(path.to_path_buf(), std::time::Instant::now());
+                    }
                 }
                 _ => {
                     held.remove(path);
@@ -931,6 +934,22 @@ mod tests {
         assert!(
             third_started.elapsed() < std::time::Duration::from_millis(150),
             "a new window after a timed-out wait"
+        );
+        // (short retries missed within the window never extend it: once it
+        // ends, a full wait again; the window opened as the full wait above
+        // ended, at about `third_started`)
+        while third_started.elapsed() < std::time::Duration::from_millis(120) {
+            assert!(RevocationList::with_lock_within(&path, short, read).is_err());
+        }
+        let window_end = std::time::Duration::from_millis(230);
+        if let Some(left) = window_end.checked_sub(third_started.elapsed()) {
+            std::thread::sleep(left);
+        }
+        let fourth_started = std::time::Instant::now();
+        assert!(RevocationList::with_lock_within(&path, short, read).is_err());
+        assert!(
+            fourth_started.elapsed() >= std::time::Duration::from_millis(150),
+            "the window was extended by short retries"
         );
     }
 
