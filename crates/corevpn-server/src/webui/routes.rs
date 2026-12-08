@@ -1032,19 +1032,21 @@ mod tests {
         }
         // (no credentials: 401 with a password set; none set, 503 with no
         // Basic-auth challenge, as no login could pass)
-        let unset = std::env::var_os(super::super::ADMIN_PASSWORD_ENV).is_none();
+        // (as the environment has it: none set, or one the web UI refuses, e.g.
+        // empty or published, is unusable)
+        let unusable = super::super::auth::auth_problem().is_some();
         for uri in ["/admin", "/admin/clients", "/"] {
             let page = router.clone().oneshot(get(uri)).await.unwrap();
-            assert_eq!(page.status(), if unset { 503 } else { 401 }, "{uri}");
+            assert_eq!(page.status(), if unusable { 503 } else { 401 }, "{uri}");
             assert_eq!(
                 page.headers()
                     .contains_key(axum::http::header::WWW_AUTHENTICATE),
-                !unset,
+                !unusable,
                 "{uri}"
             );
         }
         // (saying why, here none being set)
-        if std::env::var_os(super::super::ADMIN_PASSWORD_ENV).is_none() {
+        if unusable {
             let page = router.clone().oneshot(get("/admin")).await.unwrap();
             let body = axum::body::to_bytes(page.into_body(), 64 * 1024)
                 .await

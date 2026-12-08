@@ -1467,7 +1467,8 @@ fn next_steps(
         lines.push((StepLine::Heading, "2. Generate a client config:"));
         lines.push((
             StepLine::Note,
-            "from the web UI, or in the web pod, as the Helm notes say",
+            "from the web UI, in the web pod, or, without a web UI, where the PKI was \
+             made, as the Helm notes say",
         ));
     } else {
         let init = systemd || openrc;
