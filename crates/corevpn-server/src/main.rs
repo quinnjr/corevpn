@@ -3,7 +3,7 @@
 //! A secure, OpenVPN-compatible VPN server with OAuth2 support.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -190,7 +190,7 @@ async fn main() -> Result<()> {
             setup_cli_logging();
             let path = server_config.revocation_list_path();
             corevpn_config::RevocationList::update(&path, |list| list.revoke(&user))
-                .with_context(|| format!("Failed to update {:?}", path))?;
+                .map_err(|e| revoke_failure(e, &path, &user))?;
             println!(
                 "Revoked all certificates issued to {:?} (list: {:?}). Running servers \
                  refuse them and disconnect connected sessions within a few seconds.",
@@ -1001,9 +1001,41 @@ async fn run_doctor(
     Ok(issues)
 }
 
+/// The error for a revocation of `user` in the list at `path` that failed
+/// with `e`: a lock another process holds says to try again, never taken
+/// for a list that could not be written
+fn revoke_failure(e: corevpn_config::ConfigError, path: &Path, user: &str) -> anyhow::Error {
+    if corevpn_config::RevocationList::held_by_another(&e) {
+        anyhow::anyhow!(
+            "{e}: another process (e.g. a revoke still running) holds the lock of {path:?}; \
+             {user:?} is NOT revoked: try again shortly"
+        )
+    } else {
+        anyhow::Error::new(e).context(format!("Failed to update {path:?}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
+    #[test]
+    fn a_revoke_on_a_held_lock_says_to_try_again() {
+        let path = std::path::Path::new("/l/revoked-clients.json");
+        let held = super::revoke_failure(
+            corevpn_config::ConfigError::IoError(std::io::ErrorKind::WouldBlock.into()),
+            path,
+            "alice",
+        );
+        assert!(format!("{held:#}").contains("try again"));
+        let other = super::revoke_failure(
+            corevpn_config::ConfigError::IoError(std::io::ErrorKind::PermissionDenied.into()),
+            path,
+            "alice",
+        );
+        assert!(!format!("{other:#}").contains("try again"));
+        assert!(format!("{other:#}").contains("Failed to update"));
+    }
+
     #[test]
     fn doctor_never_hangs_on_a_fifo_at_the_ca_certificate() {
         let dir = tempfile::tempdir().unwrap();

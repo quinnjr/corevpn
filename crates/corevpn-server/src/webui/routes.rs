@@ -119,6 +119,11 @@ impl ClientsQuery {
                     "Revocation FAILED: the revoked-clients list could not be written \
                      (see the server log). The client is NOT revoked."
                 }
+                "revoke_locked" => {
+                    "Revocation FAILED: another process (e.g. a revoke still running) \
+                     holds the revoked-clients list's lock. The client is NOT revoked: \
+                     try again shortly."
+                }
                 _ => "The action failed.",
             }));
         }
@@ -312,18 +317,38 @@ async fn revoke(state: WebUiState, id: String, csrf_token: String) -> Redirect {
     // drop connected sessions using them; a later reissue is valid.
     let path = state.config.revocation_list_path();
     let user = id.clone();
-    let result =
-        blocking(move || corevpn_config::RevocationList::update(&path, |list| list.revoke(&user)))
-            .await;
+    // (the failure's kind kept before `blocking` makes it text)
+    let result = blocking(move || {
+        Ok::<_, std::convert::Infallible>(
+            corevpn_config::RevocationList::update(&path, |list| list.revoke(&user))
+                .map_err(|e| (revoke_failure(&e), e.to_string())),
+        )
+    })
+    .await;
     match result {
-        Ok(_) => {
+        Ok(Ok(_)) => {
             tracing::info!("Revoked client certificates for {}", id);
             Redirect::to("/admin/clients?revoked=1")
+        }
+        Ok(Err((kind, e))) => {
+            tracing::error!("Failed to revoke client {}: {}", id, e);
+            Redirect::to(&format!("/admin/clients?error={kind}"))
         }
         Err(e) => {
             tracing::error!("Failed to revoke client {}: {}", id, e);
             Redirect::to("/admin/clients?error=revoke_failed")
         }
+    }
+}
+
+/// The notice for a revocation that failed with `e`: a lock another
+/// process holds is one to try again, never taken for a list that could
+/// not be written
+fn revoke_failure(e: &corevpn_config::ConfigError) -> &'static str {
+    if corevpn_config::RevocationList::held_by_another(e) {
+        "revoke_locked"
+    } else {
+        "revoke_failed"
     }
 }
 
@@ -965,6 +990,23 @@ mod tests {
             query(None, Some("revoke_failed")).notice(),
             Some(Notice::Error(text)) if text.contains("NOT revoked")
         ));
+        assert!(matches!(
+            query(None, Some("revoke_locked")).notice(),
+            Some(Notice::Error(text)) if text.contains("NOT revoked") && text.contains("try again")
+        ));
+        // (a held lock: one to try again; any other failure: not written)
+        assert_eq!(
+            super::revoke_failure(&corevpn_config::ConfigError::IoError(
+                std::io::ErrorKind::WouldBlock.into()
+            )),
+            "revoke_locked"
+        );
+        assert_eq!(
+            super::revoke_failure(&corevpn_config::ConfigError::IoError(
+                std::io::ErrorKind::PermissionDenied.into()
+            )),
+            "revoke_failed"
+        );
         assert!(matches!(
             query(Some("1"), None).notice(),
             Some(Notice::Success(_))

@@ -843,16 +843,19 @@ set_env() {
     begin_critical
     for w in ${written}; do
         if ! mv -f "${w}.corevpn-tmp" "${w}"; then
-            unrestored=""
+            # (one per line, as a path may hold blanks; named, comma
+            # separated, in the warning)
+            unrestored="" unrestored_shown=""
             for d in ${done_renames}; do
                 if ! mv -f "${d}.corevpn-orig" "${d}"; then
-                    unrestored="${unrestored} ${d}"
+                    unrestored="${unrestored}${d}${nl}"
+                    unrestored_shown="${unrestored_shown}${unrestored_shown:+, }${d}"
                 fi
             done
             # (an original not put back is kept, for the admin to)
             for k in ${written}; do
-                case " ${unrestored} " in
-                    *" ${k} "*) ;;
+                case "${nl}${unrestored}" in
+                    *"${nl}${k}${nl}"*) ;;
                     *) unlink "${k}.corevpn-orig" 2>/dev/null ;;
                 esac
                 unlink "${k}.corevpn-tmp" 2>/dev/null
@@ -861,7 +864,7 @@ set_env() {
             set +f
             end_critical
             if [ -n "${unrestored}" ]; then
-                warn "could not rename over ${w}, nor put back${unrestored}: they name" \
+                warn "could not rename over ${w}, nor put back ${unrestored_shown}: they name" \
                      "$2 for $1; their originals are beside them, as .corevpn-orig:" \
                      "move each back yourself"
             else
@@ -1784,16 +1787,27 @@ restart_running() {
             if [ -n "${since}" ] && restarted_since "${unit}"; then
                 continue
             fi
-            if unit_do try-restart "${unit}" >/dev/null 2>&1 \
-                && [ "${unit}" = corevpn-server.service ]; then
-                main_restarted=1
+            if unit_do try-restart "${unit}" >/dev/null 2>&1; then
+                if [ "${unit}" = corevpn-server.service ]; then
+                    main_restarted=1
+                fi
+            elif [ "${unit}" = corevpn-server.service ]; then
+                warn "could not restart ${unit}: it is stopped, and the web UI, bound" \
+                     "to it, with it: run \`journalctl -u ${unit}\` to see why, then" \
+                     "start both"
+            else
+                warn "could not restart ${unit}: it is stopped: run" \
+                     "\`journalctl -u ${unit}\` to see why, then start it"
             fi
         done
         # (restarting the main server restarts the web UI with it, bound to
         # it: never a second time)
         if [ -z "${main_restarted:-}" ] && [ -z "${rr_refused}" ] \
             && { [ -z "${since}" ] || ! restarted_since corevpn-web.service; }; then
-            unit_do try-restart corevpn-web.service >/dev/null 2>&1 || true
+            if ! unit_do try-restart corevpn-web.service >/dev/null 2>&1; then
+                warn "could not restart corevpn-web.service: it is stopped: run" \
+                     "\`journalctl -u corevpn-web.service\` to see why, then start it"
+            fi
         fi
         if [ -n "${since}" ]; then
             rm -f /run/corevpn-restart-mark
