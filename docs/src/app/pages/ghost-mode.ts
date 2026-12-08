@@ -186,7 +186,8 @@ import { SeoService } from '../services/seo.service';
                   [code]="verifyOutput" />
 
                 <p>
-                  You can also use the admin API to check the current logging configuration:
+                  You can also check the logging mode in the config (in <code>deploy/</code>
+                  with the ghost Compose file, which runs no web UI):
                 </p>
 
                 <app-code-block
@@ -389,14 +390,11 @@ errors = true`;
 [2026-01-02T10:00:00Z INFO  corevpn_server] Logger: NullConnectionLogger
 [2026-01-02T10:00:00Z INFO  corevpn_server] Listening on 0.0.0.0:1194 (UDP)`;
 
-  apiCheck = `curl -s https://localhost:8443/api/v1/status | jq '.logging'
+  apiCheck = `grep -A1 '^\\[logging\\]' config/config.toml
 
-# Response:
-{
-  "mode": "none",
-  "ghost_mode": true,
-  "anonymization": null
-}`;
+# Output:
+[logging]
+mode = "none"`;
 
   ngOnInit(): void {
     this.seo.updateMeta({

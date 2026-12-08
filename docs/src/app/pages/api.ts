@@ -23,6 +23,12 @@ import { SeoService } from '../services/seo.service';
               clients, and configuration.
             </p>
 
+            <app-callout type="warning" title="Not yet available">
+              The web UI serves only its HTML pages and <code>/health</code> today: the JSON
+              <code>/api/v1</code> endpoints below describe a planned API that the current
+              release does not serve.
+            </app-callout>
+
             <app-callout type="info" title="Authentication">
               All API endpoints require authentication. Use HTTP Basic Auth or Bearer tokens
               obtained from the OAuth2 flow.
@@ -55,12 +61,13 @@ import { SeoService } from '../services/seo.service';
 
             <h2 id="health">Health Check</h2>
             <p>
-              Check server health and status. This endpoint does not require authentication.
+              Check that the web UI answers. This endpoint does not require authentication,
+              and is served today.
             </p>
 
             <div class="flex items-center gap-2 mb-3">
               <span class="badge badge-green">GET</span>
-              <code>/api/health</code>
+              <code>/health</code>
             </div>
 
             <app-code-block
@@ -69,7 +76,7 @@ import { SeoService } from '../services/seo.service';
 
             <h3>Response</h3>
             <app-code-block
-              language="json"
+              language="text"
               [code]="healthResponse" />
 
             <h2 id="status">Server Status</h2>
@@ -279,13 +286,9 @@ export class ApiComponent implements OnInit {
     { code: '500', meaning: 'Internal Server Error' },
   ];
 
-  healthCheck = `curl https://localhost:8443/api/health`;
+  healthCheck = `curl http://localhost:8080/health`;
 
-  healthResponse = `{
-  "status": "healthy",
-  "version": "0.1.0",
-  "uptime_seconds": 86400
-}`;
+  healthResponse = `ok`;
 
   statusCheck = `curl -u "admin:$COREVPN_ADMIN_PASSWORD" https://localhost:8443/api/v1/status`;
 

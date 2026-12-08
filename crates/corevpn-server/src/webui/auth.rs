@@ -40,10 +40,11 @@ pub fn password_problem(password: &str) -> Option<&'static str> {
     if trimmed.is_empty() {
         return Some("is empty");
     }
-    // (e.g. a Secret made from a file, ending in its newline: no login
-    // typed matches it, compared as it is)
-    if trimmed.len() != password.len() {
-        return Some("begins or ends with whitespace, which no login matches: remove it");
+    // (a line break at its end, e.g. a Secret made from a file with its
+    // newline: no login typed matches it, compared as it is; blanks are
+    // kept, as Basic auth sends them as typed)
+    if password.ends_with(['\n', '\r']) {
+        return Some("ends with a line break, which no login matches: remove it");
     }
     // (in any case: `Admin` or `CHANGEME` is as easily guessed)
     if PUBLISHED_PASSWORDS
@@ -197,9 +198,10 @@ mod tests {
         // (in any case)
         assert!(super::password_problem("Admin").is_some());
         assert!(super::password_problem("CHANGEME").is_some());
-        // (whitespace around it, which no login matches)
+        // (a line break at its end, which no login matches; blanks kept)
         assert!(super::password_problem("Zk3+q0r1/aB9xYw=\n").is_some());
-        assert!(super::password_problem(" Zk3+q0r1/aB9xYw=").is_some());
+        assert!(super::password_problem("Zk3+q0r1/aB9xYw=\r\n").is_some());
+        assert!(super::password_problem(" Zk3+q0r1/aB9xYw= ").is_none());
         // (every placeholder a hint or manifest printed)
         for placeholder in [
             "your-secure-password",

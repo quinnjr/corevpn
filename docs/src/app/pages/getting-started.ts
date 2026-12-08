@@ -231,12 +231,12 @@ docker compose -f docker-compose.ghost.yaml run --rm corevpn-admin
 # The VPN server, with no logging
 docker compose -f docker-compose.ghost.yaml up -d`;
 
-  cliGenerate = `# Generate a new client configuration
-docker exec corevpn corevpn-cli client create --name "my-laptop"
-
-# The .ovpn file will be output to stdout
-# Or save directly to a file:
-docker exec corevpn corevpn-cli client create --name "my-laptop" > my-laptop.ovpn`;
+  cliGenerate = `# In deploy/: issued by the web UI's container, the only one with the CA
+# key, and saved private (it holds the client's private key), never over a
+# file that is there
+(umask 077; set -C; cfg="$(docker compose exec -T corevpn-web \\
+  corevpn-server client --user my-laptop --output /dev/stdout)" \\
+  && printf '%s\\n' "$cfg" > my-laptop.ovpn)`;
 
   openvpnConnect = `# Linux
 sudo openvpn --config my-laptop.ovpn
