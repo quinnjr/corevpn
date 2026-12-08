@@ -659,14 +659,23 @@ env_overrides() {
         return 1
     fi
     # (shell syntax, e.g. `${DIR}/ca.key`, which the services' shell may
-    # expand: the admin's own setting, never read literally or rewritten)
+    # expand: the admin's own setting, never read literally or rewritten;
+    # systemd's EnvironmentFile= expands no `$` or backquote, so there the
+    # path is the one written, checked as any other)
+    shell_syntax=""
     case "${value}" in
-        *'$'* | *'`'* | *\\*)
-            warn "${file} sets $3 with shell syntax (${value}): left as it is;" \
-                 "make sure it names a place out of the VPN server's reach"
-            return 0
+        *\\*) shell_syntax=1 ;;
+        *'$'* | *'`'*)
+            if [ -d /run/openrc ]; then
+                shell_syntax=1
+            fi
             ;;
     esac
+    if [ -n "${shell_syntax}" ]; then
+        warn "${file} sets $3 with shell syntax (${value}): left as it is;" \
+             "make sure it names a place out of the VPN server's reach"
+        return 0
+    fi
     # (resolved as the services do: relative to the data directory)
     case "${value}" in
         /*) env_path="$(abs_path "${value}")" ;;
@@ -2213,47 +2222,55 @@ take_file() {
     if ! in_dir "${from}" sh -c 'ln -- "./$0" "$1" && unlink "./$0"' "${name}" "${stage}/file" \
         2>/dev/null; then
         # (linked, but not unlinked: the link goes, the original being
-        # still in place)
-        if [ -e "${stage}/file" ] \
-            && in_dir "${from}" sh -c '[ -e "$0" ] || [ -L "$0" ]' "${name}"; then
-            unlink "${stage}/file"
-        fi
-        # Another filesystem or mount (no link across it): copied instead,
-        # from the very file checked, through one descriptor (opened once,
-        # never through a link; one link, so no other file's name), and the
-        # original unlinked only once the config names the copy, and only
-        # if its name still leads to that file (see commit_take); within a
-        # timeout, as a FIFO swapped in would block the open)
-        # (marked a copy before it starts: interrupted, whatever is staged,
-        # whole or partial, is never taken for the original)
-        take_copied=1
-        if [ ! -e "${stage}/file" ] \
-            && take_id="$(in_dir "${from}" timeout 10 sh -c '
-                [ -L "./$0" ] && exit 1
-                exec 3< "./$0" || exit 1
-                s="$(stat -L -c "%F:%h:%d:%i" /dev/fd/3)" || exit 1
-                # (the very file the name, not a link swapped in before the
-                # open, leads to)
-                [ -L "./$0" ] && exit 1
-                [ "$(stat -c "%d:%i" "./$0")" = "${s#*:*:}" ] || exit 1
-                case "${s}" in
-                    "regular file:1:"* | "regular empty file:1:"*) ;;
-                    *) exit 1 ;;
-                esac
-                (umask 077 && cat <&3 > "$1") || exit 1
-                printf "%s\n" "${s#*:*:}"
-            ' "${name}" "${stage}/file" 2>/dev/null </dev/null)"; then
-            :
-        else
-            take_copied=""
-            unlink "${stage}/file" 2>/dev/null
-            if ! rmdir "${stage}"; then
-                warn "could not move $1; a link to it is in ${stage}: remove it"
+        # still in place; its name gone meanwhile (e.g. unlinked by the
+        # server's user), the staged link is the move, the last link to
+        # the file: kept, never unlinked, and checked below as moved)
+        take_gone=""
+        if [ -e "${stage}/file" ]; then
+            if in_dir "${from}" sh -c '[ -e "$0" ] || [ -L "$0" ]' "${name}"; then
+                unlink "${stage}/file"
+            else
+                take_gone=1
             fi
-            warn "$1 could not be moved (not a plain file with one link?): left in" \
-                 "place, where the VPN server can reach it; move its contents to $2" \
-                 "yourself and run $0 again"
-            return 1
+        fi
+        if [ -z "${take_gone}" ]; then
+            # Another filesystem or mount (no link across it): copied instead,
+            # from the very file checked, through one descriptor (opened once,
+            # never through a link; one link, so no other file's name), and the
+            # original unlinked only once the config names the copy, and only
+            # if its name still leads to that file (see commit_take); within a
+            # timeout, as a FIFO swapped in would block the open)
+            # (marked a copy before it starts: interrupted, whatever is staged,
+            # whole or partial, is never taken for the original)
+            take_copied=1
+            if [ ! -e "${stage}/file" ] \
+                && take_id="$(in_dir "${from}" timeout 10 sh -c '
+                    [ -L "./$0" ] && exit 1
+                    exec 3< "./$0" || exit 1
+                    s="$(stat -L -c "%F:%h:%d:%i" /dev/fd/3)" || exit 1
+                    # (the very file the name, not a link swapped in before the
+                    # open, leads to)
+                    [ -L "./$0" ] && exit 1
+                    [ "$(stat -c "%d:%i" "./$0")" = "${s#*:*:}" ] || exit 1
+                    case "${s}" in
+                        "regular file:1:"* | "regular empty file:1:"*) ;;
+                        *) exit 1 ;;
+                    esac
+                    (umask 077 && cat <&3 > "$1") || exit 1
+                    printf "%s\n" "${s#*:*:}"
+                ' "${name}" "${stage}/file" 2>/dev/null </dev/null)"; then
+                :
+            else
+                take_copied=""
+                unlink "${stage}/file" 2>/dev/null
+                if ! rmdir "${stage}"; then
+                    warn "could not move $1; a link to it is in ${stage}: remove it"
+                fi
+                warn "$1 could not be moved (not a plain file with one link?): left in" \
+                     "place, where the VPN server can reach it; move its contents to $2" \
+                     "yourself and run $0 again"
+                return 1
+            fi
         fi
     fi
     # (checked again where the server can no longer change it: if it was

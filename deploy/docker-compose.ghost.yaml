@@ -26,6 +26,14 @@ services:
       - |
         old=/var/lib/corevpn/ca.key new=/var/lib/corevpn-ca/ca.key
         if [ -e "$$old" ] || [ -L "$$old" ]; then
+          # (a move cut short after its copy, e.g. by a reboot: the same
+          # key, plain, one link each, finished; anything else refused)
+          if [ ! -L "$$old" ] && [ ! -L "$$new" ] && [ -f "$$old" ] && [ -f "$$new" ] \
+              && [ "$$(stat -c %h "$$old")" = 1 ] && [ "$$(stat -c %h "$$new")" = 1 ] \
+              && cmp -s "$$old" "$$new"; then
+            chmod 0600 "$$new" && sync && rm -f "$$old" || exit 1
+            exit 0
+          fi
           if [ -e "$$new" ] || [ -L "$$new" ]; then
             echo "both $$old (corevpn-pki) and $$new (corevpn-ca) exist:" \
                  "keep the one matching ca.crt in corevpn-ca, remove the other" >&2
