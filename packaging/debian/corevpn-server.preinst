@@ -3,13 +3,23 @@ set -e
 
 case "$1" in
     upgrade)
-        # An older package's prerm (run just before this) stopped the
-        # services on upgrade: the ones it stopped, gone inactive in the last
-        # ten minutes, are noted, for postinst to start again; one the admin
-        # had stopped before stays stopped
+        # An older package's prerm (run just before this, by this dpkg)
+        # stopped the services on upgrade: the ones it stopped, gone inactive
+        # since this dpkg started, are noted, for postinst to start again;
+        # one the admin had stopped before stays stopped
         if [ -d /run/systemd/system ] \
             && grep -q 'remove|upgrade|deconfigure' /var/lib/dpkg/info/corevpn-server.prerm 2>/dev/null; then
             now="$(date +%s)"
+            # (since this dpkg, our parent, started; where that cannot be
+            # read, the last ten minutes)
+            since=600
+            if [ "$(ps -o comm= -p "${PPID}" 2>/dev/null)" = dpkg ]; then
+                ran="$(ps -o etimes= -p "${PPID}" 2>/dev/null | tr -d ' ')"
+                case "${ran}" in
+                    '' | *[!0-9]*) ;;
+                    *) since="$((ran + 1))" ;;
+                esac
+            fi
             {
                 echo recorded
                 for unit in corevpn-server.service corevpn-web.service; do
@@ -21,7 +31,7 @@ case "$1" in
                         continue
                     fi
                     at="$(TZ=UTC date -d "${when}" +%s 2>/dev/null)" || continue
-                    if [ "$((now - at))" -ge 0 ] && [ "$((now - at))" -lt 600 ]; then
+                    if [ "$((now - at))" -ge 0 ] && [ "$((now - at))" -le "${since}" ]; then
                         echo "${unit}"
                     fi
                 done

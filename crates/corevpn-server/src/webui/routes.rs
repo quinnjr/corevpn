@@ -1030,10 +1030,18 @@ mod tests {
         );
         // (a lock file this user cannot open: said so, never "not written")
         assert_eq!(
+            super::revoke_failure(&corevpn_config::ConfigError::IoError(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                corevpn_config::revocation::LockDenied("x".into()),
+            ))),
+            "revoke_denied"
+        );
+        // (another refusal, e.g. the list unreadable: never the lock's)
+        assert_eq!(
             super::revoke_failure(&corevpn_config::ConfigError::IoError(
                 std::io::ErrorKind::PermissionDenied.into()
             )),
-            "revoke_denied"
+            "revoke_failed"
         );
         assert!(matches!(
             query(None, Some("revoke_denied")).notice(),

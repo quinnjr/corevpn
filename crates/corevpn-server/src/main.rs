@@ -1039,11 +1039,20 @@ mod tests {
         );
         assert!(format!("{held:#}").contains("try again"));
         let denied = super::revoke_failure(
+            corevpn_config::ConfigError::IoError(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                corevpn_config::revocation::LockDenied("x".into()),
+            )),
+            path,
+            "alice",
+        );
+        assert!(format!("{denied:#}").contains("give it to this user"));
+        let unreadable = super::revoke_failure(
             corevpn_config::ConfigError::IoError(std::io::ErrorKind::PermissionDenied.into()),
             path,
             "alice",
         );
-        assert!(format!("{denied:#}").contains("revoked-clients.json.lock"));
+        assert!(!format!("{unreadable:#}").contains("give it to this user"));
         let other = super::revoke_failure(
             corevpn_config::ConfigError::IoError(std::io::ErrorKind::StorageFull.into()),
             path,

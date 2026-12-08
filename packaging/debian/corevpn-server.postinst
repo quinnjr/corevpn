@@ -92,10 +92,13 @@ case "$1" in
                 fi
                 rm -f /run/corevpn-stopped-for-upgrade
                 /usr/lib/corevpn/isolate-ca-key --start-enabled || true
+                # (only when it stopped any, or which is not known)
+                if [ -z "${COREVPN_STOPPED_UNITS+set}" ] || [ -n "${COREVPN_STOPPED_UNITS}" ]; then
+                    echo "corevpn: the previous package stopped CoreVPN's services" \
+                         "for this upgrade; each one started again is named above:" \
+                         "start any other you run" >&2
+                fi
                 unset COREVPN_STOPPED_UNITS
-                echo "corevpn: the previous package stopped corevpn-server and" \
-                     "corevpn-web for this upgrade; each one started again is" \
-                     "named above: start any other you run" >&2
             fi
         fi
 

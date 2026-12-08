@@ -94,7 +94,13 @@ impl RevocationList {
                 // older install left another user's: every revocation fails
                 // on it, so said aloud)
                 let lock_path = path.with_extension("json.lock");
-                if Self::lock_denied(&e) && lock_path.symlink_metadata().is_ok() {
+                if Self::lock_denied(&e)
+                    && lock_path.symlink_metadata().is_ok()
+                    && denied_warned()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(lock_path.clone())
+                {
                     tracing::warn!(
                         "Reading {} without its lock: {e}; {} is there but this user \
                          cannot open it, so every revocation fails until it is this \
@@ -120,11 +126,29 @@ impl RevocationList {
         matches!(e, ConfigError::IoError(io) if io.kind() == std::io::ErrorKind::WouldBlock)
     }
 
-    /// Whether `e`, a lock not taken, is one this user was denied: its lock
-    /// file, or the directory it would be made in, is not this user's to
-    /// open
+    /// Whether `e`, a lock not taken, is one this user was denied opening
+    /// or making the lock file (never another refusal of the same kind,
+    /// e.g. the list itself unreadable, or root's in a shared directory)
     pub fn lock_denied(e: &ConfigError) -> bool {
-        matches!(e, ConfigError::IoError(io) if io.kind() == std::io::ErrorKind::PermissionDenied)
+        matches!(e, ConfigError::IoError(io)
+            if io.get_ref().is_some_and(|inner| inner.is::<LockDenied>()))
+    }
+
+    /// `e`, from opening or making the lock file at `lock_path`: one this
+    /// user was denied told by its type (see [`lock_denied`](Self::lock_denied)),
+    /// its kind kept
+    fn lock_open_error(lock_path: &Path, e: std::io::Error) -> ConfigError {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            ConfigError::IoError(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                LockDenied(format!(
+                    "{} cannot be opened or made: {e}",
+                    lock_path.display()
+                )),
+            ))
+        } else {
+            e.into()
+        }
     }
 
     /// Whether `e`, a lock not taken, is one whose lock file kept changing
@@ -494,10 +518,10 @@ impl RevocationList {
                     Ok(lock) => lock,
                     // (removed since create_new found it)
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                    Err(e) => return Err(e.into()),
+                    Err(e) => return Err(Self::lock_open_error(&lock_path, e)),
                 }
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(Self::lock_open_error(&lock_path, e)),
         };
         if !lock.metadata()?.file_type().is_file() {
             return Err(ConfigError::ValidationError(format!(
@@ -770,6 +794,28 @@ fn is_quota(code: i32) -> bool {
 /// What a lock file's error says when it kept changing as it was opened or
 /// locked (contention, e.g. a stale lock cleared), never a holder
 const KEPT_CHANGING: &str = "kept changing";
+
+/// A lock file this user was denied opening or making (see
+/// [`RevocationList::lock_denied`])
+#[derive(Debug)]
+pub struct LockDenied(pub String);
+
+impl std::fmt::Display for LockDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LockDenied {}
+
+/// The lock files issuing read past, unable to open them, already warned
+/// of in this process (once each: never a warning per config issued)
+fn denied_warned() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    static WARNED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    WARNED.get_or_init(Default::default)
+}
 
 /// A lock file that kept changing as it was opened or locked (see
 /// [`RevocationList::kept_changing`]): told by its type, never by its text,
@@ -1140,6 +1186,23 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains(&path)
         );
+    }
+
+    #[test]
+    fn only_the_lock_files_own_refusal_is_a_denied_lock() {
+        let lock = std::path::Path::new("/l/revoked-clients.json.lock");
+        let denied =
+            RevocationList::lock_open_error(lock, std::io::ErrorKind::PermissionDenied.into());
+        assert!(RevocationList::lock_denied(&denied));
+        // (still one a place gives, read past when issuing)
+        assert!(RevocationList::expected_lock_failure(&denied));
+        // (another refusal of the same kind, e.g. the list unreadable)
+        assert!(!RevocationList::lock_denied(&ConfigError::IoError(
+            std::io::ErrorKind::PermissionDenied.into()
+        )));
+        assert!(!RevocationList::lock_denied(
+            &RevocationList::lock_open_error(lock, std::io::ErrorKind::StorageFull.into())
+        ));
     }
 
     #[test]

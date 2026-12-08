@@ -1320,14 +1320,15 @@ start_enabled() {
         return 0
     fi
     for unit in corevpn-server.service corevpn-web.service; do
-        if ! systemctl is-enabled --quiet "${unit}" 2>/dev/null; then
-            continue
-        fi
-        # (only the ones the old package stopped, where its preinst noted
-        # them (COREVPN_STOPPED_UNITS, one per line): one the admin had
-        # stopped before stays stopped)
-        if [ -n "${COREVPN_STOPPED_UNITS+set}" ] \
-            && ! printf '%s\n' "${COREVPN_STOPPED_UNITS}" | grep -qxF "${unit}"; then
+        # (the ones the old package stopped, where its preinst noted them
+        # (COREVPN_STOPPED_UNITS, one per line), enabled or not: one the
+        # admin had stopped before stays stopped; with no note, the
+        # enabled ones)
+        if [ -n "${COREVPN_STOPPED_UNITS+set}" ]; then
+            if ! printf '%s\n' "${COREVPN_STOPPED_UNITS}" | grep -qxF "${unit}"; then
+                continue
+            fi
+        elif ! systemctl is-enabled --quiet "${unit}" 2>/dev/null; then
             continue
         fi
         # (after a refused environment file, nothing was moved for the web
