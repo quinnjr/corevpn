@@ -136,21 +136,49 @@ impl RevocationList {
         timeout: std::time::Duration,
         change: impl FnOnce(&mut Self),
     ) -> Result<Self> {
-        let _in_process = in_process_lock();
-        // (as issuing: a lock held for good is never waited for in full
-        // again, the process-wide lock held, until it is taken)
-        let _lock = Self::lock_windowed(path, timeout)?;
-        let mut list = Self::load(path)?;
-        change(&mut list);
-        list.save(path)?;
-        Ok(list)
+        // (a revocation, the security-critical write, waits the whole
+        // `timeout` for another holder, never failing fast as issuing does;
+        // in short tries, each in the process-wide lock, so issuing is
+        // never queued behind its wait)
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let in_process = in_process_lock();
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match Self::lock_within(path, std::time::Duration::from_millis(50).min(left)) {
+                Ok(lock) => {
+                    held_since()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(path);
+                    let mut list = Self::load(path)?;
+                    change(&mut list);
+                    list.save(path)?;
+                    drop(lock);
+                    drop(in_process);
+                    return Ok(list);
+                }
+                Err(e) if Self::held_by_another(&e) && !left.is_zero() => {
+                    drop(in_process);
+                    std::thread::sleep(std::time::Duration::from_millis(50).min(left));
+                }
+                Err(e) => {
+                    if Self::held_by_another(&e) {
+                        held_since()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(path.to_path_buf());
+                    }
+                    return Err(e);
+                }
+            }
+        }
     }
 
     /// [`lock_within`](Self::lock_within) `timeout`, unless a full wait
     /// for this list timed out on another holder and the lock has not been
     /// taken since: then one short retry, never a full wait again, each in
     /// the process-wide lock (a holder stuck for good never queues every
-    /// issue and revoke behind it). Called with the process-wide lock held.
+    /// issue behind it). Called with the process-wide lock held.
     fn lock_windowed(path: &Path, timeout: std::time::Duration) -> Result<std::fs::File> {
         let held = held_since();
         let recently_held = held
@@ -956,18 +984,29 @@ mod tests {
             later.elapsed() < std::time::Duration::from_millis(150),
             "waited in full again while still held"
         );
-        // (a revoke, too: never a full wait in the process-wide lock again)
-        let revoke = std::time::Instant::now();
-        assert!(
-            RevocationList::update_within(&path, std::time::Duration::from_secs(30), |list| {
-                list.revoke("alice")
+        // (a revoke waits the whole time, never failing fast, and issuing
+        // meanwhile is never queued behind its wait)
+        let revoking = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                RevocationList::update_within(&path, std::time::Duration::from_secs(5), |list| {
+                    list.revoke("alice")
+                })
             })
-            .is_err()
+        };
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let issuing = std::time::Instant::now();
+        assert!(
+            RevocationList::with_lock_within(&path, std::time::Duration::from_secs(30), read)
+                .is_err()
         );
         assert!(
-            revoke.elapsed() < std::time::Duration::from_secs(5),
-            "a revoke waited in full"
+            issuing.elapsed() < std::time::Duration::from_secs(2),
+            "issuing queued behind a revoke's wait"
         );
+        drop(held_lock);
+        assert!(revoking.join().unwrap().is_ok(), "a revoke failed fast");
+        let held_lock = RevocationList::lock(&path).unwrap();
         // (once free, taken; held again later: a full wait first)
         drop(held_lock);
         assert!(RevocationList::with_lock_within(&path, short, read).is_ok());

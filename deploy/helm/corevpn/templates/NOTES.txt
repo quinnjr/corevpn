@@ -66,7 +66,7 @@ name revoked there is never issued a certificate it already revokes (nothing
 is issued if the copy fails){{ end }}:
 {{- if .Values.revocation.persistence.enabled }}
    kubectl exec deploy/{{ include "corevpn.fullname" . }}-server -n {{ .Release.Namespace }} -- \
-     sh -c 'cat /var/lib/corevpn-revocation/revoked-clients.json 2>/dev/null || true' \
+     sh -c 'f=/var/lib/corevpn-revocation/revoked-clients.json; if [ -e "$f" ]; then cat "$f"; fi' \
      > /tmp/pki/revoked-clients.json.new \
      && mv /tmp/pki/revoked-clients.json.new /tmp/pki/revoked-clients.json \
      && docker run --rm -v /tmp/pki:/tmp/pki -v /tmp/pki-etc:/etc/corevpn \
