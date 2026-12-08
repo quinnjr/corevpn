@@ -126,7 +126,11 @@ impl ClientsQuery {
         use templates::Notice;
         if let Some(error) = &self.error {
             return Some(Notice::Error(match error.as_str() {
-                "csrf" => "The form expired; nothing was changed. Please try again.",
+                "csrf" => {
+                    "The form expired (e.g. the web UI restarted, or another page signed \
+                     in this browser anew); nothing was changed. Reload the page and try \
+                     again."
+                }
                 "invalid_id" => "That is not a valid client name; nothing was revoked.",
                 "revoke_failed" => {
                     "Revocation FAILED: the revoked-clients list could not be written \

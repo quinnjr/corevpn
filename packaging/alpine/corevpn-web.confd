@@ -7,6 +7,11 @@
 # Web UI listen address
 #COREVPN_WEB_LISTEN="127.0.0.1:8080"
 
+# When the session cookie is Secure: auto (when a TLS proxy in front says
+# the request came over HTTPS), always, or never (e.g. behind a proxy
+# that passes on a client's own X-Forwarded-Proto)
+#COREVPN_WEB_SECURE_COOKIE="auto"
+
 # Admin password - REQUIRED
 # Set this to a strong password
 #COREVPN_ADMIN_PASSWORD=""

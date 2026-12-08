@@ -126,6 +126,13 @@ enum Commands {
         /// Web UI listen address
         #[arg(short, long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
+
+        /// When the session cookie is Secure: auto (when a TLS proxy in
+        /// front says the request came over HTTPS), always, or never (e.g.
+        /// behind a proxy that passes on a client's own X-Forwarded-Proto).
+        /// Default: COREVPN_WEB_SECURE_COOKIE, else auto
+        #[arg(long, value_enum)]
+        secure_cookie: Option<webui::csrf::SecureCookie>,
     },
 }
 
@@ -269,7 +276,15 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
-        Commands::Web { config, listen } => {
+        Commands::Web {
+            config,
+            listen,
+            secure_cookie,
+        } => {
+            webui::csrf::set_secure_cookie(secure_cookie_mode(
+                secure_cookie,
+                std::env::var("COREVPN_WEB_SECURE_COOKIE").ok(),
+            )?);
             let server_config = ServerConfig::load(&config)
                 .with_context(|| format!("Failed to load config from {:?}", config))?;
 
@@ -1076,6 +1091,25 @@ fn revoke_failure(e: corevpn_config::ConfigError, path: &Path, user: &str) -> an
     }
 }
 
+/// The web UI's session cookie mode: `flag` if given, else `env`
+/// (COREVPN_WEB_SECURE_COOKIE, in any case; empty, as an environment file
+/// may leave it, or unset: auto)
+fn secure_cookie_mode(
+    flag: Option<webui::csrf::SecureCookie>,
+    env: Option<String>,
+) -> Result<webui::csrf::SecureCookie> {
+    use clap::ValueEnum as _;
+    if let Some(mode) = flag {
+        return Ok(mode);
+    }
+    match env.as_deref().map(str::trim) {
+        None | Some("") => Ok(webui::csrf::SecureCookie::Auto),
+        Some(value) => webui::csrf::SecureCookie::from_str(value, true).map_err(|_| {
+            anyhow::anyhow!("COREVPN_WEB_SECURE_COOKIE={value:?} is none of auto, always or never")
+        }),
+    }
+}
+
 /// See [`clear_stale_lock_status`]: `outcome` what clearing it did
 #[cfg(unix)]
 fn stale_lock_status(
@@ -1103,6 +1137,27 @@ fn stale_lock_status(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_cookie_mode_comes_from_the_flag_then_the_environment() {
+        use super::webui::csrf::SecureCookie;
+        let mode = super::secure_cookie_mode;
+        assert_eq!(
+            mode(Some(SecureCookie::Never), Some("always".into())).unwrap(),
+            SecureCookie::Never
+        );
+        assert_eq!(
+            mode(None, Some("Always".into())).unwrap(),
+            SecureCookie::Always
+        );
+        assert_eq!(
+            mode(None, Some(" never ".into())).unwrap(),
+            SecureCookie::Never
+        );
+        assert_eq!(mode(None, Some(String::new())).unwrap(), SecureCookie::Auto);
+        assert_eq!(mode(None, None).unwrap(), SecureCookie::Auto);
+        assert!(mode(None, Some("bogus".into())).is_err());
+    }
+
     #[test]
     #[cfg(unix)]
     fn a_lock_replaced_meanwhile_is_never_said_removed() {

@@ -200,6 +200,7 @@ export class ConfigurationComponent implements OnInit {
     { name: 'COREVPN_CA_KEY', config: 'security.ca_key', description: 'Path to the CA private key (overrides the config)' },
     { name: 'COREVPN_REVOCATION_LIST', config: 'security.revocation_list', description: 'Path to the revoked clients list (overrides the config)' },
     { name: 'COREVPN_USER, COREVPN_GROUP', config: '-', description: 'For corevpn-server started as root (e.g. in a container): the numeric uid and gid it drops privileges to (default: the data directory\'s owner, else nobody). Under OpenRC, COREVPN_USER in /etc/conf.d/corevpn-server is instead the user name the init script runs it as (group: corevpn)' },
+    { name: 'COREVPN_WEB_SECURE_COOKIE', config: '-', description: 'When the web UI\'s session cookie is Secure: auto (default; when a TLS proxy in front says the request came over HTTPS), always, or never (e.g. behind a proxy that passes on a client\'s own X-Forwarded-Proto). Same as web --secure-cookie' },
     { name: 'COREVPN_GHOST_MODE', config: '-', description: 'OpenRC settings only: "yes" makes the init script start the server with --ghost' },
   ];
 

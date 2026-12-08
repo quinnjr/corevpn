@@ -18,6 +18,12 @@
 # Example: openssl rand -base64 32
 COREVPN_ADMIN_PASSWORD=
 
+# When the web UI's session cookie is Secure (optional, systemd): auto
+# (when a TLS proxy in front says the request came over HTTPS), always, or
+# never (e.g. behind a proxy that passes on a client's own
+# X-Forwarded-Proto). Under OpenRC, set it in /etc/conf.d/corevpn-web.
+# COREVPN_WEB_SECURE_COOKIE=auto
+
 # Log level override (optional)
 # RUST_LOG=info
 

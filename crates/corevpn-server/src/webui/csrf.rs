@@ -12,10 +12,29 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// How long a form's token stays good
 const TOKEN_LIFETIME: Duration = Duration::from_secs(3600);
 
-/// This process's key for signing tokens, random at each start: a token is
-/// its session's, signed, with when it expires, so none is ever stored (no
-/// store to fill, nor any open form dropped from one); a restart ends them
-static TOKEN_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| rand::thread_rng().r#gen());
+/// The key tokens are signed with: a token is its session's, signed, with
+/// when it expires, so none is ever stored (no store to fill, nor any open
+/// form dropped from one). Derived from the admin password, which every
+/// web UI replica shares, so a form one renders posts to another (e.g.
+/// behind a Kubernetes Service); one who knows the password signs in
+/// anyway, and a token is still bound to its browser's session cookie,
+/// which no other site can read
+static TOKEN_KEY: LazyLock<[u8; 32]> =
+    LazyLock::new(|| token_key_from(super::auth::get_admin_password().as_deref()));
+
+/// The token key for admin password `password`; random (this process's
+/// alone) with none, as the web UI then serves no form anyway
+fn token_key_from(password: Option<&str>) -> [u8; 32] {
+    match password {
+        Some(password) if !password.is_empty() => {
+            let mut mac = Hmac::<Sha256>::new_from_slice(password.as_bytes())
+                .expect("HMAC takes any key length");
+            mac.update(b"corevpn web UI CSRF token key v1");
+            mac.finalize().into_bytes().into()
+        }
+        _ => rand::thread_rng().r#gen(),
+    }
+}
 
 /// The signature of a token for `session_id`, expiring at `expires` (Unix
 /// seconds), with `nonce`
@@ -106,11 +125,42 @@ fn session_from_cookies<'a>(name: &str, cookies: impl Iterator<Item = &'a str>) 
         .map(str::to_string)
 }
 
+/// When the session cookie is Secure (`web --secure-cookie`, or
+/// COREVPN_WEB_SECURE_COOKIE)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum SecureCookie {
+    /// When a TLS proxy in front says the request came over HTTPS
+    Auto,
+    /// Always (the web UI reached over HTTPS only)
+    Always,
+    /// Never (e.g. behind a proxy that passes on a client's own
+    /// X-Forwarded-Proto: a false `https` there would make the cookie one
+    /// a browser on plain HTTP drops, every form then failing)
+    Never,
+}
+
+/// This web UI's [`SecureCookie`], set once as it starts (default: auto)
+static SECURE_COOKIE: std::sync::OnceLock<SecureCookie> = std::sync::OnceLock::new();
+
+/// Sets this web UI's [`SecureCookie`] (the first call wins)
+pub fn set_secure_cookie(mode: SecureCookie) {
+    let _ = SECURE_COOKIE.set(mode);
+}
+
+/// Whether a request's session cookie is Secure under `mode`
+fn cookie_secure(mode: SecureCookie, headers: &header::HeaderMap) -> bool {
+    match mode {
+        SecureCookie::Auto => reached_over_https(headers),
+        SecureCookie::Always => true,
+        SecureCookie::Never => false,
+    }
+}
+
 /// Whether a request reached the web UI over HTTPS, as a TLS proxy in
 /// front of it says (`X-Forwarded-Proto` or `Forwarded`'s `proto`, its
 /// first hop): then the session cookie is Secure, never sent over plain
-/// HTTP to the same host. (A header claiming it falsely only makes the
-/// cookie stricter.)
+/// HTTP to the same host. (A proxy that passes on a client's own header
+/// is told apart by none of this: `--secure-cookie never` there.)
 fn reached_over_https(headers: &header::HeaderMap) -> bool {
     let first = |v: &header::HeaderValue| {
         v.to_str()
@@ -145,9 +195,15 @@ fn new_session_id() -> String {
 /// Gives each request its browser's session (see [`SessionId`]), from its
 /// cookie, or a new one, set on the response (HttpOnly; SameSite=Lax:
 /// never sent with another site's POST, yet kept when a link from
-/// elsewhere opens the web UI, so its open forms stay good)
+/// elsewhere opens the web UI, so its open forms stay good). Pages opened
+/// at once before a browser has one each get their own, of which the
+/// browser keeps the last: another's forms then say they expired, and a
+/// reload makes them good
 pub async fn session_middleware(mut request: Request, next: Next) -> Response {
-    let secure = reached_over_https(request.headers());
+    let secure = cookie_secure(
+        SECURE_COOKIE.get().copied().unwrap_or(SecureCookie::Auto),
+        request.headers(),
+    );
     let name = if secure {
         SECURE_SESSION_COOKIE
     } else {
@@ -366,6 +422,34 @@ mod tests {
         ] {
             assert!(!token_valid(&key, "mine", junk, now), "{junk}");
         }
+    }
+
+    #[test]
+    fn every_replica_signs_with_one_key_from_the_password() {
+        let a = token_key_from(Some("Zk3+q0r1/aB9xYw="));
+        let b = token_key_from(Some("Zk3+q0r1/aB9xYw="));
+        assert_eq!(a, b);
+        assert_ne!(a, token_key_from(Some("another password")));
+        // (a token one replica made is good on another)
+        let token = token_for(&a, "mine", 1_000);
+        assert!(token_valid(&b, "mine", &token, 1_000));
+        // (none: this process's own, random)
+        assert_ne!(token_key_from(None), token_key_from(None));
+        assert_ne!(token_key_from(Some("")), token_key_from(Some("")));
+    }
+
+    #[test]
+    fn the_cookie_is_secure_as_configured() {
+        let mut https = header::HeaderMap::new();
+        https.insert(
+            "x-forwarded-proto",
+            header::HeaderValue::from_static("https"),
+        );
+        let plain = header::HeaderMap::new();
+        assert!(cookie_secure(SecureCookie::Auto, &https));
+        assert!(!cookie_secure(SecureCookie::Auto, &plain));
+        assert!(cookie_secure(SecureCookie::Always, &plain));
+        assert!(!cookie_secure(SecureCookie::Never, &https));
     }
 
     #[test]
