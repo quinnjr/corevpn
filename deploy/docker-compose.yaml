@@ -25,7 +25,7 @@ services:
           # key, plain, one link each, finished; anything else refused)
           if [ ! -L "$$old" ] && [ ! -L "$$new" ] && [ -f "$$old" ] && [ -f "$$new" ] \
               && [ "$$(stat -c %h "$$old")" = 1 ] && [ "$$(stat -c %h "$$new")" = 1 ] \
-              && cmp -s "$$old" "$$new"; then
+              && timeout 60 cmp -s "$$old" "$$new"; then
             chmod 0600 "$$new" && sync && rm -f "$$old" || exit 1
             exit 0
           fi
@@ -54,8 +54,14 @@ services:
           # (made private from the start, never readable wider while
           # copied; its owner and times the original's; in a time limit, as
           # a FIFO swapped in after the checks would block the copy forever)
-          (umask 077; timeout 60 cp -P --preserve=ownership,timestamps "$$old" "$$tmp") \
-            || { rm -f "$$tmp"; exit 1; }
+          # (read through one descriptor, checked to be the very file that
+          # was, so a file swapped in for the copy and back is never copied
+          # in place of the key)
+          (umask 077; timeout 60 sh -c 'exec 3< "$$1" \
+              && [ "$$(stat -L -c %d:%i:%h /proc/self/fd/3)" = "$$2" ] \
+              && cp --preserve=ownership,timestamps /proc/self/fd/3 "$$3"' \
+              sh "$$old" "$$was" "$$tmp") \
+            || { rm -f "$$tmp"; echo "$$old could not be copied as it was: run again" >&2; exit 1; }
           # (a copy always has one link: the original is checked again
           # instead, still the very file, with one link, that was checked)
           if [ -L "$$old" ] || [ -L "$$tmp" ] || [ ! -f "$$tmp" ] \

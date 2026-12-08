@@ -89,7 +89,7 @@ interface DeploymentOption {
                 </div>
                 <div>
                   <span class="text-cyan-400">$</span>
-                  <span class="text-white"> (umask 077; printf 'COREVPN_ADMIN_PASSWORD=%s\n' "$(openssl rand -base64 32)" &gt; .env)</span>
+                  <span class="text-white"> (umask 077; printf 'COREVPN_ADMIN_PASSWORD=%s\\n' "$(openssl rand -base64 32)" &gt; .env)</span>
                 </div>
                 <div>
                   <span class="text-cyan-400">$</span>
