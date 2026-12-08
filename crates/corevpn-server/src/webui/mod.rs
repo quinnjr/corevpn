@@ -18,6 +18,6 @@ pub mod routes;
 pub mod state;
 pub mod templates;
 
-pub use auth::{ADMIN_PASSWORD_ENV, ADMIN_USERNAME, is_auth_configured};
+pub use auth::{ADMIN_PASSWORD_ENV, ADMIN_USERNAME, auth_problem};
 pub use routes::create_router;
 pub use state::WebUiState;

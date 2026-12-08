@@ -88,15 +88,17 @@ takes a while).
 ```bash
 git clone https://github.com/quinnjr/corevpn.git && cd corevpn/deploy
 
+# The web UI's admin password, kept in .env, private, which Compose reads
+# on every run
+(umask 077; printf 'COREVPN_ADMIN_PASSWORD=%s\n' "$(openssl rand -base64 32)" > .env)
+cat .env
+
 # Once: create the config and PKI (asks for the server's address), with
 # the CA key in a volume only the web UI mounts
 docker compose run --rm corevpn-setup
 
 # The VPN server, and the web UI that issues client configs: the server
 # never gets the admin password or the CA key
-# (kept in .env, private, which Compose reads on every later run)
-(umask 077; printf 'COREVPN_ADMIN_PASSWORD=%s\n' "$(openssl rand -base64 32)" > .env)
-cat .env
 docker compose up -d
 ```
 

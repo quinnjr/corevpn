@@ -16,9 +16,34 @@ pub const ADMIN_PASSWORD_ENV: &str = "COREVPN_ADMIN_PASSWORD";
 /// Default admin username
 pub const ADMIN_USERNAME: &str = "admin";
 
-/// Check if admin authentication is configured
-pub fn is_auth_configured() -> bool {
-    std::env::var(ADMIN_PASSWORD_ENV).is_ok()
+/// Passwords this project once published, which anyone could sign in with:
+/// the literal text an older `install.sh` hint wrote (single-quoted, so
+/// never run), and the Compose file's old default
+const PUBLISHED_PASSWORDS: &[&str] = &["$(openssl rand -base64 32)", "changeme"];
+
+/// Why `password` cannot be the admin password, if it cannot: empty (which
+/// no login matches), or one this project published
+pub fn password_problem(password: &str) -> Option<&'static str> {
+    let password = password.trim();
+    if password.is_empty() {
+        return Some("is empty");
+    }
+    if PUBLISHED_PASSWORDS.contains(&password) {
+        return Some(
+            "is one this project published as an example or default, which anyone \
+             could sign in with (e.g. what an older install.sh hint wrote)",
+        );
+    }
+    None
+}
+
+/// Why the configured admin password cannot be used, if it cannot: unset,
+/// empty, or published (see [`password_problem`])
+pub fn auth_problem() -> Option<&'static str> {
+    match get_admin_password() {
+        None => Some("is not set"),
+        Some(password) => password_problem(&password),
+    }
 }
 
 /// Get the configured admin password
@@ -33,7 +58,7 @@ pub fn get_admin_password() -> Option<String> {
 pub async fn require_auth(request: Request<Body>, next: Next) -> Response<Body> {
     // Get expected password from environment
     let expected_password = match get_admin_password() {
-        Some(p) if !p.is_empty() => p,
+        Some(p) if password_problem(&p).is_none() => p,
         _ => {
             // No password configured - return error
             return unauthorized_response(Some(
@@ -110,6 +135,15 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_published_or_empty_password_is_refused() {
+        assert!(super::password_problem("").is_some());
+        assert!(super::password_problem("  ").is_some());
+        assert!(super::password_problem("$(openssl rand -base64 32)").is_some());
+        assert!(super::password_problem("changeme").is_some());
+        assert!(super::password_problem("Zk3+q0r1/aB9xYw=").is_none());
+    }
+
     use super::*;
 
     #[test]

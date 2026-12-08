@@ -159,10 +159,11 @@ services:
 
     environment:
       - RUST_LOG=info
-      # (never a default: an unset one, e.g. from another shell, refuses to
-      # start rather than serve the web UI on a known password; keep it in
-      # deploy/.env, which Compose reads)
-      - COREVPN_ADMIN_PASSWORD=${COREVPN_ADMIN_PASSWORD:?set COREVPN_ADMIN_PASSWORD, e.g. in deploy/.env}
+      # (no default password: unset, e.g. from another shell, the web UI
+      # refuses to start rather than serve on a known one; keep it in
+      # deploy/.env, which Compose reads. Empty, never required here, so
+      # other commands, e.g. setup or down, run without it)
+      - COREVPN_ADMIN_PASSWORD=${COREVPN_ADMIN_PASSWORD:-}
       - COREVPN_REVOCATION_LIST=/var/lib/corevpn-revocation/revoked-clients.json
       # The CA private key, in a volume only this container mounts, so the
       # VPN server cannot issue certificates (it warns if it can read one)

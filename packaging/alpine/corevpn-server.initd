@@ -59,8 +59,10 @@ depend() {
 # backquote, a leading `~`), or VAR not the first assignment on its line,
 # or carried over lines. Another variable's value may expand (e.g. the
 # admin password's `$(openssl ...)`): it cannot set VAR; but a quote inside
-# a `$(...)` inside double quotes is read as closing the outer one, as the
-# upgrade helper reads it, so such a line may make the file unclear
+# a `$(...)` inside double quotes is read as closing the outer one, a
+# blank inside `${...}` splits it, and a `~` after any `:` (quoted or not)
+# counts as expanded, as setup and the upgrade helper read them: such a
+# line may make the file unclear, refused by all three alike
 env_read() {
     if [ ! -f "$1" ]; then
         return 0

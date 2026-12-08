@@ -487,17 +487,15 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
     info!("Starting CoreVPN Web UI...");
 
     // Check if admin password is configured
-    if !webui::is_auth_configured() {
+    if let Some(problem) = webui::auth_problem() {
         error!(
-            "Admin password not configured! Set {} environment variable.",
-            webui::ADMIN_PASSWORD_ENV
-        );
-        error!(
-            "Example: export {}=\"your-secure-password\"",
+            "Admin password {problem}: set {} to a random password, e.g. from \
+             `openssl rand -base64 32` run in a shell.",
             webui::ADMIN_PASSWORD_ENV
         );
         anyhow::bail!(
-            "Admin password required. Set {} environment variable.",
+            "Admin password {problem}: set {} to a random password, e.g. from \
+             `openssl rand -base64 32` run in a shell.",
             webui::ADMIN_PASSWORD_ENV
         );
     }
