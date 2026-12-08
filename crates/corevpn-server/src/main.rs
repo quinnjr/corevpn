@@ -553,7 +553,18 @@ async fn run_doctor(
         print!("Checking CA certificate... ");
         // (checked as the web UI checks it at start: one it cannot issue
         // from, e.g. an intermediate CA's, is an issue, not "found")
-        if config.ca_cert_path().exists() {
+        let unreadable = std::fs::File::open(config.ca_cert_path())
+            .err()
+            .filter(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        if let Some(e) = unreadable {
+            // (this user's own lack of access says nothing of the web
+            // UI's, which reads it as its own user)
+            println!("{} Cannot read it as this user ({e})", WARN);
+            issues.push(format!(
+                "CA certificate not readable by this user ({e}): run doctor as root (or \
+                 the web UI's user) to check it"
+            ));
+        } else if config.ca_cert_path().exists() {
             match ca_certificate_problem(&config.ca_cert_path(), &config.ca_key_path()) {
                 None => println!("{} Found", CHECK),
                 Some(problem) => {

@@ -148,8 +148,15 @@ start_pre() {
     # (the password from the config's environment file, else the main one,
     # where systemd's unit reads it)
     # (a copy: its own environment file's over the main web UI's, which
-    # OpenRC loads from /etc/conf.d/corevpn-web for every copy too)
-    if [ "${RC_SVCNAME}" != corevpn-web ] && [ -f "${env_file}" ]; then
+    # OpenRC loads from /etc/conf.d/corevpn-web for every copy too; never
+    # over the one its own conf.d sets)
+    own_confd=""
+    if [ -f "/etc/conf.d/${RC_SVCNAME}" ]; then
+        own_confd="$(unset COREVPN_ADMIN_PASSWORD
+            . "/etc/conf.d/${RC_SVCNAME}"
+            printf '%s' "${COREVPN_ADMIN_PASSWORD:-}")"
+    fi
+    if [ "${RC_SVCNAME}" != corevpn-web ] && [ -z "${own_confd}" ] && [ -f "${env_file}" ]; then
         own_password="$(unset COREVPN_ADMIN_PASSWORD
             . "${env_file}"
             printf '%s' "${COREVPN_ADMIN_PASSWORD:-}")"
@@ -158,6 +165,7 @@ start_pre() {
         fi
         unset own_password
     fi
+    unset own_confd
     if [ -z "${COREVPN_ADMIN_PASSWORD}" ]; then
         # (its password alone, read in a subshell: never its other
         # settings, e.g. an `export` line, or a variable of this script)

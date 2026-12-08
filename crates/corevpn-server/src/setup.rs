@@ -547,7 +547,7 @@ impl ServiceEnvironment {
         let mut unreadable = None;
         let last_wins = self.init == Init::Systemd;
         for file in &self.files {
-            use corevpn_config::server::{env_file_assignment_as, env_file_value};
+            use corevpn_config::server::{env_file_assignment_as, env_file_value_as};
             // (under systemd an empty value is passed on, overriding an
             // earlier file's: the config's place, as the services take it;
             // OpenRC's scripts skip one)
@@ -556,7 +556,20 @@ impl ServiceEnvironment {
                 Init::OpenRc => {
                     env_file_assignment_as(file, var, true).map(|v| v.filter(|v| !v.is_empty()))
                 }
-                Init::Unknown => env_file_value(file, var),
+                // (no init system running it: read by both, as either may
+                // once it runs; one they read otherwise refused, as the
+                // upgrade helper leaves it)
+                Init::Unknown => match (
+                    env_file_value_as(file, var, false),
+                    env_file_value_as(file, var, true),
+                ) {
+                    (Ok(systemd), Ok(openrc)) if systemd != openrc => Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "systemd and OpenRC's shell read it differently, and no init \
+                             system runs here to tell which reads it",
+                    )),
+                    (systemd, openrc) => systemd.and(openrc),
+                },
             };
             match read {
                 Ok(Some(value)) => {
@@ -901,13 +914,17 @@ const PACKAGED_UNITS: [&str; 4] = [
 
 /// Where no init system runs `config` here: the environment file beside
 /// it, which the packaged units read once they run (e.g. setup in a chroot),
-/// where one of `units` is installed; else none (e.g. a container, whose
-/// services get their environment from the container alone, as `client`
-/// and `revoke` take it there)
-fn packaged_environment(config: &Path, units: &[&str]) -> Option<ServiceEnvironment> {
-    units
-        .iter()
-        .any(|unit| std::fs::symlink_metadata(unit).is_ok())
+/// where one of `units` is installed (not masked, i.e. a link to
+/// /dev/null) and `config` is one they run (`ETC`'s main config or
+/// `ETC/NAME/config.toml`); else none (e.g. a container, whose services
+/// get their environment from the container alone, as `client` and
+/// `revoke` take it there, or a config no packaged unit runs)
+fn packaged_environment(config: &Path, etc: &Path, units: &[&str]) -> Option<ServiceEnvironment> {
+    let installed = |unit: &&str| {
+        std::fs::symlink_metadata(unit).is_ok()
+            && std::fs::canonicalize(unit).map_or(true, |real| real != Path::new("/dev/null"))
+    };
+    (units.iter().any(installed) && systemd_unit_of(config, etc, Role::Server).is_some())
         .then(|| environment_beside(config))
 }
 
@@ -1006,7 +1023,9 @@ pub(crate) fn follow_service_environment(
     let (server, web) = (server.ok().flatten(), web.ok().flatten());
     // (none running it here: as setup takes it, see packaged_environment)
     let server = match (&server, &web, &problem) {
-        (None, None, None) => packaged_environment(config_path, &PACKAGED_UNITS),
+        (None, None, None) => {
+            packaged_environment(config_path, Path::new("/etc/corevpn"), &PACKAGED_UNITS)
+        }
         _ => server,
     };
     if let Some(problem) = &problem {
@@ -1223,7 +1242,7 @@ fn new_pki_locations(config_dir: &Path, data_dir: &Path) -> Result<PkiLocations>
     // packaged units, which read it, are installed, as `client` and
     // `revoke` take it: never a container's stray file)
     let services = services_with(&config_dir.join("config.toml"), |config| {
-        packaged_environment(config, &PACKAGED_UNITS)
+        packaged_environment(config, Path::new("/etc/corevpn"), &PACKAGED_UNITS)
     })?;
     new_pki_locations_with(config_dir, data_dir, &services, &|var| {
         std::env::var_os(var)
@@ -2221,15 +2240,29 @@ mod tests {
     #[test]
     fn the_file_beside_the_config_is_the_services_only_where_units_are_installed() {
         let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("etc/config.toml");
+        let etc = dir.path().join("etc");
+        let config = etc.join("config.toml");
         let unit = dir.path().join("corevpn-server.service");
         let units = [unit.to_str().unwrap()];
         // (none installed, e.g. a container: none)
-        assert_eq!(packaged_environment(&config, &units), None);
+        assert_eq!(packaged_environment(&config, &etc, &units), None);
+        // (masked: none)
+        std::os::unix::fs::symlink("/dev/null", &unit).unwrap();
+        assert_eq!(packaged_environment(&config, &etc, &units), None);
+        std::fs::remove_file(&unit).unwrap();
         std::fs::write(&unit, "").unwrap();
         assert_eq!(
-            packaged_environment(&config, &units).map(|e| e.files),
-            Some(vec![dir.path().join("etc/environment")])
+            packaged_environment(&config, &etc, &units).map(|e| e.files),
+            Some(vec![etc.join("environment")])
+        );
+        // (an instance's: its own; a config no packaged unit runs: none)
+        assert_eq!(
+            packaged_environment(&etc.join("lab/config.toml"), &etc, &units).map(|e| e.files),
+            Some(vec![etc.join("lab/environment")])
+        );
+        assert_eq!(
+            packaged_environment(&dir.path().join("staging/config.toml"), &etc, &units),
+            None
         );
     }
 
@@ -2503,6 +2536,18 @@ mod tests {
             ServiceValue::Set { value, .. } if value == "/srv/ca key.pem"
         ));
         assert!(read_by(Init::OpenRc).is_err());
+        // (no init system running: refused where the two read it
+        // otherwise, taken where they agree)
+        assert!(read_by(Init::Unknown).is_err());
+        // (a comment after a blank: part of the value to systemd, not to
+        // the shell; each reads it, otherwise)
+        std::fs::write(&spaced, "COREVPN_CA_KEY=/srv/ca.key # note\n").unwrap();
+        assert!(read_by(Init::Unknown).is_err());
+        std::fs::write(&spaced, "COREVPN_CA_KEY=/srv/ca.key\n").unwrap();
+        assert!(matches!(
+            read_by(Init::Unknown).unwrap(),
+            ServiceValue::Set { value, .. } if value == "/srv/ca.key"
+        ));
         let value = |e: &ServiceEnvironment, var: &str| match e.value(var).unwrap() {
             ServiceValue::Set { value, .. } => Some(value),
             _ => None,

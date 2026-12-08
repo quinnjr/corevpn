@@ -2238,7 +2238,18 @@ take_file() {
                 exit 4
             ' "${name}" "${stage}/file"
             case $? in
-                0) unlink "${stage}/file" ;;
+                0)
+                    # (linked, so on one filesystem, yet the original could
+                    # not be unlinked, e.g. immutable: a copy would leave it
+                    # there all the same, so nothing is moved)
+                    unlink "${stage}/file"
+                    rmdir "${stage}"
+                    stage="" take_from="" take_to="" take_named="" take_copied=""
+                    warn "$1 could not be removed from ${from} (immutable?): left in" \
+                         "place, where the VPN server can reach it; let it be removed," \
+                         "or move its contents to $2 yourself, and run $0 again"
+                    return 1
+                    ;;
                 3 | 4) take_gone=1 ;;
                 *)
                     # (the directory itself could not be checked, e.g.
