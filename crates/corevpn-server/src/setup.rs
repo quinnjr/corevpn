@@ -1288,10 +1288,6 @@ fn environment_problem(e: &anyhow::Error) -> String {
     format!("{e:#}{advice}")
 }
 
-/// What a config's services get for `var`: the CA key as the web UI gets
-/// it (it alone issues certificates; the server is kept from the key), the
-/// revocation list as the server reads it, which the web UI, recording
-/// revocations, must agree with
 /// The environment a server's, where no web UI runs its config, gives the
 /// CA key: under OpenRC the environment file beside the config alone,
 /// never the server's conf.d, which no web UI reads; else all of it
@@ -1303,6 +1299,10 @@ fn ca_key_environment(server: &ServiceEnvironment) -> ServiceEnvironment {
     env
 }
 
+/// What a config's services get for `var`: the CA key as the web UI gets
+/// it (it alone issues certificates; the server is kept from the key), the
+/// revocation list as the server reads it, which the web UI, recording
+/// revocations, must agree with
 fn roles_value(
     server: Option<&ServiceEnvironment>,
     web: Option<&ServiceEnvironment>,

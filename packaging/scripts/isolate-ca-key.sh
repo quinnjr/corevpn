@@ -606,7 +606,11 @@ env_overrides() {
         if [ -n "${value}" ]; then
             env_files=/etc/conf.d/corevpn-web
         fi
-    elif [ -z "${value}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
+    elif [ -z "${value}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ] \
+        && [ "$3" != COREVPN_CA_KEY ]; then
+        # (never the CA key, the web UI's alone: where no web UI runs this
+        # config, the environment file above alone gives it, as setup and
+        # effective take it)
         # (each conf.d only where its service runs this config, as setup
         # reads them: one running another config, e.g. an instance's,
         # keeps its own values, never compared with these)

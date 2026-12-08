@@ -128,6 +128,16 @@ start_pre() {
                 /*) ;;
                 *) own_runs="/${own_runs}" ;;
             esac
+            # (by the place each names, as setup compares them: `.`, `//`
+            # and links resolved, never by spelling)
+            resolved_runs="$(readlink -f -- "${other_runs}" 2>/dev/null)"
+            if [ -n "${resolved_runs}" ]; then
+                other_runs="${resolved_runs}"
+            fi
+            resolved_runs="$(readlink -f -- "${own_runs}" 2>/dev/null)"
+            if [ -n "${resolved_runs}" ]; then
+                own_runs="${resolved_runs}"
+            fi
             # (the revocation list alone: the CA key is the web UI's, which
             # the server never reads, so its conf.d alone decides it)
             if [ "${var}" = COREVPN_REVOCATION_LIST ] && [ "${other_runs}" = "${own_runs}" ] \

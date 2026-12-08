@@ -87,14 +87,16 @@ impl RevocationList {
     }
 
     /// Whether `e`, a lock not taken, is one the list's place gives (a
-    /// read-only mount, a directory this user cannot write or that is not
-    /// there), never a lock file refused for what it is
+    /// read-only mount, a directory this user cannot write, or others
+    /// share, or that is not there) or another process holding it, never a
+    /// lock file refused for what it is
     fn expected_lock_failure(e: &ConfigError) -> bool {
         matches!(e, ConfigError::IoError(io) if matches!(
             io.kind(),
             std::io::ErrorKind::ReadOnlyFilesystem
                 | std::io::ErrorKind::PermissionDenied
                 | std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::WouldBlock
         ))
     }
 
@@ -166,6 +168,24 @@ impl RevocationList {
         }
     }
 
+    /// Root's refusal to write the first list (or lock) at `path`, in a
+    /// directory others share: one for where the list is, not what its lock
+    /// is, so a permission error, which issuing reads past quietly
+    #[cfg(unix)]
+    fn shared_dir_refusal(path: &Path) -> ConfigError {
+        ConfigError::IoError(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is in a directory others share (sticky, or root's and writable by \
+                 all) and does not exist yet: whoever writes it (or its lock) first \
+                 owns it there, so root does not; issue or revoke once from the web \
+                 UI (or as its user, with COREVPN_REVOCATION_LIST set to the list the \
+                 services use if their environment file cannot be read) first",
+                path.display()
+            ),
+        ))
+    }
+
     /// In a directory others share (see [`shared_dir`]) with no list yet,
     /// the first writer owns it (and its lock) for good: root (e.g.
     /// `corevpn-server revoke`) would shut the web UI out of it, so it
@@ -173,15 +193,7 @@ impl RevocationList {
     #[cfg(unix)]
     fn root_first_in_sticky(path: &Path, sticky: bool, no_list: bool) -> Result<()> {
         if sticky && no_list && nix::unistd::geteuid().is_root() {
-            return Err(ConfigError::ValidationError(format!(
-                "{} is in a directory others share (sticky, or root's and writable \
-                 by all) and does not exist yet: whoever writes it (or its lock) \
-                 first owns it there, so root does not; issue or revoke once from \
-                 the web UI (or as its user, with COREVPN_REVOCATION_LIST set to \
-                 the list the services use if their environment file cannot be \
-                 read) first",
-                path.display()
-            )));
+            return Err(Self::shared_dir_refusal(path));
         }
         Ok(())
     }
@@ -336,10 +348,15 @@ impl RevocationList {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 Err(fs4::TryLockError::WouldBlock) => {
-                    return Err(ConfigError::ValidationError(format!(
-                        "{} is locked by another process (waited {:?})",
-                        lock_path.display(),
-                        timeout
+                    // (held by another, e.g. a long revoke: issuing reads
+                    // past it quietly, as it is safe to)
+                    return Err(ConfigError::IoError(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        format!(
+                            "{} is locked by another process (waited {:?})",
+                            lock_path.display(),
+                            timeout
+                        ),
                     )));
                 }
                 Err(fs4::TryLockError::Error(e)) => return Err(e.into()),
@@ -799,6 +816,7 @@ mod tests {
             err.to_string().contains("locked by another process"),
             "{err}"
         );
+        assert!(RevocationList::expected_lock_failure(&err), "{err}");
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
@@ -903,6 +921,11 @@ mod tests {
 
     #[test]
     fn a_lock_refused_for_what_it_is_is_no_expected_failure() {
+        // (root's in a shared directory: for its place, read past quietly)
+        #[cfg(unix)]
+        assert!(RevocationList::expected_lock_failure(
+            &RevocationList::shared_dir_refusal(Path::new("/srv/l.json"))
+        ));
         use std::io::ErrorKind;
         for kind in [
             ErrorKind::ReadOnlyFilesystem,
