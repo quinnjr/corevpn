@@ -1060,8 +1060,8 @@ fn environment_problem(e: &anyhow::Error) -> String {
         .map(std::io::Error::kind);
     let advice = match kind {
         Some(std::io::ErrorKind::InvalidData) => {
-            ": make that file plain `NAME=value` lines (as \
-             /usr/lib/corevpn/isolate-ca-key requires)"
+            ": make that file plain `NAME=value` lines (as isolate-ca-key, in \
+             /usr/lib/corevpn or <prefix>/lib/corevpn, requires)"
         }
         Some(std::io::ErrorKind::PermissionDenied) => {
             ": run this as a user that can read it (e.g. root)"
@@ -2709,7 +2709,7 @@ mod tests {
                 &anyhow::Error::new(std::io::Error::new(kind, "x")).context("Cannot tell"),
             )
         };
-        assert!(problem(std::io::ErrorKind::InvalidData).contains("isolate-ca-key requires"));
+        assert!(problem(std::io::ErrorKind::InvalidData).contains("plain `NAME=value` lines"));
         assert!(problem(std::io::ErrorKind::PermissionDenied).contains("root"));
         let other = problem(std::io::ErrorKind::Other);
         assert!(
@@ -2983,7 +2983,7 @@ mod tests {
                 .unwrap_err();
         // (its kind kept, for the advice)
         assert!(
-            environment_problem(&err).contains("isolate-ca-key requires"),
+            environment_problem(&err).contains("plain `NAME=value` lines"),
             "{err:#}"
         );
         assert_eq!(files(&site2), Some(vec![etc.join("site2/environment")]));

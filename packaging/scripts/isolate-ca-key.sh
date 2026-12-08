@@ -2,7 +2,8 @@
 # Keep the CoreVPN CA private key where only the web UI's user (corevpn-web)
 # can open it: under /var/lib/corevpn-ca, a directory the VPN server (which
 # never needs the key) cannot reach. Run as root by the packages on install
-# and upgrade (installed as /usr/lib/corevpn/isolate-ca-key).
+# and upgrade (installed as /usr/lib/corevpn/isolate-ca-key, or by install.sh
+# as <prefix>/lib/corevpn/isolate-ca-key).
 #
 # For each config: unless it names a CA key elsewhere (security.ca_key), a
 # key in its data directory is moved out (renamed first, never following a
@@ -1528,7 +1529,7 @@ resume_web() {
                      "is an older script, which runs it as a user that cannot read" \
                      "the moved CA key. Install the new one (packaging/openrc/" \
                      "corevpn-web, e.g. with install.sh), then run" \
-                     "'/usr/lib/corevpn/isolate-ca-key --start-paused-web'"
+                     "'$0 --start-paused-web'"
             fi
             ;;
     esac
