@@ -1000,11 +1000,11 @@ config_follows() {
 # is added to the hold list and the admin told how to fix it
 held() {
     if ta_key_malformed "$1" "$2"; then
-        warn "$2/ta.key is not a whole OpenVPN static key (BEGIN and END lines" \
-             "around 256 bytes of hex, in a UTF-8 text file of at most 64 KiB)," \
-             "and the VPN server now refuses to start on" \
-             "it: regenerate it with setup, or wrap the key in its BEGIN and END" \
-             "lines; run $0 again, then restart $3. Until then $3, if running," \
+        warn "$2/ta.key is not a whole OpenVPN static key (256 bytes of hex," \
+             "in its BEGIN and END lines or alone, in a UTF-8 text file of at" \
+             "most 64 KiB), and the VPN server now refuses to start on" \
+             "it: regenerate it with setup, or fix the key's text;" \
+             "run $0 again, then restart $3. Until then $3, if running," \
              "keeps running as it is, with its revocation list where it is (the" \
              "web UI cannot record revocations there)"
         printf '%s\n' "$3" >> "${HOLD}"
@@ -1092,7 +1092,9 @@ ta_key_malformed() {
                 return out
             }
             # (as parse_static_key: any text around one BEGIN ... END block
-            # of 512 hex digits, ASCII blanks between them skipped)
+            # of 512 hex digits, ASCII blanks between them skipped; with no
+            # BEGIN line at all, the 512 digits alone, comment and marker
+            # lines skipped, as older versions read it)
             function line(l,   k, b) {
                 l = trim(l)
                 if (l != "") { blank = 0 }
@@ -1101,10 +1103,11 @@ ta_key_malformed() {
                     if (state == 0 && l == BEGIN_HEX) { state = 1 }
                     return
                 }
-                if (l == END_HEX) { state = 2; return }
+                if (armored && l == END_HEX) { state = 2; return }
                 # (a comment line inside the block, as older versions read
-                # it: skipped)
+                # it: skipped; with no armor, a marker line too)
                 if (substr(l, 1, 2) == "23") { return }
+                if (!armored && substr(l, 1, 2) == "2d") { return }
                 for (k = 1; k <= length(l); k += 2) {
                     b = val(substr(l, k, 2))
                     if ((b >= 9 && b <= 13) || b == 32) { continue }
@@ -1116,13 +1119,17 @@ ta_key_malformed() {
                 }
                 if (digits > 512) { bad = 1 }
             }
+            function keep(l) {
+                LINES[++n] = l
+                if (trim(l) == BEGIN_HEX) { armored = 1 }
+            }
             BEGIN {
                 HEX = "0123456789abcdef"
                 ASCII = " !\"#$%&\047()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
                 NWS = split("09 0a 0b 0c 0d 20 c285 c2a0 e19a80 e28080 e28081 e28082 e28083 e28084 e28085 e28086 e28087 e28088 e28089 e2808a e280a8 e280a9 e280af e2819f e38080", WS, " ")
                 BEGIN_HEX = to_hex("-----BEGIN OpenVPN Static key V1-----")
                 END_HEX = to_hex("-----END OpenVPN Static key V1-----")
-                state = 0; digits = 0; blank = 1; bad = 0; cur = ""
+                state = 0; digits = 0; blank = 1; bad = 0; cur = ""; n = 0; armored = 0
             }
             {
                 for (i = 1; i <= NF; i++) {
@@ -1147,14 +1154,17 @@ ta_key_malformed() {
                     else if (b >= 240 && b <= 244) { need = 3; lead = b; first = 1 }
                     else if (b >= 128) { notutf8 = 1 }
                     # (lines as Rust splits them: at LF)
-                    if (h == "0a") { line(cur); cur = "" } else { cur = cur h }
+                    # (kept, read once whether the key is armored is known)
+                    if (h == "0a") { keep(cur); cur = "" } else { cur = cur h }
                 }
             }
             END {
-                if (cur != "") { line(cur) }
+                if (cur != "") { keep(cur) }
+                state = armored ? 0 : 1
+                for (k = 1; k <= n; k++) { line(LINES[k]) }
                 # (not UTF-8 text: the server refuses it too)
                 if (notutf8 || need) { exit 0 }
-                exit (blank || (!bad && state == 2 && digits == 512)) ? 1 : 0
+                exit (blank || (!bad && (!armored || state == 2) && digits == 512)) ? 1 : 0
             }
         '
 }
