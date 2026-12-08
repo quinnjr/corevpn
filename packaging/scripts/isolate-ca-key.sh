@@ -1089,6 +1089,9 @@ ta_key_malformed() {
                     return
                 }
                 if (l == END_HEX) { state = 2; return }
+                # (a comment line inside the block, as older versions read
+                # it: skipped)
+                if (substr(l, 1, 2) == "23") { return }
                 for (k = 1; k <= length(l); k += 2) {
                     b = val(substr(l, k, 2))
                     if ((b >= 9 && b <= 13) || b == 32) { continue }
@@ -1281,8 +1284,8 @@ corevpn-web.service"
                      "(e.g. its ta.key) is fixed"
             else
                 warn "${unit} is masked until this upgrade ends; should the upgrade" \
-                     "fail before then, unmask it with $0 --unmask-held (or" \
-                     "systemctl unmask --runtime ${unit})"
+                     "fail before then, the next one (or a reboot) unmasks it, or unmask" \
+                     "it with $0 --unmask-held (or systemctl unmask --runtime ${unit})"
             fi
         fi
     done

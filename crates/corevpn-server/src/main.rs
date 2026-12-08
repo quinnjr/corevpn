@@ -775,15 +775,15 @@ async fn run_doctor(
         // (the CA key, where the services take it: issuing needs it)
         print!("Checking CA key... ");
         match corevpn_config::generator::open_regular_file(&config.ca_key_path()) {
-            Ok(_) if key_place_unsure => println!(
-                "{} Found at {}, which may not be where the services take it (see above)",
-                WARN,
-                config.ca_key_path().display()
-            ),
             // (as issuing loads it: one that is not the certificate's, e.g.
             // restored from another backup, is an issue; checked only beside
             // a certificate to issue from, whose own problems are said above;
             // the key read and parsed as `client` reads it to issue)
+            Ok(_) if !ca_cert_usable && key_place_unsure => println!(
+                "{} Found at {}, which may not be where the services take it (see above)",
+                WARN,
+                config.ca_key_path().display()
+            ),
             Ok(_) if !ca_cert_usable => println!("{} Found", CHECK),
             Ok(_) => {
                 // (one that opens but cannot be read as issuing reads it,
@@ -807,6 +807,13 @@ async fn run_doctor(
                 {
                     Some((cert, key)) => {
                         match corevpn_crypto::CertificateAuthority::from_pem(&cert, &key) {
+                            // (its place unconfirmed: said, the pair still checked)
+                            Ok(_) if key_place_unsure => println!(
+                                "{} Found at {}, the CA certificate's, which may not be where \
+                                 the services take it (see above)",
+                                WARN,
+                                config.ca_key_path().display()
+                            ),
                             Ok(_) => println!("{} Found, and the CA certificate's", CHECK),
                             Err(e) => {
                                 let problem = format!(
@@ -1194,6 +1201,12 @@ mod tests {
         );
         std::fs::write(config.ca_key_path(), other.private_key_pem()).unwrap();
         let issues = doctor_with(config.clone(), None, true);
+        // (its place unconfirmed: the pair still checked)
+        let unsure = doctor_with(config.clone(), Some(("unclear".to_string(), false)), true);
+        assert!(
+            unsure.iter().any(|i| i.contains("cannot issue")),
+            "{unsure:?}"
+        );
         assert!(
             issues.iter().any(|i| i.contains("cannot issue")),
             "{issues:?}"

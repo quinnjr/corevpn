@@ -603,6 +603,11 @@ pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
                     state = 2;
                     continue;
                 }
+                // (a comment line inside the block, as older versions read
+                // it: skipped, so a key that loaded before still does)
+                if line.starts_with('#') {
+                    continue;
+                }
                 // (hex digits, with ASCII blanks between them skipped, as
                 // OpenVPN skips them; anything else is not a static key)
                 for b in line.bytes() {
@@ -1523,6 +1528,17 @@ mod tests {
             "text around the block"
         );
         assert!(parse_static_key("a note\n").is_err(), "no BEGIN");
+        // (a comment line inside the block: skipped, as before)
+        let inner = text.replacen(
+            "-----BEGIN OpenVPN Static key V1-----\n",
+            "-----BEGIN OpenVPN Static key V1-----\n# rotated 2025\n",
+            1,
+        );
+        assert_ne!(inner, text);
+        assert_eq!(
+            parse_static_key(&inner).unwrap(),
+            parse_static_key(&text).unwrap()
+        );
         let unended = text.replacen("-----END OpenVPN Static key V1-----", "", 1);
         assert!(parse_static_key(&unended).is_err(), "no END");
         let longer = text.replacen("-----END", "00\n-----END", 1);

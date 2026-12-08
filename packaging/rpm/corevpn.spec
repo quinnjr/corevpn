@@ -113,6 +113,12 @@ if [ ! -f %{_sysconfdir}/corevpn/config.toml ]; then
     chown root:corevpn %{_sysconfdir}/corevpn/config.toml
 fi
 
+# (a held unit an earlier transaction masked, failing before its
+# %posttrans unmasked it: unmasked now, before this one masks any)
+if [ -d /run/systemd/system ]; then
+    %{_prefix}/lib/corevpn/isolate-ca-key --unmask-held || true
+fi
+
 # Keep the CA private key where only the web UI's user can open it, out of
 # the VPN server's reach, for the main config and each instance (moves a
 # key from an older install; idempotent)

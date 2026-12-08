@@ -1200,7 +1200,14 @@ fn systemd_web_runs(
     let enabled = show(&unit, "UnitFileState").is_some_and(|s| {
         matches!(
             s.as_str(),
-            "enabled" | "enabled-runtime" | "linked" | "linked-runtime" | "alias"
+            "enabled"
+                | "enabled-runtime"
+                | "linked"
+                | "linked-runtime"
+                | "alias"
+                | "indirect"
+                | "generated"
+                | "transient"
         )
     });
     let active = show(&unit, "ActiveState")
@@ -3432,6 +3439,9 @@ mod tests {
             &show("disabled", "inactive")
         ));
         assert!(systemd_web_runs(&main, &etc, &show("enabled", "inactive")));
+        // (pulled in otherwise, e.g. by Also= or a generator)
+        assert!(systemd_web_runs(&main, &etc, &show("indirect", "inactive")));
+        assert!(!systemd_web_runs(&main, &etc, &show("masked", "inactive")));
         assert!(systemd_web_runs(&main, &etc, &show("disabled", "active")));
         assert!(!systemd_web_runs(
             &etc.join("site2/config.toml"),
