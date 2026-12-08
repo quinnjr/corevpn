@@ -53,11 +53,15 @@ case "$1" in
             # after its name, which may hold blanks, against the uptime)
             since=""
             if [ "$(cat "/proc/${PPID}/comm" 2>/dev/null)" = dpkg ]; then
-                ticks="$(getconf CLK_TCK 2>/dev/null)"
-                started="$(sed 's/.*) //' "/proc/${PPID}/stat" 2>/dev/null | cut -d' ' -f20)"
-                up="$(cut -d. -f1 /proc/uptime 2>/dev/null)"
+                # (under set -e: a reading that fails leaves its value
+                # empty, never failing the upgrade, the services stopped)
+                ticks="$(getconf CLK_TCK 2>/dev/null)" || ticks=""
+                started="$(sed 's/.*) //' "/proc/${PPID}/stat" 2>/dev/null | cut -d' ' -f20)" \
+                    || started=""
+                up="$(cut -d. -f1 /proc/uptime 2>/dev/null)" || up=""
+                # (a value missing, not a number, or no ticks a second: none)
                 case "${ticks}:${started}:${up}" in
-                    *[!0-9:]* | :* | *::* | *:) ;;
+                    *[!0-9:]* | :* | *::* | *: | 0:* | 00*:*) ;;
                     *)
                         since="$((up - started / ticks + 1))"
                         # (the old prerm's stop, just before this: never

@@ -77,8 +77,8 @@ fn problem_of(value: Result<String, std::env::VarError>) -> Option<&'static str>
     }
 }
 
-/// What a request is told when the admin password cannot be used, given why
-/// What a client is told when the admin password cannot be used
+/// What a client is told when the admin password cannot be used (why, only
+/// in the log)
 pub(crate) const SIGN_IN_UNAVAILABLE: &str = "Sign-in is not available: see the web UI's log.";
 
 fn refusal(problem: &str) -> String {

@@ -225,12 +225,9 @@ tls_key = "/etc/corevpn/server.key"
 ca_cert = "/etc/corevpn/ca.crt"
 dh_params = "/etc/corevpn/dh.pem"
 
-[admin]
-enabled = true
-listen_address = "0.0.0.0"
-listen_port = 8443
-username = "admin"
-password_hash = "$argon2id$..."
+# (the web UI has no section here: it signs in user admin with the
+# COREVPN_ADMIN_PASSWORD environment variable, and listens on
+# 127.0.0.1:8080 unless \`corevpn-server web --listen\` says otherwise)
 
 [logging]
 connection_mode = "none"  # none, memory, file, database, both`;
