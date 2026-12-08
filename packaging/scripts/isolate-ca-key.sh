@@ -1497,6 +1497,14 @@ clear_stale_rev_files() {
                             if [ ! -s "${rev_file}" ]; then
                                 continue
                             fi
+                            # (holding data, so no lock: the server refuses
+                            # it, whoever owns it)
+                            warn "${rev_file} holds data, so it is no revocation list's" \
+                                 "lock, and the server refuses it as one: if it is a list," \
+                                 "rename it (and the config naming it) so it is not another" \
+                                 "list's lock (that list's name with its extension replaced" \
+                                 "by json.lock); else move it away"
+                            continue
                             ;;
                     esac
                     warn "${rev_file} is not ${WEB_USER}'s, and no config names it as a" \
@@ -1640,11 +1648,18 @@ pause_web() {
     # (and one its service did not start, e.g. by hand, or under neither
     # init system: still running, as one not paused; only on this host,
     # never one in a container, in a PID namespace of its own)
+    # (read from /proc, never pgrep, which a minimal system may lack: a
+    # process whose program is corevpn-server and whose first argument,
+    # the subcommand, is web, never one merely naming them)
     pw_here=""
-    if [ -z "${WEB_STILL_RUNNING}" ] && command -v pgrep >/dev/null 2>&1; then
+    if [ -z "${WEB_STILL_RUNNING}" ]; then
         pw_ns="$(readlink /proc/self/ns/pid 2>/dev/null)"
-        for pw_pid in $(pgrep -f '(^|/)corevpn-server web( |$)' 2>/dev/null); do
-            if [ "$(readlink "/proc/${pw_pid}/ns/pid" 2>/dev/null)" = "${pw_ns}" ]; then
+        for pw_dir in /proc/[0-9]*; do
+            if [ -r "${pw_dir}/cmdline" ] \
+                && tr '\000' '\n' < "${pw_dir}/cmdline" 2>/dev/null \
+                    | (IFS= read -r a0 && IFS= read -r a1 \
+                        && [ "${a0##*/}" = corevpn-server ] && [ "${a1}" = web ]) \
+                && [ "$(readlink "${pw_dir}/ns/pid" 2>/dev/null)" = "${pw_ns}" ]; then
                 pw_here=1
             fi
         done

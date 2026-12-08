@@ -239,7 +239,7 @@ impl RevocationList {
     pub fn clear_stale_lock(lock_path: &Path) -> Result<StaleLock> {
         use nix::errno::Errno;
         use nix::fcntl::{AtFlags, OFlag, open, openat};
-        use nix::sys::stat::{Mode, fstatat};
+        use nix::sys::stat::{Mode, SFlag, fstatat};
         use nix::unistd::{UnlinkatFlags, unlinkat};
         use std::os::unix::fs::MetadataExt as _;
         let errno = |e: Errno| ConfigError::IoError(std::io::Error::from(e));
@@ -266,6 +266,19 @@ impl RevocationList {
             }
             Err(e) => return Err(errno(e)),
         };
+        // (what is there looked at first, never opened unless a regular file:
+        // opening a device, even never read, may act, e.g. rewind a tape)
+        let seen = match fstatat(&dir, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(seen) => seen,
+            Err(Errno::ENOENT) => return Ok(StaleLock::Gone),
+            Err(e) => return Err(errno(e)),
+        };
+        if SFlag::from_bits_truncate(seen.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG {
+            return Err(ConfigError::ValidationError(format!(
+                "{} is not a regular file, so no lock: left as it is",
+                lock_path.display()
+            )));
+        }
         // (read and write: an exclusive lock over NFS, emulated with fcntl
         // locks, needs a descriptor open for writing; nothing is written)
         let lock = match openat(
@@ -283,6 +296,12 @@ impl RevocationList {
             Err(e) => return Err(errno(e)),
         };
         let meta = lock.metadata()?;
+        // (the file looked at, never another put there since)
+        #[allow(clippy::unnecessary_cast)]
+        let same = seen.st_dev as u64 == meta.dev() && seen.st_ino as u64 == meta.ino();
+        if !same {
+            return Ok(StaleLock::Gone);
+        }
         if !meta.file_type().is_file() || meta.nlink() != 1 || meta.len() != 0 {
             return Err(ConfigError::ValidationError(format!(
                 "{} is not an empty regular file with one name, so no lock: left as it is",
