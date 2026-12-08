@@ -1005,7 +1005,12 @@ async fn run_doctor(
 /// with `e`: a lock another process holds says to try again, never taken
 /// for a list that could not be written
 fn revoke_failure(e: corevpn_config::ConfigError, path: &Path, user: &str) -> anyhow::Error {
-    if corevpn_config::RevocationList::held_by_another(&e) {
+    if corevpn_config::RevocationList::kept_changing(&e) {
+        anyhow::anyhow!(
+            "{e}: the lock file of {path:?} kept being replaced (e.g. a stale lock cleared \
+             during an upgrade); {user:?} is NOT revoked: try again shortly"
+        )
+    } else if corevpn_config::RevocationList::held_by_another(&e) {
         anyhow::anyhow!(
             "{e}: another process (e.g. a revoke still running) holds the lock of {path:?}; \
              {user:?} is NOT revoked: try again shortly"
@@ -1032,6 +1037,15 @@ mod tests {
             "alice",
         );
         assert!(!format!("{other:#}").contains("try again"));
+        let changing = super::revoke_failure(
+            corevpn_config::ConfigError::IoError(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                corevpn_config::revocation::KeptChanging("x kept changing".into()),
+            )),
+            path,
+            "alice",
+        );
+        assert!(format!("{changing:#}").contains("kept being replaced"));
         assert!(format!("{other:#}").contains("Failed to update"));
     }
 

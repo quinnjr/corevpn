@@ -1814,6 +1814,16 @@ restarted_since() {
     fi
 }
 
+# web_needs SERVICE: the OpenRC server the web UI SERVICE (corevpn-web or
+# a copy, corevpn-web.NAME) needs: its instance's, else the main one
+web_needs() {
+    if [ "$1" != corevpn-web ] && [ -e "/etc/init.d/corevpn-server${1#corevpn-web}" ]; then
+        echo "corevpn-server${1#corevpn-web}"
+    else
+        echo corevpn-server
+    fi
+}
+
 # restart_failed UNIT BEFORE [WEB_BEFORE]: warns of UNIT, whose restart
 # (see unit_do) failed, BEFORE its `systemctl is-active` state ahead of it
 # (WEB_BEFORE the web UI's, for the main server, whose stop stops it): only one
@@ -1864,7 +1874,7 @@ start_failed() {
 }
 
 restart_running() {
-    main_restarted="" main_failed="" rr_instances=""
+    main_restarted="" main_failed="" rr_instances="" rr_stopped=""
     # (after a run that refused an environment file: nothing was checked
     # or changed, so no service is restarted, the web UI included; the
     # rest, each server's pidfile claimed as for a held one, a paused web
@@ -1962,6 +1972,7 @@ restart_running() {
                 # restarted again here, as that would start it to fail again;
                 # warned of once)
                 main_failed=1
+                rr_stopped="${rr_stopped} corevpn-server"
                 warn "could not restart corevpn-server: it is stopped, and the web UI" \
                      "with it: run \`rc-service corevpn-server start\` to see why," \
                      "then start both (e.g. an instance running the main config" \
@@ -2048,9 +2059,16 @@ restart_running() {
             if [ -z "${rr_refused}" ] && rc_running "${svc}"; then
                 if rc-service "${svc}" restart >/dev/null 2>&1 9>&-; then
                     rr_instances="${rr_instances:-} ${svc}"
-                else
+                elif rc_running "${svc}"; then
                     warn "could not restart ${svc}: restart it, or it keeps watching" \
                          "its revocation list's old place"
+                else
+                    # (stopped: its web UI copy, which needs it, is never
+                    # started or restarted again here, to start it to fail)
+                    rr_stopped="${rr_stopped} ${svc}"
+                    warn "could not restart ${svc}: it is stopped, and its web UI" \
+                         "(corevpn-web${svc#corevpn-server}) with it: run \`rc-service" \
+                         "${svc} start\` to see why, then start both"
                 fi
             fi
         done
@@ -2070,6 +2088,10 @@ restart_running() {
                 && [ -n "${rr_main}" ]; then
                 continue
             fi
+            # (nor one whose server a failed restart left stopped)
+            case " ${rr_stopped} " in
+                *" $(web_needs "${script##*/}") "*) continue ;;
+            esac
             rc-service --ifstarted "${script##*/}" restart >/dev/null 2>&1 9>&- || true
         done
         for rr_web in ${rr_webs}; do
@@ -2082,8 +2104,9 @@ restart_running() {
                 rr_needs=corevpn-server
             fi
             if ! rc_running "${rr_needs}"; then
-                # (the main server's failed restart said so, for its web UIs)
-                if [ "${rr_needs}" != corevpn-server ] || [ -z "${main_failed}" ]; then
+                # (a server's failed restart named its own web UI already)
+                if [ "corevpn-web${rr_needs#corevpn-server}" != "${rr_web}" ] \
+                    || ! case " ${rr_stopped} " in *" ${rr_needs} "*) true ;; *) false ;; esac; then
                     warn "${rr_web} was running and is stopped now: ${rr_needs}, which" \
                          "it needs, could not be restarted; start it once that server runs"
                 fi
@@ -2098,20 +2121,31 @@ restart_running() {
     # one only refused), a web UI that needs it stays stopped: starting it
     # would start that server again; a copy with its own instance is
     # started as usual)
-    if [ -n "${main_failed:-}" ] && [ -f "${WEB_PAUSED_MARK}" ]; then
+    if { [ -n "${main_failed:-}" ] || [ -n "${rr_stopped}" ]; } \
+        && [ -f "${WEB_PAUSED_MARK}" ]; then
         rp_kind="$(cat "${WEB_PAUSED_MARK}" 2>/dev/null)"
         rm -f "${WEB_PAUSED_MARK}"
         case "${rp_kind}" in
             openrc*)
-                rp_keep=""
-                for rp_svc in ${rp_kind#openrc}; do
-                    if [ "${rp_svc}" != corevpn-web ] \
-                        && [ -e "/etc/init.d/corevpn-server${rp_svc#corevpn-web}" ]; then
-                        rp_keep="${rp_keep} ${rp_svc}"
-                    fi
+                rp_keep="" rp_list="${rp_kind#openrc}"
+                if [ -z "${rp_list}" ]; then
+                    rp_list=corevpn-web
+                fi
+                for rp_svc in ${rp_list}; do
+                    rp_needs="$(web_needs "${rp_svc}")"
+                    case " ${rr_stopped} " in
+                        *" ${rp_needs} "*)
+                            # (a server's own web UI: named with its failed
+                            # restart, above; any other copy needing it here)
+                            if [ "corevpn-web${rp_needs#corevpn-server}" != "${rp_svc}" ]; then
+                                warn "${rp_svc}, stopped for the upgrade, stays stopped with" \
+                                     "${rp_needs} (above), which it needs: start it once" \
+                                     "that one runs"
+                            fi
+                            ;;
+                        *) rp_keep="${rp_keep} ${rp_svc}" ;;
+                    esac
                 done
-                # (the stopped main web UI: said with the main server's
-                # failed restart, above)
                 if [ -n "${rp_keep}" ] \
                     && printf 'openrc%s\n' "${rp_keep}" > "${WEB_PAUSED_MARK}" 2>/dev/null; then
                     start_paused_web

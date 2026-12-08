@@ -106,6 +106,15 @@ impl RevocationList {
         matches!(e, ConfigError::IoError(io) if io.kind() == std::io::ErrorKind::WouldBlock)
     }
 
+    /// Whether `e`, a lock not taken, is one whose lock file kept changing
+    /// as it was opened or locked (e.g. a stale one cleared meanwhile): no
+    /// holder, though one to try again too (see
+    /// [`held_by_another`](Self::held_by_another))
+    pub fn kept_changing(e: &ConfigError) -> bool {
+        matches!(e, ConfigError::IoError(io)
+            if io.get_ref().is_some_and(|inner| inner.is::<KeptChanging>()))
+    }
+
     /// Whether `e`, a lock not taken, is one the list's place gives (a
     /// read-only mount, a directory this user cannot write, or others
     /// share, or that is not there, a filesystem without locks, or one full
@@ -176,7 +185,7 @@ impl RevocationList {
                 Err(e) => {
                     // (a lock file that kept changing, e.g. a stale one
                     // cleared, is no holder: said as it is, no window)
-                    let changing = e.to_string().contains(KEPT_CHANGING);
+                    let changing = Self::kept_changing(&e);
                     if Self::held_by_another(&e) {
                         // (only a full wait timed out on a holder opens the
                         // window, never one ended by the cap, whose last try
@@ -203,13 +212,18 @@ impl RevocationList {
                         } else {
                             "is locked by another process".to_string()
                         };
-                        return Err(ConfigError::IoError(std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
-                            format!(
-                                "{} {what} ({waited})",
-                                path.with_extension("json.lock").display()
-                            ),
-                        )));
+                        let message = format!(
+                            "{} {what} ({waited})",
+                            path.with_extension("json.lock").display()
+                        );
+                        return Err(ConfigError::IoError(if changing {
+                            std::io::Error::new(
+                                std::io::ErrorKind::WouldBlock,
+                                KeptChanging(message),
+                            )
+                        } else {
+                            std::io::Error::new(std::io::ErrorKind::WouldBlock, message)
+                        }));
                     }
                     return Err(e);
                 }
@@ -268,7 +282,7 @@ impl RevocationList {
         taken: &Result<std::fs::File>,
     ) -> bool {
         match taken {
-            Err(e) if e.to_string().contains(KEPT_CHANGING) => false,
+            Err(e) if Self::kept_changing(e) => false,
             Err(e) if Self::held_by_another(e) => {
                 held.insert(path.to_path_buf());
                 true
@@ -307,11 +321,11 @@ impl RevocationList {
                     // try again, as one another holds)
                     return Err(ConfigError::IoError(std::io::Error::new(
                         std::io::ErrorKind::WouldBlock,
-                        format!(
+                        KeptChanging(format!(
                             "{} {KEPT_CHANGING} while it was opened (waited {:?})",
                             path.with_extension("json.lock").display(),
                             timeout
-                        ),
+                        )),
                     )));
                 }
                 // (paused, as for a held lock: never spinning on one a
@@ -333,11 +347,11 @@ impl RevocationList {
                         // try again, as one another holds)
                         return Err(ConfigError::IoError(std::io::Error::new(
                             std::io::ErrorKind::WouldBlock,
-                            format!(
+                            KeptChanging(format!(
                                 "{} {KEPT_CHANGING} while it was locked (waited {:?})",
                                 path.with_extension("json.lock").display(),
                                 timeout
-                            ),
+                            )),
                         )));
                     }
                     drop(lock);
@@ -736,6 +750,20 @@ fn is_quota(code: i32) -> bool {
 /// locked (contention, e.g. a stale lock cleared), never a holder
 const KEPT_CHANGING: &str = "kept changing";
 
+/// A lock file that kept changing as it was opened or locked (see
+/// [`RevocationList::kept_changing`]): told by its type, never by its text,
+/// which names the list's path
+#[derive(Debug)]
+pub struct KeptChanging(pub String);
+
+impl std::fmt::Display for KeptChanging {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for KeptChanging {}
+
 /// The lists whose lock a full wait timed out on, another process holding
 /// it, and that has not been taken since (see [`RevocationList::with_lock`])
 fn held_since() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
@@ -1104,7 +1132,14 @@ mod tests {
             )))
         };
         // (a lock file that kept changing: no holder, no window)
-        let changing = would_block(&format!("x {KEPT_CHANGING} while it was opened"));
+        let changing: Result<std::fs::File> = Err(ConfigError::IoError(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            KeptChanging(format!("x {KEPT_CHANGING} while it was opened")),
+        )));
+        // (told by its type: a path naming the words is a holder still)
+        let named = would_block(&format!("/{KEPT_CHANGING}/x is locked by another process"));
+        assert!(RevocationList::note_attempt(&mut held, path, &named));
+        held.clear();
         assert!(!RevocationList::note_attempt(&mut held, path, &changing));
         assert!(held.is_empty());
         // (a holder: the window; then kept changing: left as it was)
