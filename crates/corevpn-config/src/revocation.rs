@@ -63,12 +63,16 @@ impl RevocationList {
     /// revocation can happen in between (used to issue a certificate for
     /// the current generation).
     ///
-    /// If the lock cannot be taken (e.g. the list is on a read-only mount,
-    /// as in a Kubernetes server pod), the list is read without it. That is
-    /// safe: a revocation racing with issuance can only leave the new
-    /// certificate revoked, never let a revoked one through. A lock another
-    /// process holds (e.g. a revoke of this very name) is waited for, then
-    /// refused: a config issued meanwhile would be revoked once it ends.
+    /// If the lock cannot be taken for where the list is (e.g. a read-only
+    /// mount, as in a Kubernetes server pod), the list is read without it.
+    /// That is safe: a revocation racing with issuance can only leave the
+    /// new certificate revoked, never let a revoked one through. A lock
+    /// another process holds (e.g. a revoke of this very name) is waited
+    /// for, then refused: a config issued meanwhile would be revoked once it
+    /// ends; once one wait timed out, later ones in this process are not
+    /// waited again until the lock is taken (a stuck holder never queues
+    /// every request behind a full wait). A lock refused for what it is
+    /// (e.g. one with other names), which `update` refuses, is refused.
     pub fn with_lock<T>(path: &Path, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         Self::with_lock_within(path, LOCK_TIMEOUT, f)
     }
@@ -79,7 +83,33 @@ impl RevocationList {
         f: impl FnOnce(&Self) -> Result<T>,
     ) -> Result<T> {
         let _in_process = in_process_lock();
-        let _lock = match Self::lock_within(path, timeout) {
+        let held = held_since();
+        let recently_held = held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path)
+            .is_some_and(|since| since.elapsed() < timeout);
+        let wait = if recently_held {
+            std::time::Duration::ZERO
+        } else {
+            timeout
+        };
+        let taken = Self::lock_within(path, wait);
+        {
+            let mut held = held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &taken {
+                Err(e) if Self::held_by_another(e) => {
+                    held.entry(path.to_path_buf())
+                        .or_insert_with(std::time::Instant::now);
+                }
+                _ => {
+                    held.remove(path);
+                }
+            }
+        }
+        let _lock = match taken {
             Ok(lock) => Some(lock),
             Err(e) if Self::held_by_another(&e) => return Err(e),
             // (one its place gives, e.g. a read-only mount, said quietly;
@@ -89,10 +119,8 @@ impl RevocationList {
                 tracing::debug!("Reading {} without its lock: {e}", path.display());
                 None
             }
-            Err(e) => {
-                tracing::warn!("Reading {} without its lock: {e}", path.display());
-                None
-            }
+            // (a lock refused for what it is: refused, as `update` does)
+            Err(e) => return Err(e),
         };
         f(&Self::load(path)?)
     }
@@ -557,6 +585,16 @@ fn list_owner(dir: Option<(u32, u32, u32)>, existing: Option<(u32, u32)>) -> Opt
     }
 }
 
+/// When a wait for each list's lock last timed out on another holder (see
+/// [`RevocationList::with_lock`])
+fn held_since()
+-> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Instant>> {
+    static HELD: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    HELD.get_or_init(Default::default)
+}
+
 /// Serializes list updates within this process. The file lock alone does
 /// not: on NFS, Linux emulates flock() with fcntl locks, which belong to the
 /// whole process, so two threads (e.g. two web UI requests) would both get
@@ -707,6 +745,10 @@ mod tests {
         std::fs::write(&other, "").unwrap();
         std::fs::hard_link(&other, path.with_extension("json.lock")).unwrap();
         assert!(RevocationList::update(&path, |list| list.revoke("alice")).is_err());
+        // (issuing, too: never read past it)
+        assert!(
+            RevocationList::with_lock(&path, |list| Ok(list.current_generation("alice"))).is_err()
+        );
     }
 
     #[test]
@@ -845,7 +887,19 @@ mod tests {
             |list| Ok(list.current_generation("alice")),
         );
         assert!(issued.is_err(), "issued past a held lock");
+        // (a later wait, the lock still held: refused at once, never a
+        // full wait again)
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let again_started = std::time::Instant::now();
+        let again =
+            RevocationList::with_lock_within(&path, std::time::Duration::from_secs(30), |list| {
+                Ok(list.current_generation("alice"))
+            });
+        assert!(again.is_err());
+        assert!(
+            again_started.elapsed() < std::time::Duration::from_secs(5),
+            "waited again"
+        );
     }
 
     #[cfg(unix)]

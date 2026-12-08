@@ -2013,7 +2013,13 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     println!("  2. Generate a client config (from the web UI, or):");
     println!(
         "     {}",
-        style("sudo corevpn-server client -u user@example.com").cyan()
+        // (to stdout, into a file this user owns, private, never one root
+        // owns in the current directory)
+        style(
+            "(umask 077; sudo corevpn-server client -u user@example.com --output /dev/stdout \
+             > user.ovpn)"
+        )
+        .cyan()
     );
     println!();
     println!("  3. Import the .ovpn file into your VPN client");
