@@ -743,6 +743,18 @@ fn check_key_dir_in_data_dir(key: &Path, data_dir: &Path) -> std::io::Result<()>
                 check_dirs_below(base, below, data_dir)?;
             }
         }
+        // (and below any name on the way, as written, that leads to the
+        // data directory: e.g. one reached through a link higher up, as
+        // macOS's /var is, or through a link to the data directory)
+        let real_data = joined(data_dir, Path::new("."));
+        let written = lexical(parent);
+        for base in written.ancestors() {
+            if joined(base, Path::new(".")) == real_data {
+                if let Ok(below) = written.strip_prefix(base) {
+                    check_dirs_below(base, below, data_dir)?;
+                }
+            }
+        }
     }
     #[cfg(not(unix))]
     {
@@ -2314,6 +2326,16 @@ mod tests {
                 check_key_dir_in_data_dir(&data.join("linked").join("ca.key"), &linked_data)
                     .is_err()
             );
+            // (all of it reached through a link higher up, as macOS's /var
+            // is: refused the same, the key named either way)
+            let up = dir.path().join("up-link");
+            std::os::unix::fs::symlink(dir.path(), &up).unwrap();
+            let up_key = up.join("data").join("linked").join("ca.key");
+            assert!(check_key_dir_in_data_dir(&up_key, &up.join("data-link")).is_err());
+            assert!(check_key_dir_in_data_dir(&up_key, &up.join("data")).is_err());
+            assert!(check_key_dir_in_data_dir(&up_key, &data).is_err());
+            let up_fine = up.join("data").join("keys").join("ca.key");
+            assert!(check_key_dir_in_data_dir(&up_fine, &linked_data).is_ok());
         }
     }
 

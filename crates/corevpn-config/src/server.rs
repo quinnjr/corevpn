@@ -3603,6 +3603,9 @@ mod tests {
             b"/etc/core vpn/config.toml"
         );
         assert_eq!(unescape_mountinfo(b"/a\\b\\0"), b"/a\\b\\0");
+        // (only where /proc/self/mountinfo tells it: elsewhere, e.g.
+        // macOS, never one)
+        #[cfg(target_os = "linux")]
         assert!(is_mount_point(Path::new("/")));
         assert!(!is_mount_point(Path::new("/nonexistent-corevpn-test")));
     }

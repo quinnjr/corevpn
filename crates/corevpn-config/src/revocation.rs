@@ -1871,16 +1871,32 @@ mod tests {
         // the process-wide lock too)
         let short = std::time::Duration::from_secs(1);
         let read = |list: &RevocationList| Ok(list.current_generation("alice"));
-        let later = std::time::Instant::now();
-        assert!(RevocationList::with_lock_within(&path, short, read).is_err());
-        let later_e = RevocationList::with_lock_within(&path, short, read).unwrap_err();
-        assert!(RevocationList::held_by_another(&later_e));
+        // (a try ended by the cap, queued behind those other uses on a
+        // slow machine, says so instead, and is tried again)
+        let mut told = None;
+        for _ in 0..20 {
+            let later = std::time::Instant::now();
+            let first = RevocationList::with_lock_within(&path, short, read).unwrap_err();
+            let later_e = RevocationList::with_lock_within(&path, short, read).unwrap_err();
+            let elapsed = later.elapsed();
+            assert!(RevocationList::held_by_another(&first), "{first}");
+            assert!(RevocationList::held_by_another(&later_e), "{later_e}");
+            if [&first, &later_e]
+                .iter()
+                .any(|e| e.to_string().contains("queued behind this process"))
+            {
+                continue;
+            }
+            told = Some((later_e, elapsed));
+            break;
+        }
+        let (later_e, elapsed) = told.expect("every try crowded out by this process");
         assert!(
             later_e.to_string().contains("since an earlier wait"),
             "{later_e}"
         );
         assert!(
-            later.elapsed() < std::time::Duration::from_millis(600),
+            elapsed < std::time::Duration::from_millis(600),
             "waited in full again while still held"
         );
         // (a revoke waits the whole time, never failing fast, and issuing
