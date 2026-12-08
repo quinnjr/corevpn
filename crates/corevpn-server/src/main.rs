@@ -1055,7 +1055,9 @@ fn revoke_failure(e: corevpn_config::ConfigError, path: &Path, user: &str) -> an
              {user:?} is NOT revoked",
             corevpn_config::RevocationList::lock_path_of(path)
         )
-    } else if corevpn_config::RevocationList::lock_holds_data(&e) {
+    } else if corevpn_config::RevocationList::lock_holds_data(&e)
+        || corevpn_config::RevocationList::lock_is_bad(&e)
+    {
         anyhow::anyhow!("{e}; {user:?} is NOT revoked")
     } else if corevpn_config::RevocationList::kept_changing(&e) {
         anyhow::anyhow!(

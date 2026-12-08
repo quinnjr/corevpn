@@ -142,6 +142,11 @@ impl ClientsQuery {
                      name the lists so neither is the other's lock. The client is NOT \
                      revoked."
                 }
+                "revoke_bad_lock" => {
+                    "Revocation FAILED: the revoked-clients list's lock file is a link, has \
+                     other names, or is no regular file: see the server log for its path, \
+                     and remove it (it is made afresh). The client is NOT revoked."
+                }
                 "revoke_changing" => {
                     "Revocation FAILED: the revoked-clients list's lock file kept being \
                      replaced (e.g. a stale lock cleared during an upgrade). The client is \
@@ -377,6 +382,8 @@ fn revoke_failure(e: &corevpn_config::ConfigError) -> &'static str {
         "revoke_denied"
     } else if corevpn_config::RevocationList::lock_holds_data(e) {
         "revoke_not_lock"
+    } else if corevpn_config::RevocationList::lock_is_bad(e) {
+        "revoke_bad_lock"
     } else if corevpn_config::RevocationList::kept_changing(e) {
         "revoke_changing"
     } else if corevpn_config::RevocationList::held_by_another(e) {
@@ -688,6 +695,13 @@ fn generation_failure(e: &corevpn_config::ConfigError) -> (u16, &'static str) {
             "The revocation list's lock file holds data (e.g. another list named as its \
              lock), so nothing is issued: see the server log for its path, and name the \
              lists so neither is the other's lock",
+        )
+    } else if corevpn_config::RevocationList::lock_is_bad(e) {
+        (
+            503,
+            "The revocation list's lock file is a link, has other names, or is no \
+             regular file, so nothing is issued: see the server log for its path, and \
+             remove it (it is made afresh)",
         )
     } else if corevpn_config::RevocationList::kept_changing(e) {
         (
@@ -1147,6 +1161,17 @@ mod tests {
             Some(Notice::Error(text)) if text.contains("NOT revoked") && text.contains("holds data")
         ));
         assert_eq!(super::generation_failure(&data).0, 503);
+        // (a lock file refused for what it is: said so, in both)
+        let bad = corevpn_config::ConfigError::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            corevpn_config::revocation::BadLock("x has other names".into()),
+        ));
+        assert_eq!(super::revoke_failure(&bad), "revoke_bad_lock");
+        assert!(matches!(
+            query(None, Some("revoke_bad_lock")).notice(),
+            Some(Notice::Error(text)) if text.contains("NOT revoked") && text.contains("remove it")
+        ));
+        assert_eq!(super::generation_failure(&bad).0, 503);
         // (a lock file that kept changing: no holder, said so)
         let changing = corevpn_config::ConfigError::IoError(std::io::Error::new(
             std::io::ErrorKind::WouldBlock,

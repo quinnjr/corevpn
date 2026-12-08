@@ -110,8 +110,11 @@ impl RevocationList {
             timeout
         };
         // (in short tries, the process-wide lock released between them: a
-        // wait never queues this process's revokes or other issues; held
-        // from the last try on, also when the list is read past its lock)
+        // wait for another process's hold never queues this process's
+        // revokes or other issues; held from the last try on, also when the
+        // list is read past its lock, through `f`: a use running, e.g. an
+        // issue signing its certificate, still queues the next, and that
+        // time counts toward the cap of three times the wait)
         let (_in_process, taken, capped) = Self::lock_in_tries(path, wait);
         // (a holder's wait ended by the cap, its last try a moment's, notes
         // nothing; any other outcome is noted, clearing a stale window)
@@ -194,6 +197,22 @@ impl RevocationList {
     /// user was denied told by its type (see [`lock_denied`](Self::lock_denied)),
     /// its kind kept
     fn lock_open_error(lock_path: &Path, e: std::io::Error) -> ConfigError {
+        // (a link there, never followed: a lock refused for what it is)
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return Self::bad_lock(format!(
+                "{} is a symbolic link, never followed: remove it, and it is made afresh",
+                lock_path.display()
+            ));
+        }
+        // (a directory there: no regular file)
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::EISDIR) {
+            return Self::bad_lock(format!(
+                "{} is a directory, no regular file: remove it, and it is made afresh",
+                lock_path.display()
+            ));
+        }
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             ConfigError::IoError(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -202,6 +221,24 @@ impl RevocationList {
         } else {
             e.into()
         }
+    }
+
+    /// A lock file refused for what it is (a link, another name, no regular
+    /// file), `what` saying which and that removing it fixes it (see
+    /// [`lock_is_bad`](Self::lock_is_bad))
+    fn bad_lock(what: String) -> ConfigError {
+        ConfigError::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            BadLock(what),
+        ))
+    }
+
+    /// Whether `e`, a lock not taken, is a lock file refused for what it
+    /// is: a symbolic link, one with other names, or no regular file, which
+    /// removing fixes (it is made afresh); never one to try again
+    pub fn lock_is_bad(e: &ConfigError) -> bool {
+        matches!(e, ConfigError::IoError(io)
+            if io.get_ref().is_some_and(|inner| inner.is::<BadLock>()))
     }
 
     /// The refusal of `lock_path`, the lock of the list at `path`, which
@@ -678,8 +715,8 @@ impl RevocationList {
             Err(e) => return Err(e.into()),
         };
         if !lock.metadata()?.file_type().is_file() {
-            return Err(ConfigError::ValidationError(format!(
-                "{} is not a regular file",
+            return Err(Self::bad_lock(format!(
+                "{} is not a regular file: remove it, and it is made afresh",
                 lock_path.display()
             )));
         }
@@ -699,7 +736,7 @@ impl RevocationList {
                 return Ok(None);
             }
             if links != 1 {
-                return Err(ConfigError::ValidationError(format!(
+                return Err(Self::bad_lock(format!(
                     "{} has other names (hard links): remove it, and it is made afresh",
                     lock_path.display()
                 )));
@@ -993,6 +1030,19 @@ pub enum StaleLock {
     Gone,
 }
 
+/// A list's lock file refused for what it is (see
+/// [`RevocationList::lock_is_bad`]): told by its type
+#[derive(Debug)]
+pub struct BadLock(pub String);
+
+impl std::fmt::Display for BadLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BadLock {}
+
 /// A list's lock file that holds data, so is no lock (see
 /// [`RevocationList::lock_holds_data`]): told by its type
 #[derive(Debug)]
@@ -1196,6 +1246,32 @@ mod tests {
         let err = RevocationList::lock(&list).unwrap_err();
         assert!(RevocationList::lock_holds_data(&err), "{err}");
         assert!(!RevocationList::lock_denied(&err), "{err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_lock_refused_for_what_it_is_is_told_by_its_type() {
+        use super::RevocationList;
+        let dir = tempfile::tempdir().unwrap();
+        // (a link, never followed)
+        let list = dir.path().join("a.json");
+        std::fs::write(dir.path().join("target"), b"").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("target"), dir.path().join("a.json.lock"))
+            .unwrap();
+        let err = RevocationList::lock(&list).unwrap_err();
+        assert!(RevocationList::lock_is_bad(&err), "{err}");
+        assert!(err.to_string().contains("remove it"), "{err}");
+        // (another name)
+        let list = dir.path().join("b.json");
+        std::fs::write(dir.path().join("b.json.lock"), b"").unwrap();
+        std::fs::hard_link(dir.path().join("b.json.lock"), dir.path().join("other")).unwrap();
+        let err = RevocationList::lock(&list).unwrap_err();
+        assert!(RevocationList::lock_is_bad(&err), "{err}");
+        // (no regular file: a directory)
+        let list = dir.path().join("c.json");
+        std::fs::create_dir(dir.path().join("c.json.lock")).unwrap();
+        let err = RevocationList::lock(&list).unwrap_err();
+        assert!(RevocationList::lock_is_bad(&err), "{err}");
     }
 
     #[test]
@@ -1911,7 +1987,7 @@ mod tests {
             ));
         }
         assert!(!RevocationList::expected_lock_failure(
-            &ConfigError::ValidationError("has other names".into())
+            &RevocationList::bad_lock("has other names".into())
         ));
         assert!(RevocationList::expected_lock_failure(
             &ConfigError::IoError(std::io::Error::from_raw_os_error(libc::ENOLCK))
