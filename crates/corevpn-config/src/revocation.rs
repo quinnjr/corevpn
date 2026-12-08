@@ -89,8 +89,11 @@ impl RevocationList {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(path)
             .is_some_and(|since| since.elapsed() < timeout);
+        // (one short retry even then: a lock file replaced or removed while
+        // it was opened, e.g. a stale one cleared, is opened again, never
+        // taken for one that kept changing)
         let wait = if recently_held {
-            std::time::Duration::ZERO
+            std::time::Duration::from_millis(50).min(timeout)
         } else {
             timeout
         };
@@ -101,8 +104,9 @@ impl RevocationList {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match &taken {
                 Err(e) if Self::held_by_another(e) => {
-                    held.entry(path.to_path_buf())
-                        .or_insert_with(std::time::Instant::now);
+                    // (each timed-out wait starts a new window, so a holder stuck
+                    // for good never has requests wait in turn again)
+                    held.insert(path.to_path_buf(), std::time::Instant::now());
                 }
                 _ => {
                     held.remove(path);
@@ -134,7 +138,8 @@ impl RevocationList {
 
     /// Whether `e`, a lock not taken, is one the list's place gives (a
     /// read-only mount, a directory this user cannot write, or others
-    /// share, or that is not there, or a filesystem without locks), never a
+    /// share, or that is not there, a filesystem without locks, or one full
+    /// or over its quota, where issuing, which only reads, still can), never a
     /// lock file refused for what it is, nor one another process holds
     fn expected_lock_failure(e: &ConfigError) -> bool {
         // (a filesystem without locks, e.g. NFS without lockd: ENOLCK, or
@@ -145,7 +150,8 @@ impl RevocationList {
                 | std::io::ErrorKind::PermissionDenied
                 | std::io::ErrorKind::NotFound
                 | std::io::ErrorKind::Unsupported
-        ) || io.raw_os_error() == Some(libc::ENOLCK))
+                | std::io::ErrorKind::StorageFull
+        ) || matches!(io.raw_os_error(), Some(code) if code == libc::ENOLCK || is_quota(code)))
     }
 
     /// Load, change and save the list under an exclusive file lock, so
@@ -585,6 +591,20 @@ fn list_owner(dir: Option<(u32, u32, u32)>, existing: Option<(u32, u32)>) -> Opt
     }
 }
 
+/// Whether `code`, an OS error, is a disk quota exceeded (EDQUOT, where
+/// the platform has it)
+fn is_quota(code: i32) -> bool {
+    #[cfg(unix)]
+    {
+        code == libc::EDQUOT
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = code;
+        false
+    }
+}
+
 /// When a wait for each list's lock last timed out on another holder (see
 /// [`RevocationList::with_lock`])
 fn held_since()
@@ -900,6 +920,18 @@ mod tests {
             again_started.elapsed() < std::time::Duration::from_secs(5),
             "waited again"
         );
+        // (past that window, the lock still held: one full wait, then a new
+        // window, never a full wait each time)
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let short = std::time::Duration::from_millis(200);
+        let read = |list: &RevocationList| Ok(list.current_generation("alice"));
+        assert!(RevocationList::with_lock_within(&path, short, read).is_err());
+        let third_started = std::time::Instant::now();
+        assert!(RevocationList::with_lock_within(&path, short, read).is_err());
+        assert!(
+            third_started.elapsed() < std::time::Duration::from_millis(150),
+            "a new window after a timed-out wait"
+        );
     }
 
     #[cfg(unix)]
@@ -1026,6 +1058,15 @@ mod tests {
         ));
         assert!(RevocationList::expected_lock_failure(
             &ConfigError::IoError(ErrorKind::Unsupported.into())
+        ));
+        // (a full disk, or quota, where the lock file cannot be made: the
+        // list still read, as issuing only reads it)
+        assert!(RevocationList::expected_lock_failure(
+            &ConfigError::IoError(ErrorKind::StorageFull.into())
+        ));
+        #[cfg(unix)]
+        assert!(RevocationList::expected_lock_failure(
+            &ConfigError::IoError(std::io::Error::from_raw_os_error(libc::EDQUOT))
         ));
         assert!(!RevocationList::expected_lock_failure(
             &ConfigError::IoError(ErrorKind::InvalidData.into())
