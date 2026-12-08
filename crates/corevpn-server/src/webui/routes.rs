@@ -62,7 +62,6 @@ pub fn create_router(state: WebUiState) -> Router {
         // Apply authentication middleware to all admin routes
         .layer(middleware::from_fn(auth::require_auth))
         .layer(middleware::from_fn(csrf_middleware))
-        .layer(middleware::from_fn(csp_middleware))
         .with_state(state);
 
     // Combine with fallback (fallback doesn't need auth)
@@ -72,6 +71,9 @@ pub fn create_router(state: WebUiState) -> Router {
         .route("/health", get(health))
         .merge(admin_routes)
         .fallback(not_found)
+        // (the security headers on every response: the 404 page's and the
+        // health check's too, outside the login)
+        .layer(middleware::from_fn(csp_middleware))
 }
 
 async fn health() -> &'static str {
@@ -1017,6 +1019,17 @@ mod tests {
         assert_eq!(&body[..], b"ok");
         let missing = router.clone().oneshot(get("/nonexistent")).await.unwrap();
         assert_eq!(missing.status(), 404);
+        // (every response with its security headers, outside the login too)
+        for uri in ["/health", "/nonexistent", "/admin"] {
+            let response = router.clone().oneshot(get(uri)).await.unwrap();
+            let csp = response
+                .headers()
+                .get(axum::http::header::CONTENT_SECURITY_POLICY);
+            assert!(
+                csp.is_some_and(|v| v.to_str().unwrap().contains("frame-ancestors 'none'")),
+                "{uri}"
+            );
+        }
         for uri in ["/admin", "/admin/clients", "/"] {
             let page = router.clone().oneshot(get(uri)).await.unwrap();
             assert_eq!(page.status(), 401, "{uri}");

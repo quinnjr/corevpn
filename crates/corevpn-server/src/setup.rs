@@ -1316,6 +1316,31 @@ const CLIENT_STEP: &str = "(umask 077; set -C; { [ ! -e user.ovpn ] || { echo 'u
                            client -u user@example.com --output /dev/stdout)\" && printf '%s\\n' \
                            \"$cfg\" > user.ovpn)";
 
+/// Setup's client step where no init system runs (e.g. a container): on
+/// the Docker host, through the web UI's container, the only one with the CA
+/// key, saved as [`CLIENT_STEP`] saves it
+const CONTAINER_CLIENT_STEP: &str = "(umask 077; set -C; { [ ! -e user.ovpn ] || { echo \
+                                     'user.ovpn exists: choose another name' >&2; false; }; } \
+                                     && cfg=\"$(docker compose exec -T corevpn-web corevpn-server \
+                                     client -u user@example.com --output /dev/stdout)\" && \
+                                     printf '%s\\n' \"$cfg\" > user.ovpn)";
+
+/// Setup's client step, and where it runs if not here: here through an init
+/// system (`init`), else on the Docker host
+fn client_step(init: bool) -> (Option<&'static str>, &'static str) {
+    if init {
+        (None, CLIENT_STEP)
+    } else {
+        (
+            Some(
+                "on the Docker host, in deploy/ (Compose; the ghost Compose file and \
+                 Helm: their notes)",
+            ),
+            CONTAINER_CLIENT_STEP,
+        )
+    }
+}
+
 /// What setup says before the commands that start the services through an
 /// init system (`init`): the web UI refuses to start without its admin
 /// password, which setup never writes
@@ -2024,25 +2049,23 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     // root by hand, which could read the CA key; a client config as a user
     // that can read the CA key, e.g. root, or from the web UI)
     println!("  1. Start the server and the web UI:");
-    if let Some(note) =
-        start_note(Path::new("/run/systemd/system").is_dir() || Path::new("/run/openrc").is_dir())
-    {
+    let systemd = Path::new("/run/systemd/system").is_dir();
+    let openrc = Path::new("/run/openrc").is_dir();
+    if let Some(note) = start_note(systemd || openrc) {
         println!("     {note}");
     }
-    for line in start_steps(
-        Path::new("/run/systemd/system").is_dir(),
-        Path::new("/run/openrc").is_dir(),
-    ) {
+    for line in start_steps(systemd, openrc) {
         println!("     {}", style(line).cyan());
     }
     println!();
     println!("  2. Generate a client config (from the web UI, or):");
-    println!(
-        "     {}",
-        // (to stdout, into a file this user owns, private, never one root
-        // owns in the current directory)
-        style(CLIENT_STEP).cyan()
-    );
+    // (to stdout, into a file this user owns, private, never one root owns
+    // in the current directory)
+    let (place, step) = client_step(systemd || openrc);
+    if let Some(place) = place {
+        println!("     {place}:");
+    }
+    println!("     {}", style(step).cyan());
     println!();
     println!("  3. Import the .ovpn file into your VPN client");
     println!();
@@ -3569,16 +3592,32 @@ mod tests {
             assert!(steps.iter().all(|s| s.starts_with("sudo ")), "{steps:?}");
         }
         // (a client config: saved only once issued, private, never over
-        // an existing file)
-        let refuse = CLIENT_STEP.find("[ ! -e user.ovpn ]").unwrap();
-        // (said, never a silent failure)
-        assert!(CLIENT_STEP.contains("user.ovpn exists"), "{CLIENT_STEP}");
-        let issue = CLIENT_STEP.find("sudo corevpn-server client").unwrap();
-        let save = CLIENT_STEP.find("> user.ovpn").unwrap();
-        assert!(refuse < issue && issue < save, "{CLIENT_STEP}");
-        assert!(CLIENT_STEP.contains("set -C") && CLIENT_STEP.contains("umask 077"));
-        // (one subshell: the config never left in the admin's shell)
-        assert!(CLIENT_STEP.starts_with('(') && CLIENT_STEP.ends_with(')'));
+        // an existing file; on the Docker host, through the web UI's
+        // container, where no init system runs)
+        for (step, issuer) in [
+            (CLIENT_STEP, "sudo corevpn-server client"),
+            (
+                CONTAINER_CLIENT_STEP,
+                "docker compose exec -T corevpn-web corevpn-server client",
+            ),
+        ] {
+            let refuse = step.find("[ ! -e user.ovpn ]").unwrap();
+            // (said, never a silent failure)
+            assert!(step.contains("user.ovpn exists"), "{step}");
+            let issue = step.find(issuer).unwrap();
+            let save = step.find("> user.ovpn").unwrap();
+            assert!(refuse < issue && issue < save, "{step}");
+            assert!(step.contains("set -C") && step.contains("umask 077"));
+            // (one subshell: the config never left in the admin's shell)
+            assert!(step.starts_with('(') && step.ends_with(')'));
+        }
+        assert_eq!(client_step(true), (None, CLIENT_STEP));
+        let (place, step) = client_step(false);
+        assert!(
+            place.is_some_and(|p| p.contains("Docker host")),
+            "{place:?}"
+        );
+        assert_eq!(step, CONTAINER_CLIENT_STEP);
         let openrc = start_steps(false, true).concat();
         assert!(openrc.contains("rc-update add corevpn-web"), "{openrc}");
         assert!(openrc.contains("rc-service corevpn-web start"), "{openrc}");

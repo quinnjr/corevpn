@@ -181,6 +181,19 @@ echo ""
 
 %preun server
 %systemd_preun corevpn-server.service corevpn-web.service
+# (the instances too, corevpn-server@NAME, running or enabled, whose
+# template goes with the package: on erase only)
+if [ $1 -eq 0 ] && [ -d /run/systemd/system ]; then
+    for unit in $( {
+        systemctl list-units --all --plain --no-legend 'corevpn-server@*' 2>/dev/null \
+            | awk '{ print $1 }'
+        find /etc/systemd/system -name 'corevpn-server@?*.service' 2>/dev/null \
+            | sed 's|.*/||'
+    } | sort -u); do
+        systemctl stop "${unit}" >/dev/null 2>&1 || :
+        systemctl disable "${unit}" >/dev/null 2>&1 || :
+    done
+fi
 
 %posttrans server
 %{_prefix}/lib/corevpn/isolate-ca-key --unmask-held || true

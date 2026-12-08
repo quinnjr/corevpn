@@ -40,11 +40,14 @@ pub fn password_problem(password: &str) -> Option<&'static str> {
     if trimmed.is_empty() {
         return Some("is empty");
     }
-    // (a line break at its end, e.g. a Secret made from a file with its
-    // newline: no login typed matches it, compared as it is; blanks are
-    // kept, as Basic auth sends them as typed)
-    if password.ends_with(['\n', '\r']) {
-        return Some("ends with a line break, which no login matches: remove it");
+    // (a control character, e.g. the line break a Secret made from a file
+    // ends in, blanks after it or not: no login typed matches it, compared
+    // as it is; blanks are kept, as Basic auth sends them as typed)
+    if password.chars().any(char::is_control) {
+        return Some(
+            "holds a control character (e.g. a file's line break), which no login matches: \
+             remove it",
+        );
     }
     // (in any case: `Admin` or `CHANGEME` is as easily guessed)
     if PUBLISHED_PASSWORDS
@@ -201,6 +204,9 @@ mod tests {
         // (a line break at its end, which no login matches; blanks kept)
         assert!(super::password_problem("Zk3+q0r1/aB9xYw=\n").is_some());
         assert!(super::password_problem("Zk3+q0r1/aB9xYw=\r\n").is_some());
+        // (any control character, a line break with blanks after it too)
+        assert!(super::password_problem("Zk3+q0r1/aB9xYw=\n ").is_some());
+        assert!(super::password_problem("Zk3+q0r1\taB9xYw=").is_some());
         assert!(super::password_problem(" Zk3+q0r1/aB9xYw= ").is_none());
         // (every placeholder a hint or manifest printed)
         for placeholder in [

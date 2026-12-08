@@ -36,8 +36,8 @@ import { SeoService } from '../services/seo.service';
 
             <h2 id="environment-variables">Environment Variables</h2>
             <p>
-              All configuration options can be set via environment variables. The naming
-              convention is <code>COREVPN_SECTION_KEY</code>:
+              These environment variables are read; every other setting is in the
+              configuration file:
             </p>
 
             <div class="card my-6 overflow-x-auto">
@@ -196,13 +196,11 @@ export class ConfigurationComponent implements OnInit {
   ];
 
   envVars = [
-    { name: 'COREVPN_LISTEN_ADDRESS', config: 'server.listen_address', description: 'VPN server bind address' },
-    { name: 'COREVPN_LISTEN_PORT', config: 'server.listen_port', description: 'VPN server port' },
-    { name: 'COREVPN_GHOST_MODE', config: 'logging.mode', description: 'Enable ghost mode (true/false)' },
-    { name: 'COREVPN_LOG_LEVEL', config: 'server.log_level', description: 'Log level (debug/info/warn/error)' },
-    { name: 'COREVPN_TLS_CERT', config: 'security.tls_cert', description: 'Path to TLS certificate' },
-    { name: 'COREVPN_TLS_KEY', config: 'security.tls_key', description: 'Path to TLS private key' },
-    { name: 'COREVPN_ADMIN_PASSWORD', config: 'admin.password', description: 'Admin interface password' },
+    { name: 'COREVPN_ADMIN_PASSWORD', config: '-', description: 'The web UI admin password (user admin): the web UI refuses to start without it' },
+    { name: 'COREVPN_CA_KEY', config: 'security.ca_key', description: 'Path to the CA private key (overrides the config)' },
+    { name: 'COREVPN_REVOCATION_LIST', config: 'security.revocation_list', description: 'Path to the revoked clients list (overrides the config)' },
+    { name: 'COREVPN_USER, COREVPN_GROUP', config: '-', description: 'Numeric uid and gid the server drops privileges to (default: the data directory\'s owner, else nobody)' },
+    { name: 'COREVPN_GHOST_MODE', config: '-', description: 'OpenRC settings only: "yes" makes the init script start the server with --ghost' },
   ];
 
   configToml = `# CoreVPN Server Configuration

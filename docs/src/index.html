@@ -200,7 +200,7 @@
         "name": "How do I deploy CoreVPN with Docker?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "You can deploy CoreVPN with Docker using: docker run -d --name corevpn -p 1194:1194/udp -p 8443:8443 -e COREVPN_GHOST_MODE=true ghcr.io/quinnjr/corevpn:latest. This starts the VPN server on port 1194 and admin interface on port 8443."
+          "text": "Use the Docker Compose file in the repository's deploy directory: write a random COREVPN_ADMIN_PASSWORD to deploy/.env, run docker compose run --rm corevpn-setup once, then docker compose up -d. This starts the VPN server on port 1194 and the admin web UI on http://127.0.0.1:8080 (that host only: reach it from elsewhere through an SSH tunnel or a TLS proxy). For zero logging, use docker-compose.ghost.yaml instead."
         }
       },
       {

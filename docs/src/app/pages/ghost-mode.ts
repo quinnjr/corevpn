@@ -89,10 +89,14 @@ import { SeoService } from '../services/seo.service';
                   language="bash"
                   [code]="'corevpn-server run --ghost'" />
 
-                <h3>Method 2: Environment Variable</h3>
+                <h3>Method 2: OpenRC Setting</h3>
+                <p>
+                  Under OpenRC, the init script adds <code>--ghost</code> when its settings say so
+                  (only the init script reads this, not <code>corevpn-server</code> itself):
+                </p>
                 <app-code-block
                   language="bash"
-                  [code]="'export COREVPN_GHOST_MODE=true\\ncorevpn-server run'" />
+                  [code]="ghostOpenrc" />
 
                 <h3>Method 3: Configuration File</h3>
                 <app-code-block
@@ -337,6 +341,9 @@ export class GhostModeComponent implements OnInit {
       answer: 'The admin dashboard will show limited real-time information about active connections, but historical data and analytics will not be available in Ghost Mode.',
     },
   ];
+
+  ghostOpenrc = `# /etc/conf.d/corevpn-server
+COREVPN_GHOST_MODE="yes"`;
 
   ghostConfig = `[logging]
 # Ghost Mode - no connection logging whatsoever
