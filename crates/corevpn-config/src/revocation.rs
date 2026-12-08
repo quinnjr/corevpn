@@ -222,15 +222,46 @@ impl RevocationList {
     /// for it then finds its name gone and takes the new one
     #[cfg(unix)]
     pub fn clear_stale_lock(lock_path: &Path) -> Result<StaleLock> {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-        let mut options = std::fs::OpenOptions::new();
-        options
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
-        let lock = match options.open(lock_path) {
-            Ok(lock) => lock,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StaleLock::Gone),
-            Err(e) => return Err(e.into()),
+        use nix::errno::Errno;
+        use nix::fcntl::{AtFlags, OFlag, open, openat};
+        use nix::sys::stat::{Mode, fstatat};
+        use nix::unistd::{UnlinkatFlags, unlinkat};
+        use std::os::unix::fs::MetadataExt as _;
+        let errno = |e: Errno| ConfigError::IoError(std::io::Error::from(e));
+        let Some(name) = lock_path.file_name() else {
+            return Err(ConfigError::ValidationError(format!(
+                "{} names no file",
+                lock_path.display()
+            )));
+        };
+        let dir = lock_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        // (its directory never through a link either, which a user who can
+        // write the directory above it could put there: everything after
+        // is done in what was opened, never by its name again)
+        let dir = open(
+            dir,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(errno)?;
+        // (read and write: an exclusive lock over NFS, emulated with fcntl
+        // locks, needs a descriptor open for writing; nothing is written)
+        let lock = match openat(
+            &dir,
+            name,
+            OFlag::O_RDWR
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_NONBLOCK
+                | OFlag::O_NOCTTY
+                | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => std::fs::File::from(fd),
+            Err(Errno::ENOENT) => return Ok(StaleLock::Gone),
+            Err(e) => return Err(errno(e)),
         };
         let meta = lock.metadata()?;
         if !meta.file_type().is_file() || meta.nlink() != 1 || meta.len() != 0 {
@@ -245,14 +276,14 @@ impl RevocationList {
             Err(fs4::TryLockError::Error(e)) => return Err(e.into()),
         }
         // (its name still leading to what is held: else another's since)
-        match std::fs::symlink_metadata(lock_path) {
-            Ok(now) if now.dev() == meta.dev() && now.ino() == meta.ino() => {
-                std::fs::remove_file(lock_path)?;
+        match fstatat(&dir, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            #[allow(clippy::unnecessary_cast)]
+            Ok(now) if now.st_dev as u64 == meta.dev() && now.st_ino as u64 == meta.ino() => {
+                unlinkat(&dir, name, UnlinkatFlags::NoRemoveDir).map_err(errno)?;
                 Ok(StaleLock::Removed)
             }
-            Ok(_) => Ok(StaleLock::Gone),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(StaleLock::Gone),
-            Err(e) => Err(e.into()),
+            Ok(_) | Err(Errno::ENOENT) => Ok(StaleLock::Gone),
+            Err(e) => Err(errno(e)),
         }
     }
 
@@ -1054,6 +1085,14 @@ mod tests {
         std::fs::hard_link(&target, &hard).unwrap();
         assert!(RevocationList::clear_stale_lock(&hard).is_err());
         assert!(hard.exists());
+        // (in a directory that is a link, e.g. one a user who can write the
+        // directory above put there: never followed, and its lock left)
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("x.json.lock"), b"").unwrap();
+        let linked = dir.path().join("inst");
+        std::os::unix::fs::symlink(elsewhere.path(), &linked).unwrap();
+        assert!(RevocationList::clear_stale_lock(&linked.join("x.json.lock")).is_err());
+        assert!(elsewhere.path().join("x.json.lock").exists());
         // (a FIFO: never blocking, left)
         let fifo = dir.path().join("fifo.json.lock");
         assert!(

@@ -1409,6 +1409,17 @@ clear_stale_rev_files() {
     # admin's backup. A list's lock is its name with its extension replaced
     # by json.lock, as the server names it, and always empty: a file so
     # named, empty and no list a config names, is a lock)
+    # (named lists compared as paths, by any spelling or link)
+    rev_is_named() {
+        printf '%s\n' "${rev_named}" | {
+            while IFS= read -r rin_named; do
+                if [ -n "${rin_named}" ] && same_path "$1" "${rin_named}"; then
+                    exit 0
+                fi
+            done
+            exit 1
+        }
+    }
     rev_named=""
     for rev_config in /etc/corevpn/config.toml /etc/corevpn/*/config.toml; do
         if [ -f "${rev_config}" ]; then
@@ -1425,12 +1436,27 @@ clear_stale_rev_files() {
     # revocation holding it is never overtaken (one held is left, and
     # said), and one waiting for it finds its name gone and takes the new
     # one. A list whose lock is left is left too, told once)
+    # (none while an old web UI that could not be paused still runs: one
+    # of an older release, waiting for a lock, would take it removed, while
+    # a new one is made beside it; its list is left too, told)
+    # (the server installed beside this helper, e.g. by install.sh under its
+    # prefix, else the one on PATH)
     rev_left=""
-    rev_bin="$(command -v corevpn-server 2>/dev/null)" || rev_bin=/usr/bin/corevpn-server
+    rev_bin="${0%/lib/corevpn/*}/bin/corevpn-server"
+    if [ ! -x "${rev_bin}" ]; then
+        rev_bin="$(command -v corevpn-server 2>/dev/null)" || rev_bin=/usr/bin/corevpn-server
+    fi
     for rev_file in "${REV_ROOT}"/*.json.lock "${REV_ROOT}"/.*.json.lock \
         "${REV_ROOT}"/*/*.json.lock "${REV_ROOT}"/*/.*.json.lock; do
-        if ! rev_stale "${rev_file}" || [ -s "${rev_file}" ] \
-            || printf '%s' "${rev_named}" | grep -qxF -- "${rev_file}"; then
+        if ! rev_stale "${rev_file}" || [ -s "${rev_file}" ] || rev_is_named "${rev_file}"; then
+            continue
+        fi
+        if [ -n "${WEB_STILL_RUNNING:-}" ]; then
+            warn "${rev_file}, a revocation list's lock, is not ${WEB_USER}'s, and is" \
+                 "left while the old web UI still runs: remove it yourself once it is" \
+                 "stopped and no revocation runs (its list stays as it is until then)"
+            rev_left="${rev_left}${rev_file}
+"
             continue
         fi
         rev_rc=0
@@ -1457,16 +1483,23 @@ clear_stale_rev_files() {
         if ! rev_stale "${rev_file}"; then
             continue
         fi
+        # (a lock, empty, is the lock pass's; another file no config names,
+        # left, and said: it may be a list named elsewhere, e.g. in a
+        # systemd drop-in)
         case "${rev_file}" in
-            *.json.lock)
-                # (a lock, unless a config names it as a list)
-                if ! printf '%s' "${rev_named}" | grep -qxF -- "${rev_file}"; then
-                    continue
-                fi
-                ;;
             *.json) ;;
             *)
-                if ! printf '%s' "${rev_named}" | grep -qxF -- "${rev_file}"; then
+                if ! rev_is_named "${rev_file}"; then
+                    case "${rev_file}" in
+                        *.json.lock)
+                            if [ ! -s "${rev_file}" ]; then
+                                continue
+                            fi
+                            ;;
+                    esac
+                    warn "${rev_file} is not ${WEB_USER}'s, and no config names it as a" \
+                         "revocation list: left as it is (if it is one, e.g. named in a" \
+                         "systemd drop-in, give it to ${WEB_USER} yourself)"
                     continue
                 fi
                 ;;
@@ -1540,6 +1573,7 @@ pause_failed() {
     warn "$1 keeps running while the CA key and revocation list move, as" \
          "${pf_why}: a revocation made in it meanwhile may be lost; revoke" \
          "again once the upgrade is done"
+    WEB_STILL_RUNNING=1
 }
 
 # pause_web: stops a running web UI while keys and lists move (an old one,
@@ -1548,6 +1582,7 @@ pause_failed() {
 # for the package scripts to restart it with its new unit
 pause_web() {
     web_paused=""
+    WEB_STILL_RUNNING=""
     if [ -d /run/systemd/system ]; then
         if systemctl is-active --quiet corevpn-web.service 2>/dev/null; then
             if unit_do stop corevpn-web.service >/dev/null 2>&1; then
