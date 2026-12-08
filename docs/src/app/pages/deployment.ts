@@ -56,9 +56,12 @@ import { SeoService } from '../services/seo.service';
               [code]="dockerCompose" />
 
             <app-callout type="info" title="Persistent Data">
-              Mount volumes for <code>/etc/corevpn</code> (config) and
-              <code>/var/lib/corevpn</code> (data) to preserve configuration across
-              container restarts.
+              Keep, and back up, the config (<code>deploy/config</code>, mounted at
+              <code>/etc/corevpn</code>) and the <code>corevpn-data</code>,
+              <code>corevpn-ca</code> (the CA private key) and
+              <code>corevpn-revocation</code> (revoked clients) volumes: without the CA
+              key no client can be issued, and without the list revoked clients are let in
+              again.
             </app-callout>
 
             <h2 id="kubernetes">Kubernetes Deployment</h2>

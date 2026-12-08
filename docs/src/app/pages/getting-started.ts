@@ -234,7 +234,9 @@ docker compose -f docker-compose.ghost.yaml up -d`;
   cliGenerate = `# In deploy/: issued by the web UI's container, the only one with the CA
 # key, and saved private (it holds the client's private key), never over a
 # file that is there
-(umask 077; set -C; cfg="$(docker compose exec -T corevpn-web \\
+(umask 077; set -C; { [ ! -e my-laptop.ovpn ] \\
+    || { echo 'my-laptop.ovpn exists: choose another name' >&2; false; }; } \\
+  && cfg="$(docker compose exec -T corevpn-web \\
   corevpn-server client --user my-laptop --output /dev/stdout)" \\
   && printf '%s\\n' "$cfg" > my-laptop.ovpn)`;
 
@@ -274,7 +276,7 @@ open my-laptop.ovpn`;
       [
         {
           name: 'Start CoreVPN with Docker Compose',
-          text: 'In the repository\'s deploy directory, write a random COREVPN_ADMIN_PASSWORD to .env, run docker compose run --rm corevpn-setup once, then docker compose up -d',
+          text: 'In the repository\'s deploy directory, write a random COREVPN_ADMIN_PASSWORD to .env first (the web UI refuses to start until it is there), run docker compose run --rm corevpn-setup once, then docker compose up -d',
         },
         {
           name: 'Access the admin interface',

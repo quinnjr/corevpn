@@ -186,8 +186,8 @@ import { SeoService } from '../services/seo.service';
                   [code]="verifyOutput" />
 
                 <p>
-                  You can also check the logging mode in the config (in <code>deploy/</code>
-                  with the ghost Compose file, which runs no web UI):
+                  With the ghost Compose file, which starts the server with <code>--ghost</code>
+                  (overriding the config), check its log in <code>deploy/</code>:
                 </p>
 
                 <app-code-block
@@ -339,8 +339,8 @@ export class GhostModeComponent implements OnInit {
   ];
 
   ghostConfig = `[logging]
-# Ghost Mode - no logging whatsoever
-mode = "none"`;
+# Ghost Mode - no connection logging whatsoever
+connection_mode = "none"`;
 
   dockerGhost = `cd corevpn/deploy
 
@@ -356,45 +356,39 @@ helm install corevpn ./deploy/helm/corevpn \\
 
 # Or set explicitly
 helm install corevpn ./deploy/helm/corevpn \\
-  --set config.logging.mode=none \\
-  --set ghostMode=true`;
+  --set logging.connectionMode=none \\
+  --set server.ghostMode=true`;
 
   anonymizedConfig = `[logging]
-mode = "file"
+connection_mode = "file"
+connection_log_file = "/var/log/corevpn/connections.log"
 
-[logging.file]
-path = "/var/log/corevpn/connections.log"
-rotation = "daily"
-max_files = 7
+[logging.retention]
+days = 7
 
 [logging.anonymization]
-# Hash client IPs with daily-rotating salt
-hash_ips = true
+# Hash client IPs
+hash_client_ips = true
 
 # Hash usernames (irreversible)
 hash_usernames = true
 
 # Round timestamps to reduce precision
-# Options: 1m, 5m, 15m, 30m, 1h, 6h, 12h, 1d
-round_timestamps = "1h"
+round_timestamps = true
 
-[logging.events]
+[logging.connection_events]
 # Only log what you need
-connections = true
-auth_attempts = true
-data_transfer = false  # Don't log bandwidth
-errors = true`;
+connects = true
+disconnects = true
+auth_events = true
+transfer_stats = false  # Don't log bandwidth`;
 
   verifyOutput = `[2026-01-02T10:00:00Z INFO  corevpn_server] Starting CoreVPN Server v0.1.0
-[2026-01-02T10:00:00Z INFO  corevpn_server] 👻 Ghost mode enabled - no connection logging
+[2026-01-02T10:00:00Z WARN  corevpn_server] 🔒 Ghost mode enabled - NO connection logging
 [2026-01-02T10:00:00Z INFO  corevpn_server] Logger: NullConnectionLogger
 [2026-01-02T10:00:00Z INFO  corevpn_server] Listening on 0.0.0.0:1194 (UDP)`;
 
-  apiCheck = `grep -A1 '^\\[logging\\]' config/config.toml
-
-# Output:
-[logging]
-mode = "none"`;
+  apiCheck = `docker compose -f docker-compose.ghost.yaml logs corevpn-server | grep 'Ghost mode enabled'`;
 
   ngOnInit(): void {
     this.seo.updateMeta({

@@ -102,7 +102,9 @@ docker compose run --rm corevpn-setup
 docker compose up -d
 ```
 
-Then open http://localhost:8080 (user `admin`). A bare `docker run` of the
+Then open http://localhost:8080 (user `admin`), on that host only: from
+elsewhere, use an SSH tunnel (`ssh -L 8080:localhost:8080 host`) or a TLS
+proxy, as the web UI speaks plain HTTP. A bare `docker run` of the
 image has no config or PKI to start from: use Compose, or mount a config
 and data directory that `setup` prepared.
 

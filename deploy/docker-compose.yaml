@@ -155,7 +155,10 @@ services:
     restart: unless-stopped
 
     ports:
-      - "8080:8080"
+      # (this host only: plain HTTP, its Basic-auth password readable on the
+      # wire, and it issues certificates; reach it from elsewhere through an
+      # SSH tunnel or a TLS proxy)
+      - "127.0.0.1:8080:8080"
 
     environment:
       - RUST_LOG=info

@@ -235,7 +235,7 @@ username = "admin"
 password_hash = "$argon2id$..."
 
 [logging]
-mode = "none"  # none, memory, file, database`;
+connection_mode = "none"  # none, memory, file, database, both`;
 
   networkConfig = `[network]
 # VPN tunnel subnet
@@ -325,31 +325,28 @@ username_attribute = "uid"
 groups_attribute = "memberOf"`;
 
   loggingConfig = `[logging]
-# Logging mode: none, memory, file, database
-mode = "file"
+# Connection logging mode: none, memory, file, database, both
+connection_mode = "file"
+connection_log_file = "/var/log/corevpn/connections.log"
+# (for database or both)
+# connection_log_db = "/var/lib/corevpn/connections.db"
 
-# File logging settings
-[logging.file]
-path = "/var/log/corevpn/connections.log"
-rotation = "daily"
-max_files = 30
-format = "json"
-
-# Database logging settings
-[logging.database]
-url = "sqlite:///var/lib/corevpn/logs.db"
-retention_days = 90
+# Retention settings
+[logging.retention]
+days = 90
+max_file_size_mb = 100
+max_files = 10
 
 # Anonymization settings
 [logging.anonymization]
-hash_ips = true
+hash_client_ips = true
 hash_usernames = false
-round_timestamps = "1h"
+round_timestamps = true
 
 # Events to log
-[logging.events]
-connections = true
-auth_attempts = true
-data_transfer = false
-errors = true`;
+[logging.connection_events]
+connects = true
+disconnects = true
+auth_events = true
+transfer_stats = false`;
 }

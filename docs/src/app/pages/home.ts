@@ -89,6 +89,10 @@ interface DeploymentOption {
                 </div>
                 <div>
                   <span class="text-cyan-400">$</span>
+                  <span class="text-white"> echo "COREVPN_ADMIN_PASSWORD=$(openssl rand -base64 32)" &gt; .env</span>
+                </div>
+                <div>
+                  <span class="text-cyan-400">$</span>
                   <span class="text-white"> docker compose run --rm corevpn-setup</span>
                 </div>
                 <div>
@@ -102,10 +106,6 @@ interface DeploymentOption {
                 <div class="text-emerald-400">
                   <fa-icon [icon]="['fas', 'check']" class="mr-1"></fa-icon>
                   Web UI available at http://localhost:8080
-                </div>
-                <div class="text-purple-400">
-                  <fa-icon [icon]="['fas', 'ghost']" class="mr-1"></fa-icon>
-                  Ghost mode enabled - zero logging active
                 </div>
               </div>
             </div>
@@ -169,18 +169,17 @@ interface DeploymentOption {
             </div>
             <div class="glass rounded-2xl p-6 glow-purple ghost-mode">
               <pre class="!bg-transparent !border-0 !p-0"><code class="text-sm">[logging]
-# Ghost mode - no logs whatsoever
-mode = "none"
+# Ghost mode - no connection logs whatsoever
+connection_mode = "none"
 
-# Or use memory-only (volatile)
-# mode = "memory"
-# memory_max_entries = 100
+# Or memory only (never written to disk)
+# connection_mode = "memory"
 
 # Anonymization when logging is needed
 [logging.anonymization]
-hash_ips = true
+hash_client_ips = true
 hash_usernames = true
-round_timestamps = "1h"</code></pre>
+round_timestamps = true</code></pre>
             </div>
           </div>
         </div>
