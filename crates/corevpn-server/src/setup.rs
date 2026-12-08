@@ -786,7 +786,10 @@ fn absolute_from(path: &Path, cwd: &Path) -> PathBuf {
 
 /// The systemd unit running absolute `config_path` in `role`:
 /// `ETC/config.toml`'s corevpn-server or corevpn-web,
-/// `ETC/NAME/config.toml`'s corevpn-server@NAME (either role)
+/// `ETC/NAME/config.toml`'s corevpn-server@NAME (either role): NAME as it
+/// is, never systemd-escaped, as the template's paths use `%i`, the
+/// instance as written (`%I` would undo escaping: `site-a` would run
+/// `site/a`)
 fn systemd_unit_of(config_path: &Path, etc: &Path, role: Role) -> Option<String> {
     use corevpn_config::server::same_place;
     if same_place(config_path, &etc.join("config.toml")) {
@@ -3687,6 +3690,32 @@ mod tests {
         )
         .unwrap();
         assert!(!runs(&main));
+    }
+
+    #[test]
+    fn the_instance_template_runs_its_name_as_written() {
+        // (systemd_unit_of and the upgrade helper name the unit of
+        // ETC/NAME by NAME unescaped: right only while the template's
+        // paths use %i, never %I, which would undo escaping)
+        let unit = include_str!("../../../packaging/systemd/corevpn-server@.service");
+        assert!(
+            unit.contains("--config /etc/corevpn/%i/config.toml"),
+            "{unit}"
+        );
+        assert!(
+            unit.contains("EnvironmentFile=-/etc/corevpn/%i/environment"),
+            "{unit}"
+        );
+        assert!(!unit.contains("%I"), "{unit}");
+        assert_eq!(
+            systemd_unit_of(
+                Path::new("/etc/corevpn/site-a/config.toml"),
+                Path::new("/etc/corevpn"),
+                Role::Server
+            )
+            .as_deref(),
+            Some("corevpn-server@site-a.service")
+        );
     }
 
     #[test]

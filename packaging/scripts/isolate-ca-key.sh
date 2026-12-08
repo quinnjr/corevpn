@@ -1254,6 +1254,8 @@ unit_of() {
     if [ "$1" = /etc/corevpn/config.toml ]; then
         echo corevpn-server.service
     else
+        # (the instance as written, never systemd-escaped: the template's
+        # paths use %i, so corevpn-server@site-a runs /etc/corevpn/site-a)
         echo "corevpn-server@$(basename "$(dirname "$1")").service"
     fi
 }
