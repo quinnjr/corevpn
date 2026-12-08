@@ -208,16 +208,32 @@ async fn main() -> Result<()> {
             // (the CA key the services use, from their environment files,
             // as `client` takes it: never `data_dir/ca.key` said missing,
             // and setup advised, beside a key kept elsewhere)
+            // (only where its data directory is clear: a relative one,
+            // away from `/`, is refused by doctor itself, never followed
+            // from here)
             let mut environment_problem = None;
             if let Ok(server_config) = &mut config_result {
-                if let Err(e) =
-                    setup::follow_service_environment(&config, server_config, &["COREVPN_CA_KEY"])
-                {
-                    environment_problem = Some(format!("{e:#}"));
+                if setup::check_data_dir_is_clear(server_config).is_ok() {
+                    // (its warning said with doctor's own findings, never
+                    // above them)
+                    let mut warning = None;
+                    let followed = setup::follow_service_environment_warning(
+                        &config,
+                        server_config,
+                        &["COREVPN_CA_KEY"],
+                        &mut |problem| warning = Some(problem.to_string()),
+                    );
+                    environment_problem = match (warning, followed) {
+                        (Some(warning), Err(e)) => Some(format!("{warning} ({e:#})")),
+                        (None, Err(e)) => Some(format!("{e:#}")),
+                        (Some(warning), Ok(())) => Some(warning),
+                        (None, Ok(())) => None,
+                    };
                 }
             }
             let issues = run_doctor(&config, config_result, environment_problem).await?;
-            // (a failing exit, for scripts and monitoring that run it)
+            // (a failing exit, for scripts and monitoring that run it; notes,
+            // e.g. what this user cannot read, never fail it)
             if !issues.is_empty() {
                 std::process::exit(1);
             }
@@ -545,7 +561,9 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
     Ok(())
 }
 
-/// Check the setup and print what is wrong, returning those issues
+/// Check the setup and print what is wrong, returning those issues (what
+/// could not be checked here, e.g. as this user, is printed as notes, never
+/// returned: doctor fails on issues alone)
 async fn run_doctor(
     _config_path: &std::path::Path,
     config_result: Result<ServerConfig, corevpn_config::ConfigError>,
@@ -562,11 +580,14 @@ async fn run_doctor(
     println!();
 
     let mut issues = Vec::new();
+    // (what could not be checked, e.g. as this user, or a port the running
+    // server holds: said, never a failure)
+    let mut notes = Vec::new();
     // (where the services' environment files could not be followed: said,
     // the config's own places checked)
     if let Some(problem) = environment_problem {
         println!("{} {problem}", WARN);
-        issues.push(problem);
+        notes.push(problem);
     }
 
     // Check config file
@@ -619,7 +640,7 @@ async fn run_doctor(
             // (this user's own lack of access says nothing of the web
             // UI's, which reads it as its own user)
             println!("{} Cannot read it as this user ({e})", WARN);
-            issues.push(format!(
+            notes.push(format!(
                 "CA certificate not readable by this user ({e}): run doctor as root (or \
                  the web UI's user) to check it"
             ));
@@ -697,7 +718,7 @@ async fn run_doctor(
                 // server's, which reads it as its own user)
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                     println!("{} Cannot read it as this user ({e})", WARN);
-                    issues.push(format!(
+                    notes.push(format!(
                         "TLS auth key not readable by this user ({e}): run doctor as root \
                          (or the server's user) to check it"
                     ));
@@ -738,12 +759,21 @@ async fn run_doctor(
         print!("Checking port {}... ", config.server.listen_addr.port());
         match std::net::UdpSocket::bind(config.server.listen_addr) {
             Ok(_) => println!("{} Available", CHECK),
+            // (in use, e.g. by the running server, or this user may not
+            // bind it: said, never a failure)
             Err(e) => {
                 println!("{} {}", WARN, e);
-                issues.push(format!(
-                    "Port {} may be in use or require root",
-                    config.server.listen_addr.port()
-                ));
+                notes.push(if e.kind() == std::io::ErrorKind::AddrInUse {
+                    format!(
+                        "Port {} is in use (by the running server?)",
+                        config.server.listen_addr.port()
+                    )
+                } else {
+                    format!(
+                        "Port {} could not be bound here ({e}): it may require root",
+                        config.server.listen_addr.port()
+                    )
+                });
             }
         }
     }
@@ -760,6 +790,12 @@ async fn run_doctor(
         );
         for (i, issue) in issues.iter().enumerate() {
             println!("  {}. {}", i + 1, issue);
+        }
+    }
+    if !notes.is_empty() {
+        println!("{} Not checked here:", style("NOTES").cyan().bold());
+        for note in &notes {
+            println!("  - {note}");
         }
     }
 
@@ -808,6 +844,17 @@ mod tests {
                 None,
             ))
             .unwrap()
+    }
+
+    #[test]
+    fn a_port_the_running_server_holds_is_no_issue() {
+        let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = corevpn_config::ServerConfig::default_config("");
+        config.server.data_dir = dir.path().to_path_buf();
+        config.server.listen_addr = held.local_addr().unwrap();
+        let issues = doctor_issues(config);
+        assert!(!issues.iter().any(|i| i.contains("Port")), "{issues:?}");
     }
 
     #[cfg(unix)]
