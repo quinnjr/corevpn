@@ -257,7 +257,8 @@ start_pre() {
             printf '%s' "${COREVPN_ADMIN_PASSWORD:-}")"
     fi
     if [ "${RC_SVCNAME}" != corevpn-web ] && [ -z "${own_confd}" ] && [ -f "${env_file}" ]; then
-        own_password="$(env_read "${env_file}" COREVPN_ADMIN_PASSWORD)"
+        own_password="$(env_read "${env_file}" COREVPN_ADMIN_PASSWORD)" \
+            || return 1
         if [ -n "${own_password}" ]; then
             COREVPN_ADMIN_PASSWORD="${own_password}"
         fi
@@ -268,7 +269,8 @@ start_pre() {
         # (its password alone, read in a subshell: never its other
         # settings, e.g. an `export` line, or a variable of this script)
         if [ -f "${env_file}" ]; then
-            COREVPN_ADMIN_PASSWORD="$(env_read "${env_file}" COREVPN_ADMIN_PASSWORD)"
+            COREVPN_ADMIN_PASSWORD="$(env_read "${env_file}" COREVPN_ADMIN_PASSWORD)" \
+            || return 1
         fi
         # (a copy's fallback to the main file: its password alone, never
         # the main config's other settings)
@@ -280,7 +282,8 @@ start_pre() {
             return 1
         fi
         if [ -z "${COREVPN_ADMIN_PASSWORD}" ] && [ -f /etc/corevpn/environment ]; then
-            COREVPN_ADMIN_PASSWORD="$(env_read /etc/corevpn/environment COREVPN_ADMIN_PASSWORD)"
+            COREVPN_ADMIN_PASSWORD="$(env_read /etc/corevpn/environment COREVPN_ADMIN_PASSWORD)" \
+            || return 1
         fi
         # (the CA key's and revocation list's places chosen above, which
         # reading the files may have changed, e.g. to an empty value)

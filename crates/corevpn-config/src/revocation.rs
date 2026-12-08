@@ -82,8 +82,49 @@ impl RevocationList {
         timeout: std::time::Duration,
         f: impl FnOnce(&Self) -> Result<T>,
     ) -> Result<T> {
-        let _in_process = in_process_lock();
-        let taken = Self::lock_windowed(path, timeout);
+        // (a full wait, unless one for this list timed out on another holder
+        // and the lock has not been taken since: then one short try, never
+        // a full wait again, so a holder stuck for good never makes every
+        // issue wait it out)
+        let held = held_since();
+        let recently_held = held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(path);
+        let wait = if recently_held {
+            std::time::Duration::from_millis(50).min(timeout)
+        } else {
+            timeout
+        };
+        // (in short tries, the process-wide lock released between them: a
+        // wait never queues this process's revokes or other issues; held
+        // from the last try on, also when the list is read past its lock)
+        let (_in_process, taken, capped) = Self::lock_in_tries(path, wait);
+        // (a wait ended by the cap, its last try a moment's, notes nothing)
+        let stuck = if capped && taken.is_err() {
+            false
+        } else {
+            Self::note_attempt(
+                &mut held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                path,
+                &taken,
+            )
+        };
+        let taken = match taken {
+            // (a holder stuck since: never told as a brief wait)
+            Err(_) if stuck && recently_held => Err(ConfigError::IoError(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "{} is still locked by another process, which has held it \
+                     since an earlier wait of {:?} for it timed out",
+                    path.with_extension("json.lock").display(),
+                    timeout
+                ),
+            ))),
+            taken => taken,
+        };
         let _lock = match taken {
             Ok(lock) => Some(lock),
             Err(e) if Self::held_by_another(&e) => return Err(e),
@@ -189,16 +230,57 @@ impl RevocationList {
         change: impl FnOnce(&mut Self),
     ) -> Result<Self> {
         // (a revocation, the security-critical write, waits the whole
-        // `timeout` for another holder, never failing fast as issuing does;
-        // in short tries, each in the process-wide lock, so issuing is
-        // never queued behind its wait)
-        // (only time spent trying counts: never time queued behind an issue
-        // in this process for the process-wide lock, before or between tries)
-        // (yet never past three times `timeout` in all, however long the
-        // queue: the request or command gives up in the end)
-        let mut left = timeout;
+        // `timeout` for another holder, never failing fast as issuing does)
+        let (in_process, taken, capped) = Self::lock_in_tries(path, timeout);
+        match taken {
+            Ok(lock) => {
+                held_since()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(path);
+                let mut list = Self::load(path)?;
+                change(&mut list);
+                list.save(path)?;
+                drop(lock);
+                drop(in_process);
+                Ok(list)
+            }
+            Err(e) => {
+                // (only a full wait timed out on a holder opens the window
+                // (see `with_lock`), never one ended by the cap, whose last
+                // try was a moment's, nor a lock file that kept changing,
+                // e.g. a stale one cleared: no holder)
+                if Self::held_by_another(&e) && !capped && !Self::kept_changing(&e) {
+                    held_since()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(path.to_path_buf());
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Takes `path`'s lock, waiting up to `wait` for another holder, in
+    /// short tries, each in the process-wide lock, released between them,
+    /// so no wait queues this process's other uses of the list. Only time
+    /// spent trying counts, never time queued behind another use in this
+    /// process for the process-wide lock, before or between tries; yet
+    /// never past three times `wait` in all, however long the queue.
+    /// Returns the process-wide lock, held from the last try on, what that
+    /// try gave (a holder or a lock file that kept changing told with the
+    /// whole wait, never the last short try's) and whether the cap ended it.
+    fn lock_in_tries(
+        path: &Path,
+        wait: std::time::Duration,
+    ) -> (
+        std::sync::MutexGuard<'static, ()>,
+        Result<std::fs::File>,
+        bool,
+    ) {
+        let mut left = wait;
         let started = std::time::Instant::now();
-        let overall = started + timeout * 3;
+        let overall = started + wait * 3;
         let mut capped = false;
         loop {
             let in_process = in_process_lock();
@@ -208,110 +290,42 @@ impl RevocationList {
             }
             let tried = std::time::Instant::now();
             match Self::lock_within(path, std::time::Duration::from_millis(50).min(left)) {
-                Ok(lock) => {
-                    held_since()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(path);
-                    let mut list = Self::load(path)?;
-                    change(&mut list);
-                    list.save(path)?;
-                    drop(lock);
-                    drop(in_process);
-                    return Ok(list);
-                }
                 Err(e) if Self::held_by_another(&e) && !left.is_zero() => {
                     drop(in_process);
                     std::thread::sleep(std::time::Duration::from_millis(50).min(left));
                     left = left.saturating_sub(tried.elapsed());
                 }
-                Err(e) => {
-                    // (a lock file that kept changing, e.g. a stale one
-                    // cleared, is no holder: said as it is, no window)
+                Err(e) if Self::held_by_another(&e) => {
                     let changing = Self::kept_changing(&e);
-                    if Self::held_by_another(&e) {
-                        // (only a full wait timed out on a holder opens the
-                        // window, never one ended by the cap, whose last try
-                        // was a moment's)
-                        if !capped && !changing {
-                            held_since()
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .insert(path.to_path_buf());
-                        }
-                        // (the whole wait named, never the last short try's;
-                        // or, past the cap, the time given up after)
-                        let waited = if capped {
-                            format!(
-                                "gave up after {:?} in all, queued behind this \
-                                 process's other uses of the list",
-                                started.elapsed()
-                            )
-                        } else {
-                            format!("waited {timeout:?}")
-                        };
-                        let what = if changing {
-                            format!("{KEPT_CHANGING} each time it was tried")
-                        } else {
-                            "is locked by another process".to_string()
-                        };
-                        let message = format!(
-                            "{} {what} ({waited})",
-                            path.with_extension("json.lock").display()
-                        );
-                        return Err(ConfigError::IoError(if changing {
-                            std::io::Error::new(
-                                std::io::ErrorKind::WouldBlock,
-                                KeptChanging(message),
-                            )
-                        } else {
-                            std::io::Error::new(std::io::ErrorKind::WouldBlock, message)
-                        }));
-                    }
-                    return Err(e);
+                    // (the whole wait named; or, past the cap, the time
+                    // given up after)
+                    let waited = if capped {
+                        format!(
+                            "gave up after {:?} in all, queued behind this \
+                             process's other uses of the list",
+                            started.elapsed()
+                        )
+                    } else {
+                        format!("waited {wait:?}")
+                    };
+                    let what = if changing {
+                        format!("{KEPT_CHANGING} each time it was tried")
+                    } else {
+                        "is locked by another process".to_string()
+                    };
+                    let message = format!(
+                        "{} {what} ({waited})",
+                        path.with_extension("json.lock").display()
+                    );
+                    let e = if changing {
+                        std::io::Error::new(std::io::ErrorKind::WouldBlock, KeptChanging(message))
+                    } else {
+                        std::io::Error::new(std::io::ErrorKind::WouldBlock, message)
+                    };
+                    return (in_process, Err(ConfigError::IoError(e)), capped);
                 }
+                taken => return (in_process, taken, capped),
             }
-        }
-    }
-
-    /// [`lock_within`](Self::lock_within) `timeout`, unless a full wait
-    /// for this list timed out on another holder and the lock has not been
-    /// taken since: then one short retry, never a full wait again, each in
-    /// the process-wide lock (a holder stuck for good never queues every
-    /// issue behind it). Called with the process-wide lock held.
-    fn lock_windowed(path: &Path, timeout: std::time::Duration) -> Result<std::fs::File> {
-        let held = held_since();
-        let recently_held = held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(path);
-        // (one short retry even then: a lock file replaced or removed while
-        // it was opened, e.g. a stale one cleared, is opened again)
-        let wait = if recently_held {
-            std::time::Duration::from_millis(50).min(timeout)
-        } else {
-            timeout
-        };
-        let taken = Self::lock_within(path, wait);
-        let stuck = Self::note_attempt(
-            &mut held
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            path,
-            &taken,
-        );
-        match taken {
-            // (a holder stuck since: never told as a brief wait)
-            Err(_) if stuck && recently_held => Err(ConfigError::IoError(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                format!(
-                    "{} is still locked by another process, which has held it \
-                     since an earlier wait of {:?} for it timed out",
-                    path.with_extension("json.lock").display(),
-                    timeout
-                ),
-            ))),
-            taken => taken,
         }
     }
 
@@ -1147,6 +1161,45 @@ mod tests {
             });
         holder.join().unwrap();
         assert!(revoked.is_ok(), "{:?}", revoked.err());
+    }
+
+    #[test]
+    fn an_issues_wait_never_holds_this_processs_lock() {
+        let _serial = timing_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        // (the list's lock held 800ms, as by another process; an issue waits
+        // for it, while this process's lock is taken here meanwhile: never
+        // held through the wait, it is had at once)
+        let (ready, go) = std::sync::mpsc::channel();
+        let holder = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let file = RevocationList::lock(&path).unwrap();
+                ready.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                drop(file);
+            })
+        };
+        go.recv().unwrap();
+        let issuer = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                RevocationList::with_lock_within(&path, std::time::Duration::from_secs(5), |_| {
+                    Ok(())
+                })
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let asked = std::time::Instant::now();
+        drop(in_process_lock());
+        let had = asked.elapsed();
+        issuer.join().unwrap().unwrap();
+        holder.join().unwrap();
+        assert!(
+            had < std::time::Duration::from_millis(300),
+            "this process's lock held through the issue's wait: {had:?}"
+        );
     }
 
     #[test]
