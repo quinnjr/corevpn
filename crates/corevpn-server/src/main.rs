@@ -553,7 +553,9 @@ async fn run_doctor(
         print!("Checking CA certificate... ");
         // (checked as the web UI checks it at start: one it cannot issue
         // from, e.g. an intermediate CA's, is an issue, not "found")
-        let unreadable = std::fs::File::open(config.ca_cert_path())
+        // (opened without blocking, never a FIFO the server's user put
+        // there, which would hang doctor)
+        let unreadable = corevpn_config::generator::open_regular_file(&config.ca_cert_path())
             .err()
             .filter(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
         if let Some(e) = unreadable {
@@ -684,6 +686,30 @@ async fn run_doctor(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn doctor_never_hangs_on_a_fifo_at_the_ca_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = corevpn_config::ServerConfig::default_config("");
+        config.server.data_dir = dir.path().to_path_buf();
+        nix::unistd::mkfifo(&config.ca_cert_path(), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = runtime.block_on(super::run_doctor(std::path::Path::new("x"), Ok(config)));
+            let _ = done.send(());
+        });
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .is_ok(),
+            "doctor hung on the FIFO"
+        );
+    }
+
     #[test]
     fn a_ca_certificate_nothing_can_be_issued_from_is_said_at_the_web_uis_start() {
         let dir = tempfile::tempdir().unwrap();

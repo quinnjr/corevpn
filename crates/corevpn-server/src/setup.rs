@@ -920,9 +920,17 @@ const PACKAGED_UNITS: [&str; 4] = [
 /// get their environment from the container alone, as `client` and
 /// `revoke` take it there, or a config no packaged unit runs)
 fn packaged_environment(config: &Path, etc: &Path, units: &[&str]) -> Option<ServiceEnvironment> {
+    let masked =
+        |unit: &&str| std::fs::canonicalize(unit).is_ok_and(|real| real == Path::new("/dev/null"));
+    // (a systemd unit masked anywhere, e.g. in /etc/systemd/system over
+    // the packaged one in /usr/lib: none of systemd's counts)
+    let systemd_masked = units
+        .iter()
+        .any(|unit| unit.ends_with(".service") && masked(unit));
     let installed = |unit: &&str| {
         std::fs::symlink_metadata(unit).is_ok()
-            && std::fs::canonicalize(unit).map_or(true, |real| real != Path::new("/dev/null"))
+            && !masked(unit)
+            && !(systemd_masked && unit.ends_with(".service"))
     };
     (units.iter().any(installed) && systemd_unit_of(config, etc, Role::Server).is_some())
         .then(|| environment_beside(config))
@@ -2246,10 +2254,15 @@ mod tests {
         let units = [unit.to_str().unwrap()];
         // (none installed, e.g. a container: none)
         assert_eq!(packaged_environment(&config, &etc, &units), None);
-        // (masked: none)
+        // (masked: none, the packaged unit beside the mask included)
         std::os::unix::fs::symlink("/dev/null", &unit).unwrap();
         assert_eq!(packaged_environment(&config, &etc, &units), None);
+        let packaged = dir.path().join("lib-corevpn-server.service");
+        std::fs::write(&packaged, "").unwrap();
+        let both = [unit.to_str().unwrap(), packaged.to_str().unwrap()];
+        assert_eq!(packaged_environment(&config, &etc, &both), None);
         std::fs::remove_file(&unit).unwrap();
+        assert!(packaged_environment(&config, &etc, &both).is_some());
         std::fs::write(&unit, "").unwrap();
         assert_eq!(
             packaged_environment(&config, &etc, &units).map(|e| e.files),
