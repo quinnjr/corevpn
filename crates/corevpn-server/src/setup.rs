@@ -1127,9 +1127,6 @@ fn guarded_value(
     )
 }
 
-/// What `e`, an error telling which service runs a config, means to the
-/// user, with what to do about it by its kind: a file setup cannot read as
-/// the services do, or one this user cannot read
 /// Whether `e`, a reading problem, is only this user's lack of access (see
 /// [`environment_problem`])
 fn access_problem(e: &anyhow::Error) -> bool {
@@ -1235,12 +1232,19 @@ fn openrc_web_runs(
         if !wanted {
             continue;
         }
-        let own = match named(&confd.join(&name)) {
+        // (a copy's own conf.d read as sourced after the main one's: an
+        // empty value there sets the script's default, the main config)
+        let own = match corevpn_config::server::env_file_assignment_as(
+            &confd.join(&name),
+            "COREVPN_CONFIG",
+            true,
+        ) {
             Ok(own) => own,
             Err(_) => continue,
         };
         let runs = match own {
-            Some(runs) => runs,
+            Some(runs) if runs.is_empty() => etc.join("config.toml"),
+            Some(runs) => Path::new("/").join(runs),
             None if name == "corevpn-web" => etc.join("config.toml"),
             None => match named(&confd.join("corevpn-web")) {
                 Ok(runs) => runs.unwrap_or_else(|| etc.join("config.toml")),
@@ -1254,6 +1258,9 @@ fn openrc_web_runs(
     false
 }
 
+/// What `e`, an error telling which service runs a config, means to the
+/// user, with what to do about it by its kind: a file setup cannot read as
+/// the services do, or one this user cannot read
 fn environment_problem(e: &anyhow::Error) -> String {
     let kind = e
         .chain()
@@ -3444,6 +3451,16 @@ mod tests {
         )
         .unwrap();
         assert!(runs(&site2));
+        // (a copy's own empty value: the script's default, the main config,
+        // never the main one's conf.d's)
+        // (the main web UI, which runs site2 here, out of its runlevel: the
+        // copy alone counts)
+        std::fs::remove_file(levels.join("default/corevpn-web")).unwrap();
+        std::fs::write(confd.join("corevpn-web.site2"), "COREVPN_CONFIG=\n").unwrap();
+        assert!(!runs(&site2));
+        assert!(runs(&main));
+        std::fs::remove_file(confd.join("corevpn-web.site2")).unwrap();
+        std::fs::write(levels.join("default/corevpn-web"), "").unwrap();
         // (the main one's conf.d naming another config: not this one)
         std::fs::write(
             confd.join("corevpn-web"),

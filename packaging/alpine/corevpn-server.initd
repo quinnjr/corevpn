@@ -136,9 +136,26 @@ start_pre() {
                     . /etc/conf.d/corevpn-web
                 fi
                 eval "printf '%s' \"\${${var}:-}\"")"
+            # (only where the web UI runs this config, as setup reads it:
+            # one running another, e.g. an instance's, keeps its own list)
+            other_runs="$(unset COREVPN_CONFIG
+                if [ -f /etc/conf.d/corevpn-web ]; then
+                    . /etc/conf.d/corevpn-web
+                fi
+                printf '%s' "${COREVPN_CONFIG:-/etc/corevpn/config.toml}")"
+            own_runs="${COREVPN_CONFIG:-/etc/corevpn/config.toml}"
+            case "${other_runs}" in
+                /*) ;;
+                *) other_runs="/${other_runs}" ;;
+            esac
+            case "${own_runs}" in
+                /*) ;;
+                *) own_runs="/${own_runs}" ;;
+            esac
             # (the revocation list alone: the CA key is the web UI's, which
             # this server never reads)
-            if [ "${var}" = COREVPN_REVOCATION_LIST ] && [ "${value}" != "${other}" ]; then
+            if [ "${var}" = COREVPN_REVOCATION_LIST ] && [ "${other_runs}" = "${own_runs}" ] \
+                && [ "${value}" != "${other}" ]; then
                 eerror "/etc/conf.d/corevpn-server and /etc/conf.d/corevpn-web set ${var}"
                 eerror "differently: make them the same (or set it in ${env_file})"
                 return 1
@@ -193,10 +210,6 @@ start_pre() {
     return 0
 }
 
-# own_pidfile: writes to ${pidfile} the one process running this service's
-# whole command line (one started before the upgrade gave every instance,
-# or copy, its own pidfile may be named in the old shared one, or none);
-# fails (1) when none runs, (2) when that cannot be told: never a guess
 # read_pid FILE: the PID in FILE, a plain file (never through a link, nor
 # from a FIFO or the like, which an older script's directory, its user's,
 # may hold)
@@ -315,6 +328,10 @@ old_processes() {
     printf '%s' "${opr_loose# }"
 }
 
+# own_pidfile: writes to ${pidfile} the one process running this service's
+# whole command line (one started before the upgrade gave every instance,
+# or copy, its own pidfile may be named in the old shared one, or none);
+# fails (1) when none runs, (2) when that cannot be told: never a guess
 own_pidfile() {
     # (its words, as this script runs it)
     # shellcheck disable=SC2086

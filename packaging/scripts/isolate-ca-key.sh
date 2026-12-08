@@ -593,7 +593,7 @@ env_overrides() {
             value="${value#*"${soh}"}" ;;
     esac
     if [ -z "${value}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ] \
-        && [ "$3" = COREVPN_CA_KEY ]; then
+        && [ "$3" = COREVPN_CA_KEY ] && runs_main /etc/conf.d/corevpn-web; then
         # (the CA key is the web UI's alone, as its script and setup take
         # it: the server's conf.d, which the server never reads it from,
         # need not agree)
@@ -607,9 +607,31 @@ env_overrides() {
             env_files=/etc/conf.d/corevpn-web
         fi
     elif [ -z "${value}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
-        server_value="$(env_value /etc/conf.d/corevpn-server "$3" mark)"
-        web_value="$(env_value /etc/conf.d/corevpn-web "$3" mark)"
+        # (each conf.d only where its service runs this config, as setup
+        # reads them: one running another config, e.g. an instance's,
+        # keeps its own values, never compared with these)
+        server_value=""
+        web_value=""
+        rv_server=""
+        rv_web=""
+        if runs_main /etc/conf.d/corevpn-server; then
+            rv_server=1
+            server_value="$(env_value /etc/conf.d/corevpn-server "$3" mark)"
+        fi
+        if runs_main /etc/conf.d/corevpn-web; then
+            rv_web=1
+            web_value="$(env_value /etc/conf.d/corevpn-web "$3" mark)"
+        fi
+        if [ -z "${rv_web}" ]; then
+            web_value="${server_value}"
+        fi
+        if [ -z "${rv_server}" ]; then
+            server_value="${web_value}"
+        fi
         file=/etc/conf.d/corevpn-server
+        if [ -z "${rv_server}" ]; then
+            file=/etc/conf.d/corevpn-web
+        fi
         # (one kept as written, in either file: refused below, naming it)
         case "${server_value}" in
             "${soh}"*) web_value="${server_value}" ;;
@@ -632,8 +654,12 @@ env_overrides() {
             "${soh}"*) as_written=1 value="${value#?}" aw_line="${value%%"${soh}"*}" \
                 value="${value#*"${soh}"}" ;;
         esac
-        env_files="/etc/conf.d/corevpn-server
+        if [ -n "${rv_server}" ] && [ -n "${rv_web}" ]; then
+            env_files="/etc/conf.d/corevpn-server
 /etc/conf.d/corevpn-web"
+        elif [ -n "${rv_server}" ] || [ -n "${rv_web}" ]; then
+            env_files="${file}"
+        fi
     fi
     # (a quoted value followed by other text (under OpenRC, another quote):
     # the services read it otherwise than as written, so nothing is moved,
@@ -1178,6 +1204,14 @@ conf_config() {
         /*) printf '%s\n' "$1" ;;
         *) printf '/%s\n' "$1" ;;
     esac
+}
+
+# runs_main CONFD: whether the service whose conf.d file is CONFD runs the
+# main config, as its script takes COREVPN_CONFIG (one that cannot be read
+# plainly: taken to, so its values are still compared, never skipped)
+runs_main() {
+    rm_v="$(env_value "$1" COREVPN_CONFIG)" || return 0
+    [ "$(norm "$(conf_config "${rm_v}")")" = /etc/corevpn/config.toml ]
 }
 
 # unit_of CONFIG: the systemd unit running CONFIG's VPN server
@@ -1995,11 +2029,17 @@ effective() {
         v=""
     fi
     if [ -z "${v}" ] && [ "$1" = /etc/corevpn/config.toml ] && [ -d /run/openrc ]; then
-        # (the CA key as the web UI takes it, the list as the server does)
+        # (the CA key as the web UI takes it, the list as the server does,
+        # else the web UI; each conf.d only where its service runs this
+        # config, as env_overrides reads them)
         if [ "$5" = COREVPN_CA_KEY ]; then
-            v="$(env_value /etc/conf.d/corevpn-web "$5")"
-        else
+            if runs_main /etc/conf.d/corevpn-web; then
+                v="$(env_value /etc/conf.d/corevpn-web "$5")"
+            fi
+        elif runs_main /etc/conf.d/corevpn-server; then
             v="$(env_value /etc/conf.d/corevpn-server "$5")"
+        elif runs_main /etc/conf.d/corevpn-web; then
+            v="$(env_value /etc/conf.d/corevpn-web "$5")"
         fi
     fi
     case "${v}" in
