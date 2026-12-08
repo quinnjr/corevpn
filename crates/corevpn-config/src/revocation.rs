@@ -50,7 +50,10 @@ impl RevocationList {
     /// locked, so older writers sharing a list lock the same file (lists
     /// named alike but for their extension share one: their writes then
     /// only wait for each other). Setup and the upgrade helper name it so
-    /// too.
+    /// too. An empty file there is taken for the lock, so a list must never
+    /// be named as another's lock: one holding entries is refused (see
+    /// [`lock_holds_data`](Self::lock_holds_data)), and the upgrade helper
+    /// never takes a list a config names for a lock.
     pub fn lock_path_of(path: &Path) -> std::path::PathBuf {
         path.with_extension("json.lock")
     }
@@ -198,6 +201,58 @@ impl RevocationList {
             ))
         } else {
             e.into()
+        }
+    }
+
+    /// Whether `e`, a lock not taken, is one whose lock file holds data, so
+    /// is no lock (e.g. another list named as it): never one to try again
+    pub fn lock_holds_data(e: &ConfigError) -> bool {
+        matches!(e, ConfigError::IoError(io)
+            if io.get_ref().is_some_and(|inner| inner.is::<NotALock>()))
+    }
+
+    /// Removes the stale lock file at `lock_path` (see
+    /// [`lock_path_of`](Self::lock_path_of)), as the upgrade helper does
+    /// with one an older install left another user's: only an empty regular
+    /// file with no other name, opened without following a link or
+    /// blocking (never through a link, nor at a FIFO or a device a user who
+    /// can write its directory put there), taken without waiting (one held,
+    /// e.g. by a revocation running now, is left: [`StaleLock::Held`]), and
+    /// removed only while its name still leads to it. A revocation waiting
+    /// for it then finds its name gone and takes the new one
+    #[cfg(unix)]
+    pub fn clear_stale_lock(lock_path: &Path) -> Result<StaleLock> {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+        let lock = match options.open(lock_path) {
+            Ok(lock) => lock,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StaleLock::Gone),
+            Err(e) => return Err(e.into()),
+        };
+        let meta = lock.metadata()?;
+        if !meta.file_type().is_file() || meta.nlink() != 1 || meta.len() != 0 {
+            return Err(ConfigError::ValidationError(format!(
+                "{} is not an empty regular file with one name, so no lock: left as it is",
+                lock_path.display()
+            )));
+        }
+        match fs4::FileExt::try_lock(&lock) {
+            Ok(()) => {}
+            Err(fs4::TryLockError::WouldBlock) => return Ok(StaleLock::Held),
+            Err(fs4::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        // (its name still leading to what is held: else another's since)
+        match std::fs::symlink_metadata(lock_path) {
+            Ok(now) if now.dev() == meta.dev() && now.ino() == meta.ino() => {
+                std::fs::remove_file(lock_path)?;
+                Ok(StaleLock::Removed)
+            }
+            Ok(_) => Ok(StaleLock::Gone),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(StaleLock::Gone),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -556,12 +611,15 @@ impl RevocationList {
         // (a lock is always empty: one holding data is something else, e.g.
         // another list named as this one's lock, never re-moded or re-owned)
         if lock.metadata()?.len() > 0 {
-            return Err(ConfigError::ValidationError(format!(
-                "{} holds data (e.g. another revocation list), so it is not the lock of \
-                 {}: name the lists so neither is the other's lock (its extension \
-                 replaced by json.lock)",
-                lock_path.display(),
-                path.display()
+            return Err(ConfigError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                NotALock(format!(
+                    "{} holds data (e.g. another revocation list), so it is not the lock \
+                     of {}: name the lists so neither is the other's lock (its extension \
+                     replaced by json.lock)",
+                    lock_path.display(),
+                    path.display()
+                )),
             )));
         }
         // (one name only: root chmods and chowns it below, never another
@@ -830,6 +888,30 @@ fn is_quota(code: i32) -> bool {
 /// locked (contention, e.g. a stale lock cleared), never a holder
 const KEPT_CHANGING: &str = "kept changing";
 
+/// What [`RevocationList::clear_stale_lock`] did
+#[derive(Debug, PartialEq, Eq)]
+pub enum StaleLock {
+    /// Taken and removed
+    Removed,
+    /// Held by another process: left
+    Held,
+    /// Not there (or replaced since): nothing to do
+    Gone,
+}
+
+/// A list's lock file that holds data, so is no lock (see
+/// [`RevocationList::lock_holds_data`]): told by its type
+#[derive(Debug)]
+pub struct NotALock(pub String);
+
+impl std::fmt::Display for NotALock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotALock {}
+
 /// A lock file there that this user was denied opening (see
 /// [`RevocationList::lock_denied`])
 #[derive(Debug)]
@@ -921,10 +1003,68 @@ mod tests {
         std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o644)).unwrap();
         let err = RevocationList::lock(&list).unwrap_err();
         assert!(err.to_string().contains("holds data"), "{err}");
+        assert!(RevocationList::lock_holds_data(&err), "{err}");
         // (left as it was)
         assert_eq!(std::fs::read(&other).unwrap(), b"{\"revoked\":[]}");
         let mode = std::fs::metadata(&other).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o644);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stale_lock_is_removed_only_when_free_empty_and_its_own() {
+        use super::{RevocationList, StaleLock};
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("revoked-clients.json.lock");
+        // (free: removed)
+        std::fs::write(&lock, b"").unwrap();
+        assert_eq!(
+            RevocationList::clear_stale_lock(&lock).unwrap(),
+            StaleLock::Removed
+        );
+        assert!(!lock.exists());
+        // (none: nothing to do)
+        assert_eq!(
+            RevocationList::clear_stale_lock(&lock).unwrap(),
+            StaleLock::Gone
+        );
+        // (held by another: left)
+        std::fs::write(&lock, b"").unwrap();
+        let held = std::fs::File::open(&lock).unwrap();
+        fs4::FileExt::try_lock(&held).unwrap();
+        assert_eq!(
+            RevocationList::clear_stale_lock(&lock).unwrap(),
+            StaleLock::Held
+        );
+        assert!(lock.exists());
+        drop(held);
+        // (holding data, e.g. a list named as a lock: left)
+        std::fs::write(&lock, b"{}").unwrap();
+        assert!(RevocationList::clear_stale_lock(&lock).is_err());
+        assert_eq!(std::fs::read(&lock).unwrap(), b"{}");
+        // (a link, never followed: left, and its target too)
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"").unwrap();
+        let link = dir.path().join("other.json.lock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(RevocationList::clear_stale_lock(&link).is_err());
+        assert!(link.symlink_metadata().is_ok() && target.exists());
+        // (another name, a hard link: left)
+        let hard = dir.path().join("hard.json.lock");
+        std::fs::hard_link(&target, &hard).unwrap();
+        assert!(RevocationList::clear_stale_lock(&hard).is_err());
+        assert!(hard.exists());
+        // (a FIFO: never blocking, left)
+        let fifo = dir.path().join("fifo.json.lock");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(RevocationList::clear_stale_lock(&fifo).is_err());
+        assert!(fifo.symlink_metadata().is_ok());
     }
 
     #[test]

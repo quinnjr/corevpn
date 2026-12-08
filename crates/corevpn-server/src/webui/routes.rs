@@ -136,6 +136,12 @@ impl ClientsQuery {
                      the server log for its path, then give it to the web UI's user or \
                      remove it. The client is NOT revoked."
                 }
+                "revoke_not_lock" => {
+                    "Revocation FAILED: the revoked-clients list's lock file holds data (e.g. \
+                     another list named as its lock): see the server log for its path, and \
+                     name the lists so neither is the other's lock. The client is NOT \
+                     revoked."
+                }
                 "revoke_changing" => {
                     "Revocation FAILED: the revoked-clients list's lock file kept being \
                      replaced (e.g. a stale lock cleared during an upgrade). The client is \
@@ -369,6 +375,8 @@ async fn revoke(state: WebUiState, id: String, csrf_token: String) -> Redirect {
 fn revoke_failure(e: &corevpn_config::ConfigError) -> &'static str {
     if corevpn_config::RevocationList::lock_denied(e) {
         "revoke_denied"
+    } else if corevpn_config::RevocationList::lock_holds_data(e) {
+        "revoke_not_lock"
     } else if corevpn_config::RevocationList::kept_changing(e) {
         "revoke_changing"
     } else if corevpn_config::RevocationList::held_by_another(e) {
@@ -674,7 +682,14 @@ async fn issue(
 /// or a stuck holder of its `.lock` file) says so, to retry (a 500's
 /// message is never shown)
 fn generation_failure(e: &corevpn_config::ConfigError) -> (u16, &'static str) {
-    if corevpn_config::RevocationList::kept_changing(e) {
+    if corevpn_config::RevocationList::lock_holds_data(e) {
+        (
+            503,
+            "The revocation list's lock file holds data (e.g. another list named as its \
+             lock), so nothing is issued: see the server log for its path, and name the \
+             lists so neither is the other's lock",
+        )
+    } else if corevpn_config::RevocationList::kept_changing(e) {
         (
             503,
             "The revocation list's lock file kept being replaced (e.g. a stale lock \
@@ -1121,6 +1136,17 @@ mod tests {
             query(None, Some("revoke_denied")).notice(),
             Some(Notice::Error(text)) if text.contains("NOT revoked") && text.contains("lock file")
         ));
+        // (a lock file holding data, e.g. another list: said so, in both)
+        let data = corevpn_config::ConfigError::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            corevpn_config::revocation::NotALock("x holds data".into()),
+        ));
+        assert_eq!(super::revoke_failure(&data), "revoke_not_lock");
+        assert!(matches!(
+            query(None, Some("revoke_not_lock")).notice(),
+            Some(Notice::Error(text)) if text.contains("NOT revoked") && text.contains("holds data")
+        ));
+        assert_eq!(super::generation_failure(&data).0, 503);
         // (a lock file that kept changing: no holder, said so)
         let changing = corevpn_config::ConfigError::IoError(std::io::Error::new(
             std::io::ErrorKind::WouldBlock,

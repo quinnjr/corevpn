@@ -96,6 +96,16 @@ enum Commands {
         config: PathBuf,
     },
 
+    /// Remove a stale revocation-list lock file (for the upgrade helper):
+    /// only an empty regular file with one name, never followed through a
+    /// link, taken without waiting. Exits 0 when removed or not there, 3 when
+    /// another process holds it, 2 when it is no such file
+    #[command(hide = true)]
+    ClearStaleLock {
+        /// The lock file
+        path: PathBuf,
+    },
+
     /// Diagnose and fix common issues
     Doctor {
         /// Configuration file path
@@ -212,6 +222,9 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("Failed to load config from {:?}", config))?;
 
             show_status(&server_config).await?;
+        }
+        Commands::ClearStaleLock { path } => {
+            std::process::exit(clear_stale_lock_status(&path));
         }
         Commands::Doctor { config } => {
             let mut config_result = ServerConfig::load(&config);
@@ -1009,6 +1022,28 @@ async fn run_doctor(
     Ok(issues)
 }
 
+/// The exit status of `clear-stale-lock` for the lock file at `path`, its
+/// refusal said on stderr: 0 removed (or not there), 3 held, 2 refused
+fn clear_stale_lock_status(path: &Path) -> i32 {
+    #[cfg(unix)]
+    {
+        use corevpn_config::revocation::StaleLock;
+        match corevpn_config::RevocationList::clear_stale_lock(path) {
+            Ok(StaleLock::Removed | StaleLock::Gone) => 0,
+            Ok(StaleLock::Held) => 3,
+            Err(e) => {
+                eprintln!("{}: {e}", path.display());
+                2
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        eprintln!("{}: only on Unix", path.display());
+        2
+    }
+}
+
 /// The error for a revocation of `user` in the list at `path` that failed
 /// with `e`: a lock another process holds says to try again, never taken
 /// for a list that could not be written
@@ -1020,6 +1055,8 @@ fn revoke_failure(e: corevpn_config::ConfigError, path: &Path, user: &str) -> an
              {user:?} is NOT revoked",
             corevpn_config::RevocationList::lock_path_of(path)
         )
+    } else if corevpn_config::RevocationList::lock_holds_data(&e) {
+        anyhow::anyhow!("{e}; {user:?} is NOT revoked")
     } else if corevpn_config::RevocationList::kept_changing(&e) {
         anyhow::anyhow!(
             "{e}: the lock file of {path:?} kept being replaced (e.g. a stale lock cleared \
@@ -1037,6 +1074,28 @@ fn revoke_failure(e: corevpn_config::ConfigError, path: &Path, user: &str) -> an
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn clear_stale_lock_says_by_its_status_what_it_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("revoked-clients.json.lock");
+        std::fs::write(&lock, b"").unwrap();
+        assert_eq!(super::clear_stale_lock_status(&lock), 0);
+        assert!(!lock.exists());
+        assert_eq!(super::clear_stale_lock_status(&lock), 0);
+        std::fs::write(&lock, b"").unwrap();
+        let held = nix::fcntl::Flock::lock(
+            std::fs::File::open(&lock).unwrap(),
+            nix::fcntl::FlockArg::LockExclusiveNonblock,
+        )
+        .unwrap();
+        assert_eq!(super::clear_stale_lock_status(&lock), 3);
+        drop(held);
+        std::fs::write(&lock, b"{}").unwrap();
+        assert_eq!(super::clear_stale_lock_status(&lock), 2);
+        assert!(lock.exists());
+    }
+
     #[test]
     fn a_revoke_on_a_held_lock_says_to_try_again() {
         let path = std::path::Path::new("/l/revoked-clients.json");
