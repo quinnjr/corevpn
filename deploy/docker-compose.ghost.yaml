@@ -7,7 +7,8 @@
 #   docker compose -f docker-compose.ghost.yaml run --rm corevpn-admin
 # (-T: no terminal, so the file gets only the config, with LF line ends;
 # saved private, as it holds the client's private key, never over a file)
-#   (umask 077; set -C; [ ! -e <name>.ovpn ] \
+#   (umask 077; set -C; { [ ! -e <name>.ovpn ] \
+#       || { echo '<name>.ovpn exists: choose another name' >&2; false; }; } \
 #     && cfg="$(docker compose -f docker-compose.ghost.yaml run --rm -T corevpn-admin \
 #       client --user <name> --output /dev/stdout)" \
 #     && printf '%s\n' "$cfg" > <name>.ovpn)

@@ -1311,7 +1311,8 @@ fn ca_key_environment(server: &ServiceEnvironment) -> ServiceEnvironment {
 /// issued; never issued over an existing file (e.g. another user's), none
 /// left empty when issuing fails, and the config never left in the
 /// admin's shell (all in one subshell)
-const CLIENT_STEP: &str = "(umask 077; set -C; [ ! -e user.ovpn ] && cfg=\"$(sudo corevpn-server \
+const CLIENT_STEP: &str = "(umask 077; set -C; { [ ! -e user.ovpn ] || { echo 'user.ovpn exists: \
+                           choose another name' >&2; false; }; } && cfg=\"$(sudo corevpn-server \
                            client -u user@example.com --output /dev/stdout)\" && printf '%s\\n' \
                            \"$cfg\" > user.ovpn)";
 
@@ -3570,6 +3571,8 @@ mod tests {
         // (a client config: saved only once issued, private, never over
         // an existing file)
         let refuse = CLIENT_STEP.find("[ ! -e user.ovpn ]").unwrap();
+        // (said, never a silent failure)
+        assert!(CLIENT_STEP.contains("user.ovpn exists"), "{CLIENT_STEP}");
         let issue = CLIENT_STEP.find("sudo corevpn-server client").unwrap();
         let save = CLIENT_STEP.find("> user.ovpn").unwrap();
         assert!(refuse < issue && issue < save, "{CLIENT_STEP}");

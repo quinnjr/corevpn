@@ -56,7 +56,7 @@ Get password:
 
 2. Run the CLI in the web pod (only it has the CA key); the config, which
    holds the client's private key, is saved private, never over a file:
-   (umask 077; set -C; [ ! -e user.ovpn ] \
+   (umask 077; set -C; { [ ! -e user.ovpn ] || { echo 'user.ovpn exists: choose another name' >&2; false; }; } \
      && cfg="$(kubectl exec deploy/{{ include "corevpn.fullname" . }}-web -n {{ .Release.Namespace }} -- \
        corevpn-server client --user user@example.com --output /dev/stdout)" \
      && printf '%s\n' "$cfg" > user.ovpn)
@@ -69,7 +69,7 @@ name revoked there is never issued a certificate it already revokes (nothing
 is issued if the copy fails){{ end }}; the config, which holds the client's
 private key, is saved private, never over a file:
 {{- if .Values.revocation.persistence.enabled }}
-   (umask 077; set -C; [ ! -e user.ovpn ] \
+   (umask 077; set -C; { [ ! -e user.ovpn ] || { echo 'user.ovpn exists: choose another name' >&2; false; }; } \
      && kubectl exec deploy/{{ include "corevpn.fullname" . }}-server -n {{ .Release.Namespace }} -- \
        sh -c 'f=/var/lib/corevpn-revocation/revoked-clients.json; if [ -e "$f" ]; then cat "$f"; fi' \
        >| /tmp/pki/revoked-clients.json.new \
@@ -80,7 +80,7 @@ private key, is saved private, never over a file:
        client --user user@example.com --output /dev/stdout)" \
      && printf '%s\n' "$cfg" > user.ovpn)
 {{- else }}
-   (umask 077; set -C; [ ! -e user.ovpn ] \
+   (umask 077; set -C; { [ ! -e user.ovpn ] || { echo 'user.ovpn exists: choose another name' >&2; false; }; } \
      && cfg="$(docker run --rm -v /tmp/pki:/tmp/pki -v /tmp/pki-etc:/etc/corevpn \
        -e COREVPN_CA_KEY=/tmp/pki/ca.key \
        {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }} \

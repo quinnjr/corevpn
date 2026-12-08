@@ -223,32 +223,48 @@ impl RevocationList {
             timeout
         };
         let taken = Self::lock_within(path, wait);
-        let mut held = held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &taken {
+        let stuck = Self::note_attempt(
+            &mut held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            path,
+            &taken,
+        );
+        match taken {
+            // (a holder stuck since: never told as a brief wait)
+            Err(_) if stuck && recently_held => Err(ConfigError::IoError(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "{} is still locked by another process, which has held it \
+                     since an earlier wait of {:?} for it timed out",
+                    path.with_extension("json.lock").display(),
+                    timeout
+                ),
+            ))),
+            taken => taken,
+        }
+    }
+
+    /// Notes in `held` what a try for `path`'s lock gave (`taken`): a
+    /// holder kept it (true), so later tries only retry briefly; taken, or
+    /// failed otherwise, never again; a lock file that kept changing (e.g. a
+    /// stale one cleared: no holder) changes nothing
+    fn note_attempt(
+        held: &mut std::collections::HashSet<std::path::PathBuf>,
+        path: &Path,
+        taken: &Result<std::fs::File>,
+    ) -> bool {
+        match taken {
+            Err(e) if e.to_string().contains(KEPT_CHANGING) => false,
             Err(e) if Self::held_by_another(e) => {
                 held.insert(path.to_path_buf());
-                // (a holder stuck since: never told as a brief wait; a lock
-                // file that kept changing, e.g. a stale one cleared, said as
-                // it is)
-                if recently_held && !e.to_string().contains(KEPT_CHANGING) {
-                    return Err(ConfigError::IoError(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        format!(
-                            "{} is still locked by another process, which has held it \
-                             since an earlier wait of {:?} for it timed out",
-                            path.with_extension("json.lock").display(),
-                            timeout
-                        ),
-                    )));
-                }
+                true
             }
             _ => {
                 held.remove(path);
+                false
             }
         }
-        taken
     }
 
     /// [`lock_within`](Self::lock_within) the usual time
@@ -1055,6 +1071,37 @@ mod tests {
         holder.join().unwrap();
         let e = revoked.expect_err("waited past three times its timeout");
         assert!(e.to_string().contains("gave up after"), "{e}");
+    }
+
+    #[test]
+    fn only_a_holder_opens_the_short_retry_window() {
+        let path = std::path::Path::new("/l/revoked-clients.json");
+        let mut held = std::collections::HashSet::new();
+        let would_block = |text: &str| -> Result<std::fs::File> {
+            Err(ConfigError::IoError(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                text.to_string(),
+            )))
+        };
+        // (a lock file that kept changing: no holder, no window)
+        let changing = would_block(&format!("x {KEPT_CHANGING} while it was opened"));
+        assert!(!RevocationList::note_attempt(&mut held, path, &changing));
+        assert!(held.is_empty());
+        // (a holder: the window; then kept changing: left as it was)
+        assert!(RevocationList::note_attempt(
+            &mut held,
+            path,
+            &would_block("x is locked by another process")
+        ));
+        assert!(held.contains(path));
+        assert!(!RevocationList::note_attempt(&mut held, path, &changing));
+        assert!(held.contains(path));
+        // (another failure, e.g. a read-only place: closed)
+        let other: Result<std::fs::File> = Err(ConfigError::IoError(
+            std::io::ErrorKind::PermissionDenied.into(),
+        ));
+        assert!(!RevocationList::note_attempt(&mut held, path, &other));
+        assert!(held.is_empty());
     }
 
     #[test]
