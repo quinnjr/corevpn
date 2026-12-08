@@ -3,102 +3,104 @@
 //! Generates and validates CSRF tokens for POST requests.
 
 use axum::{extract::Request, http::header, middleware::Next, response::Response};
+use hmac::{Hmac, Mac};
 use rand::Rng;
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use sha2::Sha256;
+use std::sync::LazyLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// CSRF token store with expiration
-struct CsrfStore {
-    /// Valid tokens per session: several, since every rendered form gets
-    /// one and an open page (e.g. another tab) must keep working
-    tokens: HashMap<String, Vec<(String, Instant)>>,
+/// How long a form's token stays good
+const TOKEN_LIFETIME: Duration = Duration::from_secs(3600);
+
+/// This process's key for signing tokens, random at each start: a token is
+/// its session's, signed, with when it expires, so none is ever stored (no
+/// store to fill, nor any open form dropped from one); a restart ends them
+static TOKEN_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| rand::thread_rng().r#gen());
+
+/// The signature of a token for `session_id`, expiring at `expires` (Unix
+/// seconds), with `nonce`
+fn token_mac(key: &[u8], session_id: &str, expires: u64, nonce: &str) -> Hmac<Sha256> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes any key length");
+    mac.update(session_id.as_bytes());
+    mac.update(b"\0");
+    mac.update(expires.to_string().as_bytes());
+    mac.update(b"\0");
+    mac.update(nonce.as_bytes());
+    mac
 }
 
-/// Most valid tokens kept per session (the oldest are dropped)
-const TOKENS_PER_SESSION: usize = 32;
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
-/// Most sessions kept (the one whose newest token is oldest is dropped): a
-/// client that never sends its cookie back, e.g. a monitoring script, gets
-/// a new session each time, and never grows the store past this
-const SESSIONS: usize = 256;
+/// A token for `session_id` under `key`, good until `now` plus its lifetime:
+/// `EXPIRES.NONCE.SIGNATURE`
+fn token_for(key: &[u8], session_id: &str, now: u64) -> String {
+    let expires = now + TOKEN_LIFETIME.as_secs();
+    let nonce: String = rand::thread_rng()
+        .sample_iter(&rand::distributions::Alphanumeric)
+        .take(16)
+        .map(char::from)
+        .collect();
+    let signature: String = token_mac(key, session_id, expires, &nonce)
+        .finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{expires}.{nonce}.{signature}")
+}
 
-impl CsrfStore {
-    fn generate_token(&mut self, session_id: &str) -> String {
-        // Generate random token
-        let token: String = rand::thread_rng()
-            .sample_iter(&rand::distributions::Alphanumeric)
-            .take(32)
-            .map(char::from)
-            .collect();
-
-        // (a new session past the cap: the stalest dropped first)
-        if !self.tokens.contains_key(session_id) && self.tokens.len() >= SESSIONS {
-            self.cleanup_expired();
-            if self.tokens.len() >= SESSIONS {
-                let stalest = self
-                    .tokens
-                    .iter()
-                    .min_by_key(|(_, tokens)| tokens.iter().map(|(_, at)| *at).max())
-                    .map(|(id, _)| id.clone());
-                if let Some(stalest) = stalest {
-                    self.tokens.remove(&stalest);
-                }
-            }
-        }
-
-        // Store with expiration (1 hour)
-        let tokens = self.tokens.entry(session_id.to_string()).or_default();
-        tokens.push((token.clone(), Instant::now() + Duration::from_secs(3600)));
-        if tokens.len() > TOKENS_PER_SESSION {
-            tokens.remove(0);
-        }
-
-        // Cleanup expired tokens
-        self.cleanup_expired();
-
-        token
+/// Whether `token` was made under `key` for `session_id` and is good at `now`
+/// (signature checked in constant time)
+fn token_valid(key: &[u8], session_id: &str, token: &str, now: u64) -> bool {
+    let mut parts = token.splitn(3, '.');
+    let (Some(expires), Some(nonce), Some(signature)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(expires) = expires.parse::<u64>() else {
+        return false;
+    };
+    if expires <= now || signature.len() != 64 || !signature.is_ascii() {
+        return false;
     }
-
-    fn validate_token(&mut self, session_id: &str, token: &str) -> bool {
-        self.cleanup_expired();
-
-        let Some(tokens) = self.tokens.get(session_id) else {
-            return false;
-        };
-        // Constant-time comparison against every valid token
-        use subtle::ConstantTimeEq;
-        tokens.iter().fold(false, |found, (stored, _)| {
-            found | bool::from(stored.as_bytes().ct_eq(token.as_bytes()))
-        })
-    }
-
-    fn cleanup_expired(&mut self) {
-        let now = Instant::now();
-        for tokens in self.tokens.values_mut() {
-            tokens.retain(|(_, expires_at)| *expires_at > now);
-        }
-        self.tokens.retain(|_, tokens| !tokens.is_empty());
-    }
+    let bytes: Option<Vec<u8>> = (0..64)
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&signature[i..i + 2], 16).ok())
+        .collect();
+    let Some(bytes) = bytes else {
+        return false;
+    };
+    token_mac(key, session_id, expires, nonce)
+        .verify_slice(&bytes)
+        .is_ok()
 }
 
 /// The session cookie's name: one random id per browser, which its forms'
-/// tokens are kept under, so a token is good only in the browser it was
+/// tokens are signed for, so a token is good only in the browser it was
 /// rendered for
 pub const SESSION_COOKIE: &str = "corevpn_session";
+
+/// Its name behind HTTPS, where it is Secure: never the plain one, which a
+/// browser could then neither send nor replace over plain HTTP to the same
+/// host, so reaching the web UI both ways never shuts either out
+pub const SECURE_SESSION_COOKIE: &str = "__Secure-corevpn_session";
 
 /// A browser's session id (see [`SESSION_COOKIE`]), put in each signed-in
 /// request by [`session_middleware`]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionId(pub String);
 
-/// The session id a request's `Cookie` headers carry, if one is well formed
-/// (32 ASCII letters and digits, as made here)
-fn session_from_cookies<'a>(cookies: impl Iterator<Item = &'a str>) -> Option<String> {
+/// The session id a request's `Cookie` headers carry under `name`, if one
+/// is well formed (32 ASCII letters and digits, as made here)
+fn session_from_cookies<'a>(name: &str, cookies: impl Iterator<Item = &'a str>) -> Option<String> {
     cookies
         .flat_map(|header| header.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == SESSION_COOKIE)
+        .find(|(n, _)| *n == name)
         .map(|(_, value)| value.trim())
         .filter(|value| value.len() == 32 && value.bytes().all(|b| b.is_ascii_alphanumeric()))
         .map(str::to_string)
@@ -145,22 +147,27 @@ fn new_session_id() -> String {
 /// never sent with another site's POST, yet kept when a link from
 /// elsewhere opens the web UI, so its open forms stay good)
 pub async fn session_middleware(mut request: Request, next: Next) -> Response {
+    let secure = reached_over_https(request.headers());
+    let name = if secure {
+        SECURE_SESSION_COOKIE
+    } else {
+        SESSION_COOKIE
+    };
     let cookies = request
         .headers()
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok());
-    let (id, new) = match session_from_cookies(cookies) {
+    let (id, new) = match session_from_cookies(name, cookies) {
         Some(id) => (id, false),
         None => (new_session_id(), true),
     };
-    let secure = reached_over_https(request.headers());
     request.extensions_mut().insert(SessionId(id.clone()));
     let mut response = next.run(request).await;
     if new {
         let secure = if secure { "; Secure" } else { "" };
         if let Ok(value) = header::HeaderValue::from_str(&format!(
-            "{SESSION_COOKIE}={id}; Path=/; HttpOnly; SameSite=Lax{secure}"
+            "{name}={id}; Path=/; HttpOnly; SameSite=Lax{secure}"
         )) {
             response.headers_mut().append(header::SET_COOKIE, value);
         }
@@ -168,21 +175,14 @@ pub async fn session_middleware(mut request: Request, next: Next) -> Response {
     response
 }
 
-/// Global CSRF store
-static CSRF_STORE: LazyLock<Mutex<CsrfStore>> = LazyLock::new(|| {
-    Mutex::new(CsrfStore {
-        tokens: HashMap::new(),
-    })
-});
-
-/// Generate a CSRF token for a session
+/// A CSRF token for a session's form
 pub fn generate_token(session_id: &str) -> String {
-    CSRF_STORE.lock().unwrap().generate_token(session_id)
+    token_for(&*TOKEN_KEY, session_id, unix_now())
 }
 
-/// Validate a CSRF token
+/// Whether `token` is one made for this session's form, and still good
 pub fn validate_token(session_id: &str, token: &str) -> bool {
-    CSRF_STORE.lock().unwrap().validate_token(session_id, token)
+    token_valid(&*TOKEN_KEY, session_id, token, unix_now())
 }
 
 #[cfg(test)]
@@ -194,29 +194,41 @@ mod tests {
         let id = "a".repeat(32);
         let header = format!("theme=dark; {SESSION_COOKIE}={id}; other=1");
         assert_eq!(
-            session_from_cookies([header.as_str()].into_iter()),
+            session_from_cookies(SESSION_COOKIE, [header.as_str()].into_iter()),
             Some(id.clone())
         );
         // (in a second Cookie header too)
         let second = format!("{SESSION_COOKIE}={id}");
         assert_eq!(
-            session_from_cookies(["theme=dark", second.as_str()].into_iter()),
+            session_from_cookies(SESSION_COOKIE, ["theme=dark", second.as_str()].into_iter()),
             Some(id)
         );
         // (none, another's name, or not one made here: none)
-        assert_eq!(session_from_cookies(std::iter::empty()), None);
         assert_eq!(
-            session_from_cookies(["x_corevpn_session=aaaa"].into_iter()),
+            session_from_cookies(SESSION_COOKIE, std::iter::empty()),
+            None
+        );
+        assert_eq!(
+            session_from_cookies(SESSION_COOKIE, ["x_corevpn_session=aaaa"].into_iter()),
             None
         );
         let short = format!("{SESSION_COOKIE}=abc");
-        assert_eq!(session_from_cookies([short.as_str()].into_iter()), None);
+        assert_eq!(
+            session_from_cookies(SESSION_COOKIE, [short.as_str()].into_iter()),
+            None
+        );
         let odd = format!("{SESSION_COOKIE}={}", "a;".repeat(16));
-        assert_eq!(session_from_cookies([odd.as_str()].into_iter()), None);
+        assert_eq!(
+            session_from_cookies(SESSION_COOKIE, [odd.as_str()].into_iter()),
+            None
+        );
         let new = new_session_id();
         assert_ne!(new, new_session_id());
         let made = format!("{SESSION_COOKIE}={new}");
-        assert_eq!(session_from_cookies([made.as_str()].into_iter()), Some(new));
+        assert_eq!(
+            session_from_cookies(SESSION_COOKIE, [made.as_str()].into_iter()),
+            Some(new)
+        );
     }
 
     #[tokio::test]
@@ -273,6 +285,10 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(set.ends_with("; Secure"), "{set}");
+        assert!(
+            set.starts_with(&format!("{SECURE_SESSION_COOKIE}=")),
+            "{set}"
+        );
         let plain = router.clone().oneshot(get(None)).await.unwrap();
         let set = plain
             .headers()
@@ -285,24 +301,6 @@ mod tests {
         let other = router.oneshot(get(None)).await.unwrap();
         let body = axum::body::to_bytes(other.into_body(), 1024).await.unwrap();
         assert_ne!(body, id.as_bytes());
-    }
-
-    #[test]
-    fn sessions_are_capped_and_the_stalest_goes_first() {
-        let mut store = CsrfStore {
-            tokens: HashMap::new(),
-        };
-        let first = store.generate_token("first");
-        for n in 0..SESSIONS * 2 {
-            store.generate_token(&format!("s{n}"));
-        }
-        assert!(store.tokens.len() <= SESSIONS, "{}", store.tokens.len());
-        // (the oldest gone; the newest kept)
-        assert!(!store.validate_token("first", &first));
-        let last = format!("s{}", SESSIONS * 2 - 1);
-        let token = store.generate_token(&last);
-        assert!(store.validate_token(&last, &token));
-        assert!(store.tokens.len() <= SESSIONS);
     }
 
     #[test]
@@ -335,23 +333,57 @@ mod tests {
     }
 
     #[test]
-    fn an_open_form_stays_valid_after_other_pages_render() {
-        let mut store = CsrfStore {
-            tokens: HashMap::new(),
-        };
-        let clients_page = store.generate_token("default");
-        let sessions_page = store.generate_token("default");
-        assert!(store.validate_token("default", &clients_page));
-        assert!(store.validate_token("default", &sessions_page));
-        assert!(!store.validate_token("default", "forged"));
-        assert!(!store.validate_token("other", &clients_page));
-
-        for _ in 0..TOKENS_PER_SESSION {
-            store.generate_token("default");
+    fn a_token_is_signed_for_its_session_and_expires() {
+        let key = [7u8; 32];
+        let now = 1_000_000;
+        let clients_page = token_for(&key, "mine", now);
+        let sessions_page = token_for(&key, "mine", now);
+        // (every open form stays good, however many render: none stored)
+        assert_ne!(clients_page, sessions_page);
+        for _ in 0..1000 {
+            token_for(&key, "mine", now);
         }
-        assert!(
-            !store.validate_token("default", &clients_page),
-            "oldest dropped"
+        assert!(token_valid(&key, "mine", &clients_page, now));
+        assert!(token_valid(&key, "mine", &sessions_page, now + 3599));
+        // (expired, another session, another key, or changed: refused)
+        assert!(!token_valid(&key, "mine", &clients_page, now + 3600));
+        assert!(!token_valid(&key, "other", &clients_page, now));
+        assert!(!token_valid(&[8u8; 32], "mine", &clients_page, now));
+        let (expires, rest) = clients_page.split_once('.').unwrap();
+        let later = format!("{}.{rest}", expires.parse::<u64>().unwrap() + 3600);
+        assert!(!token_valid(&key, "mine", &later, now + 3700));
+        let mut flipped = clients_page.clone();
+        let last = flipped.pop().unwrap();
+        flipped.push(if last == '0' { '1' } else { '0' });
+        assert!(!token_valid(&key, "mine", &flipped, now));
+        for junk in [
+            "",
+            "forged",
+            "1.2",
+            "x.y.z",
+            "99999999999.n.é",
+            &"9.n.".repeat(30),
+        ] {
+            assert!(!token_valid(&key, "mine", junk, now), "{junk}");
+        }
+    }
+
+    #[test]
+    fn each_scheme_has_its_own_cookie() {
+        let id = "b".repeat(32);
+        let plain = format!("{SESSION_COOKIE}={id}");
+        let secure = format!("{SECURE_SESSION_COOKIE}={id}");
+        assert_eq!(
+            session_from_cookies(SECURE_SESSION_COOKIE, [plain.as_str()].into_iter()),
+            None
+        );
+        assert_eq!(
+            session_from_cookies(SECURE_SESSION_COOKIE, [secure.as_str()].into_iter()),
+            Some(id.clone())
+        );
+        assert_eq!(
+            session_from_cookies(SESSION_COOKIE, [secure.as_str()].into_iter()),
+            None
         );
     }
 }

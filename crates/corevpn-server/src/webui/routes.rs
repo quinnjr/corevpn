@@ -145,9 +145,10 @@ impl ClientsQuery {
                      revoked."
                 }
                 "revoke_queued" => {
-                    "Revocation FAILED: the web UI's other uses of the revoked-clients list \
-                     held it throughout (e.g. a read stalled on its mount): see the server \
-                     log, check the list's mount, and try again. The client is NOT revoked."
+                    "Revocation FAILED: the web UI was busy with its other uses of the \
+                     revoked-clients list throughout (e.g. many issues at once, or a read \
+                     slow on its mount): try again shortly, and see the server log if it \
+                     persists. The client is NOT revoked."
                 }
                 "revoke_bad_lock" => {
                     "Revocation FAILED: the revoked-clients list's lock file is a link, has \
@@ -738,9 +739,9 @@ fn generation_failure(e: &corevpn_config::ConfigError) -> (u16, &'static str) {
     } else if corevpn_config::RevocationList::queued_here(e) {
         (
             503,
-            "The web UI's other uses of the revocation list held it throughout (e.g. a \
-             read stalled on its mount), so nothing is issued: see the server log, check \
-             the list's mount, and try again",
+            "The web UI was busy with its other uses of the revocation list throughout \
+             (e.g. many issues at once, or a read slow on its mount), so nothing is \
+             issued: try again shortly, and see the server log if it persists",
         )
     } else if corevpn_config::RevocationList::kept_changing(e) {
         (

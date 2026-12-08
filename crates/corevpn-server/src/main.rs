@@ -1062,8 +1062,9 @@ fn revoke_failure(e: corevpn_config::ConfigError, path: &Path, user: &str) -> an
         )
     } else if corevpn_config::RevocationList::queued_here(&e) {
         anyhow::anyhow!(
-            "{e}: this process's own uses of {path:?} held it (e.g. a read stalled on its \
-             mount); {user:?} is NOT revoked: check the list's mount, then try again"
+            "{e}: this process was busy with its own uses of {path:?} (e.g. many issues at \
+             once, or a read slow on the list's mount); {user:?} is NOT revoked: try again \
+             shortly, and check the list's mount if it persists"
         )
     } else if corevpn_config::RevocationList::held_by_another(&e) {
         anyhow::anyhow!(

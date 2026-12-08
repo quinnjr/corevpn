@@ -121,10 +121,9 @@ pub async fn require_auth(request: Request<Body>, next: Next) -> Response<Body> 
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok());
 
-    match auth_header {
-        Some(auth) if auth.starts_with("Basic ") => {
+    match auth_header.and_then(basic_credentials) {
+        Some(encoded) => {
             // Decode base64 credentials
-            let encoded = &auth[6..];
             let decoded = match base64::engine::general_purpose::STANDARD.decode(encoded) {
                 Ok(d) => d,
                 Err(_) => return unauthorized_response(None),
@@ -182,6 +181,15 @@ fn unavailable_response() -> Response<Body> {
 }
 
 /// Constant-time string comparison to prevent timing attacks
+/// The encoded credentials of a `Basic` Authorization header, its scheme
+/// matched in any case (RFC 7235: auth schemes are case-insensitive)
+fn basic_credentials(header: &str) -> Option<&str> {
+    let (scheme, encoded) = header.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("basic")
+        .then(|| encoded.trim_start())
+}
+
 fn constant_time_eq(a: &str, b: &str) -> bool {
     use subtle::ConstantTimeEq;
 
@@ -203,6 +211,24 @@ fn newly_told(last: &std::sync::Mutex<Option<&'static str>>, problem: &'static s
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_basic_scheme_is_matched_in_any_case() {
+        for header in [
+            "Basic YWRtaW46eA==",
+            "basic YWRtaW46eA==",
+            "BASIC  YWRtaW46eA==",
+        ] {
+            assert_eq!(
+                super::basic_credentials(header),
+                Some("YWRtaW46eA=="),
+                "{header}"
+            );
+        }
+        assert_eq!(super::basic_credentials("Bearer YWRtaW46eA=="), None);
+        assert_eq!(super::basic_credentials("Basic"), None);
+        assert_eq!(super::basic_credentials("Basicx YWRtaW46eA=="), None);
+    }
+
     #[test]
     fn a_new_reason_for_an_unusable_password_is_logged_again() {
         let last = std::sync::Mutex::new(None);

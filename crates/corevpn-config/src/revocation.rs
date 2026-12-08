@@ -531,9 +531,9 @@ impl RevocationList {
                 let e = std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     QueuedHere(format!(
-                        "{} was never tried: this process's other uses of the list \
-                         held it throughout (e.g. a read of the list stalled on its \
-                         mount); gave up after {:?}",
+                        "{} was never tried: this process was busy with its other \
+                         uses of the list throughout (e.g. many issues at once, or a \
+                         read slow on the list's mount); gave up after {:?}",
                         RevocationList::lock_path_of(path).display(),
                         started.elapsed()
                     )),
@@ -1487,7 +1487,7 @@ mod tests {
             assert!(RevocationList::queued_here(&e), "{e}");
             assert!(!RevocationList::held_by_another(&e), "{e}");
             assert!(!RevocationList::expected_lock_failure(&e), "{e}");
-            assert!(e.to_string().contains("this process's other uses"), "{e}");
+            assert!(e.to_string().contains("busy with its other uses"), "{e}");
             assert!(took < std::time::Duration::from_secs(3), "{took:?}");
         }
         // (no holder met: no window noted)
