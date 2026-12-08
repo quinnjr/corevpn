@@ -479,8 +479,13 @@ impl RevocationList {
             match Self::lock_within(path, std::time::Duration::from_millis(50).min(left)) {
                 Err(e) if Self::held_by_another(&e) && !left.is_zero() => {
                     drop(in_process);
-                    std::thread::sleep(std::time::Duration::from_millis(50).min(left));
+                    // (the try's own time first, so the pause never runs past
+                    // what is left: a short wait is one try and a last one,
+                    // never two pauses' worth, even where sleeps overrun)
                     left = left.saturating_sub(tried.elapsed());
+                    let paused = std::time::Instant::now();
+                    std::thread::sleep(std::time::Duration::from_millis(50).min(left));
+                    left = left.saturating_sub(paused.elapsed());
                 }
                 Err(e) if Self::held_by_another(&e) => {
                     let changing = Self::kept_changing(&e);
