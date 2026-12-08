@@ -596,6 +596,23 @@ async fn run_doctor(
                     issues.push(problem);
                 }
             }
+        } else if let Some(problem) =
+            ca_certificate_problem(&config.ca_cert_path(), &config.ca_key_path())
+        {
+            // (none beside a CA key: one to restore, never a new CA made by
+            // setup, which every client config issued would stop verifying
+            // against)
+            println!("{} {}", CROSS, problem);
+            issues.push(problem);
+        } else if std::fs::symlink_metadata(config.ca_cert_path()).is_ok() {
+            // (a link to nothing, e.g. into a volume not mounted)
+            let problem = format!(
+                "{} is a link to nothing: check what is mounted there, or restore it \
+                 from a backup",
+                config.ca_cert_path().display()
+            );
+            println!("{} {}", CROSS, problem);
+            issues.push(problem);
         } else {
             println!("{} Not found", CROSS);
             issues.push("Run 'corevpn-server setup' to initialize PKI".to_string());
@@ -751,6 +768,15 @@ mod tests {
         config.server.data_dir = dir.path().to_path_buf();
         // (none there: setup advised)
         assert!(setup(&doctor_issues(config.clone())));
+        // (none beside a CA key, or a link to nothing: never setup)
+        std::fs::write(config.ca_key_path(), "k").unwrap();
+        let issues = doctor_issues(config.clone());
+        assert!(!setup(&issues), "{issues:?}");
+        std::fs::remove_file(config.ca_key_path()).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("gone"), config.ca_cert_path()).unwrap();
+        let issues = doctor_issues(config.clone());
+        assert!(!setup(&issues), "{issues:?}");
+        std::fs::remove_file(config.ca_cert_path()).unwrap();
         // (a link that loops: its error said, never setup)
         std::os::unix::fs::symlink(config.ca_cert_path(), config.ca_cert_path()).unwrap();
         let issues = doctor_issues(config.clone());

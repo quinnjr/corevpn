@@ -1993,7 +1993,7 @@ impl ServerConfig {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
         }
         let mut file = options.open(&path)?;
         if !file.metadata()?.is_file() {

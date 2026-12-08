@@ -3397,7 +3397,7 @@ fn readable_regular_file(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NONBLOCK);
+        options.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY);
     }
     options
         .open(path)
@@ -3458,7 +3458,7 @@ pub(crate) fn share_ta_key(ta_key: &Path, service_group: Option<u32>) -> bool {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let file = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY)
         .open(ta_key)
     {
         Ok(file) => file,

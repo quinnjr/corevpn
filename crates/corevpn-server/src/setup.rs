@@ -935,8 +935,9 @@ fn packaged_environment(
     let systemd_masked = units
         .iter()
         .any(|unit| unit.ends_with(".service") && masked(unit));
+    // (a link to nothing, e.g. a stale one in /etc/systemd/system: none)
     let installed = |unit: &&str| {
-        std::fs::symlink_metadata(unit).is_ok()
+        std::fs::metadata(unit).is_ok()
             && !masked(unit)
             && !(systemd_masked && unit.ends_with(".service"))
     };
@@ -2268,8 +2269,11 @@ mod tests {
         let config = etc.join("config.toml");
         let unit = dir.path().join("corevpn-server.service");
         let units = [unit.to_str().unwrap()];
-        // (none installed, e.g. a container: none)
+        // (none installed, e.g. a container, or a link to nothing: none)
         assert_eq!(packaged_environment(&config, None, &etc, &units), None);
+        std::os::unix::fs::symlink(dir.path().join("gone"), &unit).unwrap();
+        assert_eq!(packaged_environment(&config, None, &etc, &units), None);
+        std::fs::remove_file(&unit).unwrap();
         // (masked: none, the packaged unit beside the mask included)
         std::os::unix::fs::symlink("/dev/null", &unit).unwrap();
         assert_eq!(packaged_environment(&config, None, &etc, &units), None);
