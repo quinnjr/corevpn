@@ -847,8 +847,16 @@ fn openrc_service_environment(
             if let Some(e) = web_unclear {
                 return Err(e);
             }
+            // (the web UI's script never reads the server's conf.d: where
+            // its own names another config, the environment file beside
+            // this one alone, never a value no web UI uses)
+            let files = if role == Role::Web {
+                vec![beside(main_runs)]
+            } else {
+                vec![beside(main_runs), server_confd]
+            };
             return Ok(Some(ServiceEnvironment {
-                files: vec![beside(main_runs), server_confd],
+                files,
                 init: Init::OpenRc,
                 settings: Vec::new(),
             }));
@@ -1043,19 +1051,20 @@ pub(crate) fn follow_service_environment(
     config: &mut ServerConfig,
     vars: &[&str],
 ) -> Result<()> {
-    follow_service_environment_warning(config_path, config, vars, &mut |problem| {
+    follow_service_environment_warning(config_path, config, vars, &mut |problem, _| {
         eprintln!("Warning: {problem}");
     })
 }
 
-/// [`follow_service_environment`], with its warning (which service runs
-/// the config being unclear) given to `warn` rather than printed, e.g. for
-/// `doctor` to report with its own findings
+/// [`follow_service_environment`], with its warnings given to `warn`
+/// rather than printed, e.g. for `doctor` to report with its own findings,
+/// each with whether it is only this user's lack of access to a file
+/// (which root, or the services' user, would read)
 pub(crate) fn follow_service_environment_warning(
     config_path: &Path,
     config: &mut ServerConfig,
     vars: &[&str],
-    warn: &mut dyn FnMut(&str),
+    warn: &mut dyn FnMut(&str, bool),
 ) -> Result<()> {
     let own = ServerConfig::load_as_written(config_path)
         .with_context(|| format!("Failed to load config from {:?}", config_path))?;
@@ -1066,7 +1075,7 @@ pub(crate) fn follow_service_environment_warning(
     let problem = [&server, &web]
         .into_iter()
         .find_map(|r| r.as_ref().err())
-        .map(environment_problem);
+        .map(|e| (environment_problem(e), access_problem(e)));
     let (server, web) = (server.ok().flatten(), web.ok().flatten());
     // (none running it here: as setup takes it, see packaged_environment)
     let server = match (&server, &web, &problem) {
@@ -1078,8 +1087,8 @@ pub(crate) fn follow_service_environment_warning(
         ),
         _ => server,
     };
-    if let Some(problem) = &problem {
-        warn(problem);
+    if let Some((problem, access)) = &problem {
+        warn(problem, *access);
     }
     follow_service_environment_vars_with(
         config,
@@ -1123,6 +1132,45 @@ fn guarded_value(
 /// What `e`, an error telling which service runs a config, means to the
 /// user, with what to do about it by its kind: a file setup cannot read as
 /// the services do, or one this user cannot read
+/// Whether `e`, a reading problem, is only this user's lack of access (see
+/// [`environment_problem`])
+fn access_problem(e: &anyhow::Error) -> bool {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<std::io::Error>())
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Whether a web UI here runs `config_path`: under systemd a loaded
+/// corevpn-web.service for the main config, under OpenRC the corevpn-web
+/// whose conf.d names it
+pub(crate) fn web_ui_runs(config_path: &Path) -> bool {
+    let config_path = match std::env::current_dir() {
+        Ok(cwd) => absolute_from(config_path, &cwd),
+        Err(_) => config_path.to_path_buf(),
+    };
+    let etc = Path::new("/etc/corevpn");
+    if Path::new("/run/systemd/system").is_dir() {
+        return systemd_unit_of(&config_path, etc, Role::Web)
+            .filter(|unit| unit == "corevpn-web.service")
+            .and_then(|unit| systemd_unit_environment(&unit))
+            .is_some();
+    }
+    if Path::new("/run/openrc").is_dir() && Path::new("/etc/init.d/corevpn-web").exists() {
+        let confd = Path::new("/etc/conf.d");
+        return openrc_service_environment(
+            &config_path,
+            Role::Web,
+            etc,
+            confd,
+            Path::new("/etc/init.d"),
+        )
+        .ok()
+        .flatten()
+        .is_some_and(|env| env.files.iter().any(|f| f == &confd.join("corevpn-web")));
+    }
+    false
+}
+
 fn environment_problem(e: &anyhow::Error) -> String {
     let kind = e
         .chain()
@@ -1204,7 +1252,7 @@ fn follow_service_environment_with(
         services,
         env,
         &["COREVPN_CA_KEY", "COREVPN_REVOCATION_LIST"],
-        &mut |problem| eprintln!("Warning: {problem}"),
+        &mut |problem, _| eprintln!("Warning: {problem}"),
     )
 }
 
@@ -1217,7 +1265,7 @@ fn follow_service_environment_vars_with(
     services: &dyn Fn(&str) -> Result<ServiceValue>,
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
     vars: &[&str],
-    warn: &mut dyn FnMut(&str),
+    warn: &mut dyn FnMut(&str, bool),
 ) -> Result<()> {
     use corevpn_config::server::joined;
     let is_key = |var: &str| var == "COREVPN_CA_KEY";
@@ -1252,12 +1300,16 @@ fn follow_service_environment_vars_with(
             ServiceValue::Unknown => continue,
             ServiceValue::Unreadable { file } => {
                 if shell.is_none() {
-                    warn(&format!(
-                        "cannot read {}, which may set {var} for the services: using {} \
-                         (run this as root, or set {var} to the place the services use)",
-                        file.display(),
-                        place(config, var).display()
-                    ));
+                    warn(
+                        &format!(
+                            "cannot read {}, which may set {var} for the services: using \
+                             {} (run this as root, or set {var} to the place the services \
+                             use)",
+                            file.display(),
+                            place(config, var).display()
+                        ),
+                        true,
+                    );
                 }
                 continue;
             }
@@ -2580,7 +2632,7 @@ mod tests {
             &unclear_key,
             &key_elsewhere,
             &["COREVPN_REVOCATION_LIST"],
-            &mut |_| {},
+            &mut |_, _| {},
         )
         .unwrap();
         // (a file the services' value may come from, unreadable here:
@@ -2596,12 +2648,12 @@ mod tests {
             },
             &|_: &str| None,
             &["COREVPN_REVOCATION_LIST"],
-            &mut |problem| said.push(problem.to_string()),
+            &mut |problem, access| said.push((problem.to_string(), access)),
         )
         .unwrap();
         assert!(
             said.iter()
-                .any(|s| s.contains("cannot read /etc/corevpn/environment")),
+                .any(|(s, access)| *access && s.contains("cannot read /etc/corevpn/environment")),
             "{said:?}"
         );
         assert!(
@@ -3051,6 +3103,20 @@ mod tests {
                 .map(|e| e.files),
             Some(vec![etc.join("environment"), confd.join("corevpn-web")])
         );
+        // (the web UI's conf.d naming another config: never the server's
+        // conf.d, which its script never reads)
+        std::fs::write(
+            confd.join("corevpn-web"),
+            "COREVPN_CONFIG=/elsewhere/web.toml\n",
+        )
+        .unwrap();
+        assert_eq!(
+            openrc_service_environment(&cm.join("config.toml"), Role::Web, &etc, &confd, &initd)
+                .unwrap()
+                .map(|e| e.files),
+            Some(vec![etc.join("environment")])
+        );
+        std::fs::remove_file(confd.join("corevpn-web")).unwrap();
         // (an instance's, either role: its environment file alone)
         assert_eq!(
             openrc_service_environment(
@@ -3150,6 +3216,13 @@ mod tests {
             environment_problem(&err).contains("plain `NAME=value` lines"),
             "{err:#}"
         );
+        // (a file read otherwise than the services read it: never taken
+        // for only this user's lack of access)
+        assert!(!access_problem(&err));
+        let denied =
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                .context("cannot read it");
+        assert!(access_problem(&denied));
         assert_eq!(files(&site2), Some(vec![etc.join("site2/environment")]));
     }
 

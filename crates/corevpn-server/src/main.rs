@@ -216,22 +216,28 @@ async fn main() -> Result<()> {
                 if setup::check_data_dir_is_clear(server_config).is_ok() {
                     // (its warning said with doctor's own findings, never
                     // above them)
-                    let mut warning = None;
+                    // (an issue where `client` would refuse, e.g. a value
+                    // read otherwise than the services read it; a note
+                    // where only this user cannot read a file)
+                    let mut warning: Option<(String, bool)> = None;
                     let followed = setup::follow_service_environment_warning(
                         &config,
                         server_config,
                         &["COREVPN_CA_KEY"],
-                        &mut |problem| warning = Some(problem.to_string()),
+                        &mut |problem, access| warning = Some((problem.to_string(), access)),
                     );
                     environment_problem = match (warning, followed) {
-                        (Some(warning), Err(e)) => Some(format!("{warning} ({e:#})")),
-                        (None, Err(e)) => Some(format!("{e:#}")),
-                        (Some(warning), Ok(())) => Some(warning),
+                        (Some((warning, access)), Err(e)) => {
+                            Some((format!("{warning} ({e:#})"), !access))
+                        }
+                        (None, Err(e)) => Some((format!("{e:#}"), true)),
+                        (Some((warning, _)), Ok(())) => Some((warning, false)),
                         (None, Ok(())) => None,
                     };
                 }
             }
-            let issues = run_doctor(&config, config_result, environment_problem).await?;
+            let web_here = setup::web_ui_runs(&config);
+            let issues = run_doctor(&config, config_result, environment_problem, web_here).await?;
             // (a failing exit, for scripts and monitoring that run it; notes,
             // e.g. what this user cannot read, never fail it)
             if !issues.is_empty() {
@@ -570,7 +576,8 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
 async fn run_doctor(
     _config_path: &std::path::Path,
     config_result: Result<ServerConfig, corevpn_config::ConfigError>,
-    environment_problem: Option<String>,
+    environment_problem: Option<(String, bool)>,
+    web_here: bool,
 ) -> Result<Vec<String>> {
     use console::{Emoji, style};
 
@@ -590,9 +597,14 @@ async fn run_doctor(
     // the config's own places checked)
     // (the CA key's place then unconfirmed: one missing there is a note)
     let key_place_unsure = environment_problem.is_some();
-    if let Some(problem) = environment_problem {
-        println!("{} {problem}", WARN);
-        notes.push(problem);
+    if let Some((problem, issue)) = environment_problem {
+        if issue {
+            println!("{} {problem}", CROSS);
+            issues.push(problem);
+        } else {
+            println!("{} {problem}", WARN);
+            notes.push(problem);
+        }
     }
 
     // Check config file
@@ -736,7 +748,32 @@ async fn run_doctor(
                 WARN,
                 config.ca_key_path().display()
             ),
-            Ok(_) => println!("{} Found", CHECK),
+            // (as issuing loads it: one that is not the certificate's, e.g.
+            // restored from another backup, is an issue)
+            Ok(_) => {
+                match corevpn_config::generator::read_regular_file(&config.ca_cert_path(), 1 << 20)
+                    .ok()
+                    .zip(
+                        corevpn_config::generator::read_secret_file(&config.ca_key_path(), 1 << 20)
+                            .ok(),
+                    ) {
+                    Some((cert, key)) => {
+                        match corevpn_crypto::CertificateAuthority::from_pem(&cert, &key) {
+                            Ok(_) => println!("{} Found, and the CA certificate's", CHECK),
+                            Err(e) => {
+                                let problem = format!(
+                                    "The CA key {} cannot issue with the CA certificate: {e}",
+                                    config.ca_key_path().display()
+                                );
+                                println!("{} {}", CROSS, problem);
+                                issues.push(problem);
+                            }
+                        }
+                    }
+                    // (either unreadable here: said by its own check)
+                    None => println!("{} Found", CHECK),
+                }
+            }
             // (the web UI's alone, which a server's container or pod never
             // holds, and may be kept elsewhere: a note, never a failure;
             // a missing CA certificate, which the server needs, is the
@@ -754,8 +791,15 @@ async fn run_doctor(
                         missing_ca_key(&config.ca_key_path(), &config.ca_cert_path())
                     )
                 };
-                println!("{} {}", WARN, problem);
-                notes.push(problem);
+                // (where a web UI here runs this config, and the key's place
+                // is known, issuing is broken: an issue)
+                if web_here && !key_place_unsure {
+                    println!("{} {}", CROSS, problem);
+                    issues.push(problem);
+                } else {
+                    println!("{} {}", WARN, problem);
+                    notes.push(problem);
+                }
             }
             // (the web UI's alone to read: a note for any other user)
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -919,6 +963,7 @@ mod tests {
                 std::path::Path::new("x"),
                 Ok(config),
                 None,
+                false,
             ));
             let _ = done.send(());
         });
@@ -940,6 +985,7 @@ mod tests {
                 std::path::Path::new("x"),
                 Ok(config),
                 None,
+                false,
             ))
             .unwrap()
     }
@@ -984,7 +1030,8 @@ mod tests {
             .block_on(super::run_doctor(
                 std::path::Path::new("x"),
                 Ok(config),
-                Some("unclear".to_string()),
+                Some(("unclear".to_string(), false)),
+                false,
             ))
             .unwrap();
         assert!(
@@ -993,6 +1040,81 @@ mod tests {
         );
         assert!(
             !issues.iter().any(|i| i.contains("corevpn-server setup")),
+            "{issues:?}"
+        );
+    }
+
+    fn doctor_with(
+        config: corevpn_config::ServerConfig,
+        environment_problem: Option<(String, bool)>,
+        web_here: bool,
+    ) -> Vec<String> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(super::run_doctor(
+                std::path::Path::new("x"),
+                Ok(config),
+                environment_problem,
+                web_here,
+            ))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_missing_ca_key_where_the_web_ui_runs_is_an_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = corevpn_config::ServerConfig::default_config("");
+        config.server.data_dir = dir.path().to_path_buf();
+        let ca = corevpn_crypto::CertificateAuthority::new("CA", "Org", 30).unwrap();
+        std::fs::write(config.ca_cert_path(), ca.certificate_pem()).unwrap();
+        let issues = doctor_with(config.clone(), None, true);
+        assert!(issues.iter().any(|i| i.contains("No CA key")), "{issues:?}");
+        // (its place unclear: a note even there)
+        let issues = doctor_with(config, Some(("unclear".to_string(), false)), true);
+        assert!(
+            !issues.iter().any(|i| i.contains("No CA key")),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn an_environment_client_would_refuse_is_an_issue_unreadable_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = corevpn_config::ServerConfig::default_config("");
+        config.server.data_dir = dir.path().to_path_buf();
+        let refused = doctor_with(
+            config.clone(),
+            Some(("refused here".to_string(), true)),
+            false,
+        );
+        assert!(refused.iter().any(|i| i == "refused here"), "{refused:?}");
+        let unreadable = doctor_with(config, Some(("unreadable".to_string(), false)), false);
+        assert!(
+            !unreadable.iter().any(|i| i == "unreadable"),
+            "{unreadable:?}"
+        );
+    }
+
+    #[test]
+    fn a_ca_key_that_is_not_the_certificates_is_an_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = corevpn_config::ServerConfig::default_config("");
+        config.server.data_dir = dir.path().to_path_buf();
+        let ca = corevpn_crypto::CertificateAuthority::new("CA", "Org", 30).unwrap();
+        let other = corevpn_crypto::CertificateAuthority::new("Other", "Org", 30).unwrap();
+        std::fs::write(config.ca_cert_path(), ca.certificate_pem()).unwrap();
+        std::fs::write(config.ca_key_path(), ca.private_key_pem()).unwrap();
+        let issues = doctor_with(config.clone(), None, true);
+        assert!(
+            !issues.iter().any(|i| i.contains("cannot issue")),
+            "{issues:?}"
+        );
+        std::fs::write(config.ca_key_path(), other.private_key_pem()).unwrap();
+        let issues = doctor_with(config, None, true);
+        assert!(
+            issues.iter().any(|i| i.contains("cannot issue")),
             "{issues:?}"
         );
     }
