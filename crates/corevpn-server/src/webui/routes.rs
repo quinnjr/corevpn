@@ -121,9 +121,9 @@ impl ClientsQuery {
                 }
                 "revoke_denied" => {
                     "Revocation FAILED: the web UI's user cannot open the revoked-clients \
-                     list's lock file, or make it (e.g. a lock an older install left \
-                     another user's): see the server log for its path, then give it to \
-                     the web UI's user or remove it. The client is NOT revoked."
+                     list's lock file (e.g. one an older install left another user's): see \
+                     the server log for its path, then give it to the web UI's user or \
+                     remove it. The client is NOT revoked."
                 }
                 "revoke_changing" => {
                     "Revocation FAILED: the revoked-clients list's lock file kept being \

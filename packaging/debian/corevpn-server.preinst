@@ -1,6 +1,25 @@
 #!/bin/sh
 set -e
 
+# note_stopped NOW SINCE: "recorded", then each CoreVPN unit gone inactive
+# in the SINCE seconds before NOW, one per line
+note_stopped() {
+    echo recorded
+    for unit in corevpn-server.service corevpn-web.service; do
+        if systemctl is-active --quiet "${unit}" 2>/dev/null; then
+            continue
+        fi
+        when="$(TZ=UTC systemctl show -p InactiveEnterTimestamp --value "${unit}" 2>/dev/null)"
+        if [ -z "${when}" ]; then
+            continue
+        fi
+        at="$(TZ=UTC date -d "${when}" +%s 2>/dev/null)" || continue
+        if [ "$(($1 - at))" -ge 0 ] && [ "$(($1 - at))" -le "$2" ]; then
+            echo "${unit}"
+        fi
+    done
+}
+
 case "$1" in
     upgrade)
         # An older package's prerm (run just before this, by this dpkg)
@@ -11,8 +30,8 @@ case "$1" in
             && grep -q 'remove|upgrade|deconfigure' /var/lib/dpkg/info/corevpn-server.prerm 2>/dev/null; then
             now="$(date +%s)"
             # (since this dpkg, our parent, started; where that cannot be
-            # read, the last ten minutes)
-            since=600
+            # read, none is noted, and postinst starts the enabled ones)
+            since=""
             if [ "$(ps -o comm= -p "${PPID}" 2>/dev/null)" = dpkg ]; then
                 ran="$(ps -o etimes= -p "${PPID}" 2>/dev/null | tr -d ' ')"
                 case "${ran}" in
@@ -20,22 +39,11 @@ case "$1" in
                     *) since="$((ran + 1))" ;;
                 esac
             fi
-            {
-                echo recorded
-                for unit in corevpn-server.service corevpn-web.service; do
-                    if systemctl is-active --quiet "${unit}" 2>/dev/null; then
-                        continue
-                    fi
-                    when="$(TZ=UTC systemctl show -p InactiveEnterTimestamp --value "${unit}" 2>/dev/null)"
-                    if [ -z "${when}" ]; then
-                        continue
-                    fi
-                    at="$(TZ=UTC date -d "${when}" +%s 2>/dev/null)" || continue
-                    if [ "$((now - at))" -ge 0 ] && [ "$((now - at))" -le "${since}" ]; then
-                        echo "${unit}"
-                    fi
-                done
-            } > /run/corevpn-stopped-for-upgrade
+            if [ -z "${since}" ]; then
+                : > /run/corevpn-stopped-for-upgrade
+            else
+                note_stopped "${now}" "${since}" > /run/corevpn-stopped-for-upgrade
+            fi
         fi
         ;;
 

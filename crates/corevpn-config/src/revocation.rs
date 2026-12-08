@@ -127,24 +127,22 @@ impl RevocationList {
     }
 
     /// Whether `e`, a lock not taken, is one this user was denied opening
-    /// or making the lock file (never another refusal of the same kind,
-    /// e.g. the list itself unreadable, or root's in a shared directory)
+    /// the lock file there (never another refusal of the same kind, e.g.
+    /// the list itself unreadable, its directory unwritable, or root's in a
+    /// shared directory)
     pub fn lock_denied(e: &ConfigError) -> bool {
         matches!(e, ConfigError::IoError(io)
             if io.get_ref().is_some_and(|inner| inner.is::<LockDenied>()))
     }
 
-    /// `e`, from opening or making the lock file at `lock_path`: one this
+    /// `e`, from opening the lock file there at `lock_path`: one this
     /// user was denied told by its type (see [`lock_denied`](Self::lock_denied)),
     /// its kind kept
     fn lock_open_error(lock_path: &Path, e: std::io::Error) -> ConfigError {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             ConfigError::IoError(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                LockDenied(format!(
-                    "{} cannot be opened or made: {e}",
-                    lock_path.display()
-                )),
+                LockDenied(format!("{} cannot be opened: {e}", lock_path.display())),
             ))
         } else {
             e.into()
@@ -521,7 +519,8 @@ impl RevocationList {
                     Err(e) => return Err(Self::lock_open_error(&lock_path, e)),
                 }
             }
-            Err(e) => return Err(Self::lock_open_error(&lock_path, e)),
+            // (none there to make: the directory's, never a lock file's)
+            Err(e) => return Err(e.into()),
         };
         if !lock.metadata()?.file_type().is_file() {
             return Err(ConfigError::ValidationError(format!(
@@ -795,7 +794,7 @@ fn is_quota(code: i32) -> bool {
 /// locked (contention, e.g. a stale lock cleared), never a holder
 const KEPT_CHANGING: &str = "kept changing";
 
-/// A lock file this user was denied opening or making (see
+/// A lock file there that this user was denied opening (see
 /// [`RevocationList::lock_denied`])
 #[derive(Debug)]
 pub struct LockDenied(pub String);
@@ -1186,6 +1185,32 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains(&path)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_denied_lock_is_one_there_never_a_directory_unwritable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        // (a lock file there, not this user's to open)
+        std::fs::write(path.with_extension("json.lock"), b"").unwrap();
+        std::fs::set_permissions(
+            path.with_extension("json.lock"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        let e = RevocationList::update(&path, |list| list.revoke("alice")).unwrap_err();
+        assert!(RevocationList::lock_denied(&e), "{e}");
+        // (none there, the directory unwritable: never told as a lock file)
+        std::fs::remove_file(path.with_extension("json.lock")).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let e = RevocationList::update(&path, |list| list.revoke("alice")).unwrap_err();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!RevocationList::lock_denied(&e), "{e}");
     }
 
     #[test]
