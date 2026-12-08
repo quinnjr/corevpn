@@ -575,7 +575,10 @@ pub fn format_static_key(key: &[u8; 256]) -> String {
 /// blanks and line breaks between them skipped, as OpenVPN skips them)
 /// between the BEGIN and END lines. Text before BEGIN and after END
 /// is ignored, as OpenVPN ignores it: only the parsed bytes are returned,
-/// so nothing else in the file can reach a client config.
+/// so nothing else in the file can reach a client config. A file with no
+/// BEGIN line at all, as older versions read it (e.g. a key pasted into a
+/// Secret without its armor), is the 512 digits alone, comment (`#`) and
+/// marker (`-`) lines skipped, and nothing else.
 pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
     const BEGIN: &str = "-----BEGIN OpenVPN Static key V1-----";
     const END: &str = "-----END OpenVPN Static key V1-----";
@@ -586,7 +589,8 @@ pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
     // lines or blanks, so digits are counted, not bytes per line)
     let mut digits = 0usize;
     // 0: before BEGIN, 1: inside, 2: after END
-    let mut state = 0;
+    let armored = pem.lines().any(|l| l.trim() == BEGIN);
+    let mut state = if armored { 0 } else { 1 };
 
     for line in pem.lines() {
         let line = line.trim();
@@ -599,13 +603,14 @@ pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
                 }
             }
             _ => {
-                if line == END {
+                if armored && line == END {
                     state = 2;
                     continue;
                 }
                 // (a comment line inside the block, as older versions read
-                // it: skipped, so a key that loaded before still does)
-                if line.starts_with('#') {
+                // it: skipped, so a key that loaded before still does; and,
+                // with no armor, a marker line, as they skipped it too)
+                if line.starts_with('#') || (!armored && line.starts_with('-')) {
                     continue;
                 }
                 // (hex digits, with ASCII blanks between them skipped, as
@@ -637,7 +642,7 @@ pub fn parse_static_key(pem: &str) -> Result<[u8; 256]> {
     if state == 0 {
         return Err(invalid("no BEGIN line"));
     }
-    if state != 2 {
+    if armored && state != 2 {
         return Err(invalid("no END line"));
     }
     if digits != 512 {
@@ -1518,7 +1523,20 @@ mod tests {
             .filter(|l| !l.starts_with('-'))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(parse_static_key(&hex).is_err(), "no markers");
+        // (no armor at all, as older versions read it: the digits alone)
+        assert_eq!(
+            parse_static_key(&hex).unwrap(),
+            parse_static_key(&text).unwrap(),
+            "no markers"
+        );
+        assert!(
+            parse_static_key(&format!("{hex}\na note")).is_err(),
+            "bare, and more"
+        );
+        assert!(
+            parse_static_key(&hex[..hex.len() - 2]).is_err(),
+            "bare, too short"
+        );
         // (text around the block is ignored, as OpenVPN ignores it: only
         // the parsed bytes are used)
         let noted = format!("a note\n{text}deadbeef\n");
@@ -1527,7 +1545,8 @@ mod tests {
             parse_static_key(&text).unwrap(),
             "text around the block"
         );
-        assert!(parse_static_key("a note\n").is_err(), "no BEGIN");
+        assert!(parse_static_key("a note\n").is_err(), "no key at all");
+        assert!(parse_static_key("").is_err(), "nothing");
         // (a comment line inside the block: skipped, as before)
         let inner = text.replacen(
             "-----BEGIN OpenVPN Static key V1-----\n",
