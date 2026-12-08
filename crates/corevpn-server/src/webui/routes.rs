@@ -1041,7 +1041,9 @@ mod tests {
                 .await
                 .unwrap();
             let body = String::from_utf8_lossy(&body);
-            assert!(body.contains("Admin password is not set"), "{body}");
+            // (the reason in the log, never told to the client)
+            assert_eq!(body, super::super::auth::SIGN_IN_UNAVAILABLE);
+            assert!(!body.contains("Admin password"), "{body}");
         }
     }
 

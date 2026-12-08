@@ -88,6 +88,14 @@ fi
 echo "Removing binaries..."
 rm -f "${PREFIX}/bin/corevpn-server"
 rm -f "${PREFIX}/bin/corevpn-cli"
+# (the upgrade helper's marks in /run, a held server's runtime mask
+# undone first: a reinstall before a reboot must never act on these)
+if [[ -x "${PREFIX}/lib/corevpn/isolate-ca-key" ]]; then
+    "${PREFIX}/lib/corevpn/isolate-ca-key" --unmask-held || true
+fi
+rm -f /run/corevpn-hold-servers /run/corevpn-hold-servers.tmp \
+    /run/corevpn-hold-servers.masked /run/corevpn-env-refused /run/corevpn-web-paused \
+    /run/corevpn-restart-mark /run/corevpn-stopped-for-upgrade /run/corevpn-old-*
 rm -rf "${PREFIX}/lib/corevpn"
 
 # Remove systemd units

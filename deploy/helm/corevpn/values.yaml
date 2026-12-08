@@ -211,7 +211,10 @@ pki:
 
 # Secrets
 secrets:
-  # -- Admin password for web UI
+  # -- Admin password for web UI. Unset: a random one, kept across
+  # `helm upgrade` (read back from the cluster). Set it, or existingSecret,
+  # where the chart is rendered without a cluster (`helm template`,
+  # --dry-run, Argo CD), which would otherwise make a new one each render
   adminPassword: ""
   # -- Existing secret name for admin password
   existingSecret: ""

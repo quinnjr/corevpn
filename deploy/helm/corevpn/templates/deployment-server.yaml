@@ -17,7 +17,9 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        # (the PKI alone: the server never reads the admin password, so a new
+        # one never restarts it, dropping every VPN session)
+        checksum/pki: {{ include (print $.Template.BasePath "/secret-pki.yaml") . | sha256sum }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

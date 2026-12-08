@@ -26,6 +26,14 @@ case "$1" in
                 done
             fi
         fi
+        if [ "$1" = remove ]; then
+            # (the upgrade helper's marks in /run, a held server's runtime mask
+            # undone first: a reinstall before a reboot must never act on these)
+            /usr/lib/corevpn/isolate-ca-key --unmask-held || true
+            rm -f /run/corevpn-hold-servers /run/corevpn-hold-servers.tmp \
+                /run/corevpn-hold-servers.masked /run/corevpn-env-refused /run/corevpn-web-paused \
+                /run/corevpn-restart-mark /run/corevpn-stopped-for-upgrade /run/corevpn-old-*
+        fi
         ;;
 
     upgrade|failed-upgrade)

@@ -78,6 +78,9 @@ fn problem_of(value: Result<String, std::env::VarError>) -> Option<&'static str>
 }
 
 /// What a request is told when the admin password cannot be used, given why
+/// What a client is told when the admin password cannot be used
+pub(crate) const SIGN_IN_UNAVAILABLE: &str = "Sign-in is not available: see the web UI's log.";
+
 fn refusal(problem: &str) -> String {
     format!("Admin password {problem}: set {ADMIN_PASSWORD_ENV} to a random password.")
 }
@@ -97,8 +100,11 @@ pub async fn require_auth(request: Request<Body>, next: Next) -> Response<Body> 
     let expected_password = match (get_admin_password(), auth_problem()) {
         (Some(p), None) => p,
         (_, problem) => {
+            // (why, in the log only: a client, signed in or not, is never
+            // told how the password is misconfigured)
             let problem = problem.unwrap_or("is not set");
-            return unauthorized_response(Some(&refusal(problem)));
+            tracing::warn!("{}", refusal(problem));
+            return unauthorized_response(Some(SIGN_IN_UNAVAILABLE));
         }
     };
 

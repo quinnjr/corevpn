@@ -194,6 +194,14 @@ if [ $1 -eq 0 ] && [ -d /run/systemd/system ]; then
         systemctl disable "${unit}" >/dev/null 2>&1 || :
     done
 fi
+if [ $1 -eq 0 ]; then
+    # (the upgrade helper's marks in /run, a held server's runtime mask
+    # undone first: a reinstall before a reboot must never act on these)
+    %{_prefix}/lib/corevpn/isolate-ca-key --unmask-held || :
+    rm -f /run/corevpn-hold-servers /run/corevpn-hold-servers.tmp \
+        /run/corevpn-hold-servers.masked /run/corevpn-env-refused /run/corevpn-web-paused \
+        /run/corevpn-restart-mark /run/corevpn-stopped-for-upgrade /run/corevpn-old-*
+fi
 
 %posttrans server
 %{_prefix}/lib/corevpn/isolate-ca-key --unmask-held || true

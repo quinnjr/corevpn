@@ -3,7 +3,7 @@
 # Configuration file path
 #COREVPN_CONFIG="/etc/corevpn/config.toml"
 
-# User and group to run as
+# User to run as, by name (group: corevpn)
 #COREVPN_USER="corevpn"
 
 # Enable ghost mode (no connection logging)

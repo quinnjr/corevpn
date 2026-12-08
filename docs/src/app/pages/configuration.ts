@@ -199,7 +199,7 @@ export class ConfigurationComponent implements OnInit {
     { name: 'COREVPN_ADMIN_PASSWORD', config: '-', description: 'The web UI admin password (user admin): the web UI refuses to start without it' },
     { name: 'COREVPN_CA_KEY', config: 'security.ca_key', description: 'Path to the CA private key (overrides the config)' },
     { name: 'COREVPN_REVOCATION_LIST', config: 'security.revocation_list', description: 'Path to the revoked clients list (overrides the config)' },
-    { name: 'COREVPN_USER, COREVPN_GROUP', config: '-', description: 'Numeric uid and gid the server drops privileges to (default: the data directory\'s owner, else nobody)' },
+    { name: 'COREVPN_USER, COREVPN_GROUP', config: '-', description: 'For corevpn-server started as root (e.g. in a container): the numeric uid and gid it drops privileges to (default: the data directory\'s owner, else nobody). Under OpenRC, COREVPN_USER in /etc/conf.d/corevpn-server is instead the user name the init script runs it as (group: corevpn)' },
     { name: 'COREVPN_GHOST_MODE', config: '-', description: 'OpenRC settings only: "yes" makes the init script start the server with --ghost' },
   ];
 
