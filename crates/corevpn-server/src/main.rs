@@ -328,12 +328,28 @@ fn ca_certificate_problem(path: &std::path::Path, key: &std::path::Path) -> Opti
         }
     };
     let e = corevpn_crypto::cert::check_ca_certificate(&text).err()?;
-    Some(format!(
+    Some(ca_certificate_advice(path, &e))
+}
+
+/// What a CA certificate `check_ca_certificate` refused with `e` means
+/// for issuing, with what to do about it
+fn ca_certificate_advice(path: &std::path::Path, e: &corevpn_crypto::CryptoError) -> String {
+    // (one not valid yet, its last check, is otherwise fine: most likely
+    // this host's clock is behind, never a reason for a new CA)
+    if corevpn_crypto::cert::is_not_yet_valid(e) {
+        return format!(
+            "Cannot issue client configs from the CA certificate {}: {e}. Check this \
+             host's clock (it may be behind the one that made the CA); every request to \
+             issue one fails until the certificate's start has passed",
+            path.display()
+        );
+    }
+    format!(
         "Cannot issue client configs from the CA certificate {}: {e}. Every request to \
          issue one fails until it is a current, self-signed root CA's: run setup to make \
          a new CA (client configs issued before must then be reissued)",
         path.display()
-    ))
+    )
 }
 
 /// Warnings for one-off commands (e.g. a revocation whose directory could
@@ -770,12 +786,25 @@ async fn run_doctor(
             // the key read and parsed as `client` reads it to issue)
             Ok(_) if !ca_cert_usable => println!("{} Found", CHECK),
             Ok(_) => {
+                // (one that opens but cannot be read as issuing reads it,
+                // e.g. not text or too large, an issue, never "found")
+                let key =
+                    corevpn_config::generator::read_secret_file(&config.ca_key_path(), 1 << 20)
+                        .map_err(|e| {
+                            let problem = format!(
+                                "Cannot read the CA key {}: {e}. Client configs cannot be issued \
+                             until it is a PEM private key",
+                                config.ca_key_path().display()
+                            );
+                            println!("{} {}", CROSS, problem);
+                            issues.push(problem);
+                        })
+                        .ok();
+                let key_read = key.is_some();
                 match corevpn_config::generator::read_regular_file(&config.ca_cert_path(), 1 << 20)
                     .ok()
-                    .zip(
-                        corevpn_config::generator::read_secret_file(&config.ca_key_path(), 1 << 20)
-                            .ok(),
-                    ) {
+                    .zip(key)
+                {
                     Some((cert, key)) => {
                         match corevpn_crypto::CertificateAuthority::from_pem(&cert, &key) {
                             Ok(_) => println!("{} Found, and the CA certificate's", CHECK),
@@ -789,7 +818,9 @@ async fn run_doctor(
                             }
                         }
                     }
-                    // (either unreadable here: said by its own check)
+                    // (the key unreadable: said above)
+                    None if !key_read => {}
+                    // (the certificate unreadable: said by its own check)
                     None => println!("{} Found", CHECK),
                 }
             }
@@ -1114,6 +1145,37 @@ mod tests {
             !unreadable.iter().any(|i| i == "unreadable"),
             "{unreadable:?}"
         );
+    }
+
+    #[test]
+    fn a_ca_key_that_opens_but_is_no_text_is_an_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = corevpn_config::ServerConfig::default_config("");
+        config.server.data_dir = dir.path().to_path_buf();
+        let ca = corevpn_crypto::CertificateAuthority::new("CA", "Org", 30).unwrap();
+        std::fs::write(config.ca_cert_path(), ca.certificate_pem()).unwrap();
+        std::fs::write(config.ca_key_path(), [0x30u8, 0x82, 0xff, 0xfe]).unwrap();
+        let issues = doctor_with(config, None, true);
+        assert!(
+            issues.iter().any(|i| i.contains("Cannot read the CA key")),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn a_ca_certificate_not_valid_yet_is_never_a_reason_for_a_new_ca() {
+        let path = std::path::Path::new("/var/lib/corevpn/ca.crt");
+        let said = super::ca_certificate_advice(
+            path,
+            &corevpn_crypto::CryptoError::CertificateError("Certificate not yet valid".into()),
+        );
+        assert!(!said.contains("run setup"), "{said}");
+        assert!(said.contains("clock"), "{said}");
+        let said = super::ca_certificate_advice(
+            path,
+            &corevpn_crypto::CryptoError::CertificateError("Certificate expired".into()),
+        );
+        assert!(said.contains("run setup"), "{said}");
     }
 
     #[test]

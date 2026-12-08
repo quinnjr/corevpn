@@ -440,9 +440,7 @@ impl Certificate {
         let not_after_time = SystemTime::UNIX_EPOCH + Duration::from_secs(not_after_secs);
 
         if now < not_before_time {
-            return Err(CryptoError::CertificateError(
-                "Certificate not yet valid".to_string(),
-            ));
+            return Err(CryptoError::CertificateError(NOT_YET_VALID.to_string()));
         }
 
         if now > not_after_time {
@@ -712,6 +710,15 @@ pub fn check_ca_certificate(cert_pem: &str) -> Result<()> {
         ca_pem: String::new(),
     }
     .validate_expiration()
+}
+
+const NOT_YET_VALID: &str = "Certificate not yet valid";
+
+/// Whether `e` says a certificate starts later than now: from
+/// [`check_ca_certificate`], one otherwise fine to issue from, which a
+/// clock behind the one that made it gives (never a reason for a new CA)
+pub fn is_not_yet_valid(e: &CryptoError) -> bool {
+    matches!(e, CryptoError::CertificateError(m) if m == NOT_YET_VALID)
 }
 
 /// Whether `cert`'s authority key identifier names another issuer than
@@ -1561,5 +1568,24 @@ mod tests {
         let formatted = format_static_key(&key);
         let parsed = parse_static_key(&formatted).unwrap();
         assert_eq!(key, parsed);
+    }
+
+    #[test]
+    fn a_ca_certificate_starting_later_is_said_not_yet_valid() {
+        let key_pair = KeyPair::generate_for(ISSUANCE_ALGORITHM).unwrap();
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let now = SystemTime::now();
+        params.not_before = (now + days(1)).into();
+        params.not_after = (now + days(30)).into();
+        let pem = params.self_signed(&key_pair).unwrap().pem();
+        let e = check_ca_certificate(&pem).unwrap_err();
+        assert!(is_not_yet_valid(&e), "{e}");
+        let ca = CertificateAuthority::new("CA", "Org", 30).unwrap();
+        assert!(!is_not_yet_valid(&CryptoError::CertificateError(
+            "Certificate expired".into()
+        )));
+        assert!(check_ca_certificate(ca.certificate_pem()).is_ok());
     }
 }
