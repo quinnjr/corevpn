@@ -66,11 +66,22 @@ impl RevocationList {
     /// If the lock cannot be taken (e.g. the list is on a read-only mount,
     /// as in a Kubernetes server pod), the list is read without it. That is
     /// safe: a revocation racing with issuance can only leave the new
-    /// certificate revoked, never let a revoked one through.
+    /// certificate revoked, never let a revoked one through. A lock another
+    /// process holds (e.g. a revoke of this very name) is waited for, then
+    /// refused: a config issued meanwhile would be revoked once it ends.
     pub fn with_lock<T>(path: &Path, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        Self::with_lock_within(path, LOCK_TIMEOUT, f)
+    }
+
+    fn with_lock_within<T>(
+        path: &Path,
+        timeout: std::time::Duration,
+        f: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
         let _in_process = in_process_lock();
-        let _lock = match Self::lock(path) {
+        let _lock = match Self::lock_within(path, timeout) {
             Ok(lock) => Some(lock),
+            Err(e) if Self::held_by_another(&e) => return Err(e),
             // (one its place gives, e.g. a read-only mount, said quietly;
             // any other, e.g. a lock with other names or one that kept
             // changing, which `update` refuses, warned of)
@@ -86,10 +97,16 @@ impl RevocationList {
         f(&Self::load(path)?)
     }
 
+    /// Whether `e`, a lock not taken, is another process holding it (see
+    /// [`with_lock`](Self::with_lock))
+    fn held_by_another(e: &ConfigError) -> bool {
+        matches!(e, ConfigError::IoError(io) if io.kind() == std::io::ErrorKind::WouldBlock)
+    }
+
     /// Whether `e`, a lock not taken, is one the list's place gives (a
     /// read-only mount, a directory this user cannot write, or others
-    /// share, or that is not there) or another process holding it, never a
-    /// lock file refused for what it is
+    /// share, or that is not there, or a filesystem without locks), never a
+    /// lock file refused for what it is, nor one another process holds
     fn expected_lock_failure(e: &ConfigError) -> bool {
         // (a filesystem without locks, e.g. NFS without lockd: ENOLCK, or
         // EOPNOTSUPP, for its place too)
@@ -98,7 +115,6 @@ impl RevocationList {
             std::io::ErrorKind::ReadOnlyFilesystem
                 | std::io::ErrorKind::PermissionDenied
                 | std::io::ErrorKind::NotFound
-                | std::io::ErrorKind::WouldBlock
                 | std::io::ErrorKind::Unsupported
         ) || io.raw_os_error() == Some(libc::ENOLCK))
     }
@@ -351,8 +367,8 @@ impl RevocationList {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
                 Err(fs4::TryLockError::WouldBlock) => {
-                    // (held by another, e.g. a long revoke: issuing reads
-                    // past it quietly, as it is safe to)
+                    // (held by another, e.g. a long revoke: issuing waits
+                    // for it, then refuses, see with_lock)
                     return Err(ConfigError::IoError(std::io::Error::new(
                         std::io::ErrorKind::WouldBlock,
                         format!(
@@ -819,7 +835,15 @@ mod tests {
             err.to_string().contains("locked by another process"),
             "{err}"
         );
-        assert!(RevocationList::expected_lock_failure(&err), "{err}");
+        assert!(RevocationList::held_by_another(&err), "{err}");
+        assert!(!RevocationList::expected_lock_failure(&err), "{err}");
+        // (issuing, too, never reads past a lock another holds)
+        let issued = RevocationList::with_lock_within(
+            &path,
+            std::time::Duration::from_millis(200),
+            |list| Ok(list.current_generation("alice")),
+        );
+        assert!(issued.is_err(), "issued past a held lock");
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 

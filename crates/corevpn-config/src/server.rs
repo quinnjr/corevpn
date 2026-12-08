@@ -2524,12 +2524,12 @@ impl ServerConfig {
                 // again: the running server still uses the one it started
                 // with, so its clients could not connect with this one)
                 Some(Some((earlier, _))) if *earlier != digest => {
-                    return Err(std::io::Error::other(format!(
+                    return Err(std::io::Error::other(TlsAuthKeyChanged(format!(
                         "{} holds another tls-auth key than it did earlier: the running \
                          VPN server still uses the key it started with, so no config is \
                          issued with this one. Restart the VPN server and then the web UI",
                         path.display()
-                    )));
+                    ))));
                 }
                 // (a key that appeared after this process issued without
                 // one: a VPN server started meanwhile runs without it until
@@ -2556,13 +2556,13 @@ impl ServerConfig {
         } else if self.security.tls_auth && matches!(seen.get(&path), Some(None)) {
             // (still none, as found first)
         } else if self.security.tls_auth {
-            return Err(std::io::Error::other(format!(
+            return Err(std::io::Error::other(TlsAuthKeyChanged(format!(
                 "{} was a tls-auth key earlier and is none now: the running VPN \
                  server still uses the key it started with, so no config is issued \
                  without it. Put the key back, or restart the VPN server and then \
                  the web UI",
                 path.display()
-            )));
+            ))));
         }
         Ok(key)
     }
@@ -3003,6 +3003,27 @@ pub(crate) fn forget_ta_key_seen(path: &Path) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(path);
+}
+
+/// A tls-auth key other than (or none where there was) the one this
+/// process read first, which the running VPN server still uses: refused
+/// until both are restarted (see [`ServerConfig::client_ta_key`])
+#[derive(Debug)]
+pub struct TlsAuthKeyChanged(String);
+
+impl std::fmt::Display for TlsAuthKeyChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TlsAuthKeyChanged {}
+
+/// Whether `e`, from [`ServerConfig::client_ta_key`], is a
+/// [`TlsAuthKeyChanged`] refusal, not a failure to read the key
+pub fn is_tls_auth_key_changed(e: &std::io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|inner| inner.is::<TlsAuthKeyChanged>())
 }
 
 fn ta_keys_seen() -> &'static std::sync::Mutex<TaKeysSeen> {
@@ -3829,13 +3850,19 @@ mod tests {
         let other =
             corevpn_crypto::cert::format_static_key(&corevpn_crypto::cert::generate_static_key());
         std::fs::write(config.ta_key_path(), other).unwrap();
-        assert!(config.client_ta_key().is_err());
+        let changed = config.client_ta_key().unwrap_err();
+        assert!(is_tls_auth_key_changed(&changed), "{changed}");
         std::fs::write(config.ta_key_path(), &key).unwrap();
         // (gone, or emptied, since: the server still uses it)
         std::fs::write(config.ta_key_path(), "").unwrap();
         assert!(config.client_ta_key().is_err());
         std::fs::remove_file(config.ta_key_path()).unwrap();
-        assert!(config.client_ta_key().is_err());
+        let gone = config.client_ta_key().unwrap_err();
+        assert!(is_tls_auth_key_changed(&gone), "{gone}");
+        // (one that cannot be read is no change)
+        assert!(!is_tls_auth_key_changed(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
     }
 
     #[test]

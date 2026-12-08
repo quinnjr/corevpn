@@ -1980,13 +1980,26 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     println!();
     println!("  {}Next steps:", ROCKET);
     println!();
-    println!("  1. Start the server:");
-    println!("     {}", style("sudo corevpn-server run").cyan());
-    println!();
-    println!("  2. Generate a client config:");
+    // (as the services run: the server through its init system, never as
+    // root by hand, which could read the CA key; a client config as a user
+    // that can read the CA key, e.g. root, or from the web UI)
+    println!("  1. Start the server (and the web UI) through the init system:");
     println!(
         "     {}",
-        style("corevpn-server client -u user@example.com").cyan()
+        style("sudo systemctl enable --now corevpn-server corevpn-web").cyan()
+    );
+    println!(
+        "     {}",
+        style(
+            "(OpenRC: sudo rc-update add corevpn-server && sudo rc-service corevpn-server start)"
+        )
+        .dim()
+    );
+    println!();
+    println!("  2. Generate a client config (from the web UI, or):");
+    println!(
+        "     {}",
+        style("sudo corevpn-server client -u user@example.com").cyan()
     );
     println!();
     println!("  3. Import the .ovpn file into your VPN client");

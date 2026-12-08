@@ -117,7 +117,8 @@ impl CaSigningKey {
         } else {
             None
         };
-        rcgen::KeyPair::from_pem(key_pem)
+        // (from the wiped copy decoded above, never decoded again)
+        rcgen::KeyPair::try_from(&der[..])
             .map(Self::Rcgen)
             .map_err(|e| {
                 let classical = format!("not a supported classical key: {e}");

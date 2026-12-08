@@ -593,6 +593,21 @@ async fn not_found() -> Html<String> {
 // Helpers
 // ============================================================================
 
+/// What the admin is told of `e`, a tls-auth key the web UI cannot issue
+/// with: a key changed since it was first read, which no permission fixes,
+/// says what does (a 500's message is never shown)
+fn ta_key_failure(e: &std::io::Error) -> (u16, &'static str) {
+    if corevpn_config::server::is_tls_auth_key_changed(e) {
+        (
+            503,
+            "The tls-auth key changed since the web UI first read it: restart the VPN \
+             server, then the web UI",
+        )
+    } else {
+        (500, "Failed to read tls-auth key")
+    }
+}
+
 fn error_response(status: u16, message: &str) -> Response {
     // Sanitize error message - don't expose internal details
     let safe_message = match status {
@@ -655,25 +670,27 @@ async fn load_generator(
 ) -> Result<corevpn_config::generator::ConfigGenerator, Box<Response>> {
     use corevpn_config::generator::{ConfigGenerator, read_regular_file, read_secret_file};
     let config = state.config.clone();
-    let loaded =
-        tokio::task::spawn_blocking(move || -> Result<ConfigGenerator, (&'static str, String)> {
+    let loaded = tokio::task::spawn_blocking(
+        move || -> Result<ConfigGenerator, (u16, &'static str, String)> {
             let ca_cert = read_regular_file(&config.ca_cert_path(), 1 << 20)
-                .map_err(|e| ("Failed to read CA certificate", e.to_string()))?;
+                .map_err(|e| (500, "Failed to read CA certificate", e.to_string()))?;
             let ca_key = read_secret_file(&config.ca_key_path(), 1 << 20)
-                .map_err(|e| ("Failed to read CA key", e.to_string()))?;
+                .map_err(|e| (500, "Failed to read CA key", e.to_string()))?;
             let ca = corevpn_crypto::CertificateAuthority::from_pem(&ca_cert, &ca_key)
-                .map_err(|e| ("Failed to load CA", e.to_string()))?;
-            let ta_key = config
-                .client_ta_key()
-                .map_err(|e| ("Failed to read tls-auth key", e.to_string()))?;
+                .map_err(|e| (500, "Failed to load CA", e.to_string()))?;
+            let ta_key = config.client_ta_key().map_err(|e| {
+                let (status, what) = ta_key_failure(&e);
+                (status, what, e.to_string())
+            })?;
             Ok(ConfigGenerator::new((*config).clone(), ca, ta_key))
-        })
-        .await;
+        },
+    )
+    .await;
     match loaded {
         Ok(Ok(generator)) => Ok(generator),
-        Ok(Err((what, e))) => {
+        Ok(Err((status, what, e))) => {
             tracing::error!("{what}: {e}");
-            Err(Box::new(error_response(500, what)))
+            Err(Box::new(error_response(status, what)))
         }
         Err(e) => {
             tracing::error!("Failed to load CA: task failed: {e}");
@@ -812,6 +829,26 @@ mod tests {
             config,
             corevpn_core::SessionManager::new(4, chrono::Duration::seconds(60)),
         )
+    }
+
+    #[test]
+    fn a_changed_tls_auth_key_says_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = corevpn_config::ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.path().to_path_buf();
+        config.security.tls_auth = true;
+        let key = |_| {
+            corevpn_crypto::cert::format_static_key(&corevpn_crypto::cert::generate_static_key())
+        };
+        std::fs::write(config.ta_key_path(), key(1)).unwrap();
+        assert!(config.client_ta_key().unwrap().is_some());
+        std::fs::write(config.ta_key_path(), key(2)).unwrap();
+        let (status, said) = ta_key_failure(&config.client_ta_key().unwrap_err());
+        assert_eq!(status, 503);
+        assert!(said.contains("restart the VPN server"), "{said}");
+        let (status, _) =
+            ta_key_failure(&std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(status, 500);
     }
 
     #[tokio::test]

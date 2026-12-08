@@ -60,8 +60,12 @@ Get password:
 {{- else }}
 
 The web UI is disabled, and the server pod has no CA key: issue client
-configs where the PKI was made, with the same config.toml:
-   corevpn-server client --config config.toml --user user@example.com
+configs where the PKI was made (see PKI Setup), with the config setup wrote
+there:
+   docker run --rm -v /tmp/pki:/tmp/pki -v /tmp/pki-etc:/etc/corevpn \
+     -e COREVPN_CA_KEY=/tmp/pki/ca.key \
+     {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }} \
+     client --user user@example.com --output /dev/stdout > user.ovpn
 {{- end }}
 
 === PKI Setup ===
@@ -71,12 +75,14 @@ configs where the PKI was made, with the same config.toml:
 
 Generate certificates:
   1. Run setup in a throwaway container (the CA key with the rest, for the
-     Secret; setup also writes /etc/corevpn/config.toml, and refuses on a
-     host with its own CoreVPN install):
-     docker run --rm -it -v /tmp/pki:/tmp/pki -e COREVPN_CA_KEY=/tmp/pki/ca.key \
+     Secret; setup also writes /etc/corevpn/config.toml, kept in
+     /tmp/pki-etc to issue client configs from, and refuses on a host with
+     its own CoreVPN install):
+     docker run --rm -it -v /tmp/pki:/tmp/pki -v /tmp/pki-etc:/etc/corevpn \
+       -e COREVPN_CA_KEY=/tmp/pki/ca.key \
        {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }} \
        setup --data-dir /tmp/pki
-     sudo chown -R "$(id -u):$(id -g)" /tmp/pki   # (written as the container's root)
+     sudo chown -R "$(id -u):$(id -g)" /tmp/pki /tmp/pki-etc   # (written as the container's root)
   2. Create the secret:
      kubectl create secret generic {{ include "corevpn.fullname" . }}-pki \
        --from-file=ca.crt=/tmp/pki/ca.crt \
