@@ -193,7 +193,6 @@ async fn main() -> Result<()> {
         Commands::Revoke { config, user } => {
             let mut server_config = ServerConfig::load(&config)
                 .with_context(|| format!("Failed to load config from {:?}", config))?;
-            setup::check_data_dir_is_clear(&server_config)?;
             // (the list the servers read, from their environment files;
             // never the CA key, which revoking does not use)
             setup::follow_service_environment(
@@ -201,6 +200,8 @@ async fn main() -> Result<()> {
                 &mut server_config,
                 &["COREVPN_REVOCATION_LIST"],
             )?;
+            // (a relative data directory minded only where the list is in it)
+            setup::check_revocation_list_is_clear(&server_config)?;
             if !corevpn_config::revocation::is_valid_client_name(&user) {
                 anyhow::bail!(
                     "Invalid client name {:?}: it must be the exact certificate name \

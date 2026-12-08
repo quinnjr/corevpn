@@ -209,6 +209,25 @@ pub fn check_data_dir_is_clear(config: &corevpn_config::ServerConfig) -> Result<
     data_dir_clear_with(&config.server.data_dir, std::env::current_dir)
 }
 
+/// [`check_data_dir_is_clear`] for `revoke`, which uses the data directory
+/// only to find the revocation list: a list named absolute (in the config
+/// or the services' environment, followed first) names one place from
+/// anywhere, whatever the data directory
+pub fn check_revocation_list_is_clear(config: &corevpn_config::ServerConfig) -> Result<()> {
+    revocation_list_clear_with(config, std::env::current_dir)
+}
+
+/// [`check_revocation_list_is_clear`], with the current directory read by `cwd`
+fn revocation_list_clear_with(
+    config: &corevpn_config::ServerConfig,
+    cwd: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<()> {
+    if config.revocation_list_path().is_absolute() {
+        return Ok(());
+    }
+    data_dir_clear_with(&config.server.data_dir, cwd)
+}
+
 /// [`check_data_dir_is_clear`], with the current directory read by `cwd`
 fn data_dir_clear_with(
     data_dir: &Path,
@@ -2463,6 +2482,24 @@ fn setup_okta_oauth(theme: &ColorfulTheme) -> Result<corevpn_config::server::OAu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn revoke_minds_the_data_directory_only_for_a_list_in_it() {
+        let mut config = corevpn_config::ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = PathBuf::from("data");
+        let elsewhere = || Ok(PathBuf::from("/root"));
+        // (the list in the relative data directory: refused away from /)
+        assert!(super::revocation_list_clear_with(&config, elsewhere).is_err());
+        assert!(super::revocation_list_clear_with(&config, || Ok(PathBuf::from("/"))).is_ok());
+        // (a list named absolute: the same from anywhere)
+        config.security.revocation_list = Some(PathBuf::from(
+            "/var/lib/corevpn-revocation/revoked-clients.json",
+        ));
+        assert!(super::revocation_list_clear_with(&config, elsewhere).is_ok());
+        // (a relative one, in the data directory: refused again)
+        config.security.revocation_list = Some(PathBuf::from("revoked.json"));
+        assert!(super::revocation_list_clear_with(&config, elsewhere).is_err());
+    }
+
     use super::*;
 
     #[test]
