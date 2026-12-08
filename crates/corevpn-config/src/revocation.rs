@@ -100,10 +100,11 @@ impl RevocationList {
         // a full wait again, so a holder stuck for good never makes every
         // issue wait it out)
         let held = held_since();
+        let key = list_key(path);
         let recently_held = held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(path);
+            .contains(&key);
         let wait = if recently_held {
             std::time::Duration::from_millis(50).min(timeout)
         } else {
@@ -115,7 +116,7 @@ impl RevocationList {
         // list is read past its lock, through `f`: a use running, e.g. an
         // issue signing its certificate, still queues the next, and that
         // time counts toward the cap of three times the wait)
-        let (_in_process, taken, capped) = Self::lock_in_tries(path, wait);
+        let (_in_process, taken, capped) = Self::lock_in_tries(path, wait, timeout * 3);
         // (a holder's wait ended by the cap, its last try a moment's, notes
         // nothing; any other outcome is noted, clearing a stale window)
         let stuck = if capped && taken.as_ref().is_err_and(Self::held_by_another) {
@@ -125,7 +126,7 @@ impl RevocationList {
                 &mut held
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
-                path,
+                &key,
                 &taken,
             )
         };
@@ -157,7 +158,7 @@ impl RevocationList {
                     && denied_warned()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(lock_path.clone())
+                        .insert(list_key(&lock_path))
                 {
                     tracing::warn!(
                         "Reading {} without its lock: {e}; {} is there but this user \
@@ -418,13 +419,13 @@ impl RevocationList {
     ) -> Result<Self> {
         // (a revocation, the security-critical write, waits the whole
         // `timeout` for another holder, never failing fast as issuing does)
-        let (in_process, taken, capped) = Self::lock_in_tries(path, timeout);
+        let (in_process, taken, capped) = Self::lock_in_tries(path, timeout, timeout * 3);
         match taken {
             Ok(lock) => {
                 held_since()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(path);
+                    .remove(&list_key(path));
                 let mut list = Self::load(path)?;
                 change(&mut list);
                 list.save(path)?;
@@ -441,7 +442,7 @@ impl RevocationList {
                     held_since()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(path.to_path_buf());
+                        .insert(list_key(path));
                 }
                 Err(e)
             }
@@ -453,24 +454,43 @@ impl RevocationList {
     /// so no wait queues this process's other uses of the list. Only time
     /// spent trying counts, never time queued behind another use in this
     /// process for the process-wide lock, before or between tries; yet
-    /// never past three times `wait` in all, however long the queue.
-    /// Returns the process-wide lock, held from the last try on, what that
-    /// try gave (a holder or a lock file that kept changing told with the
-    /// whole wait, never the last short try's) and whether the cap ended it.
+    /// never past three times `wait` in all, however long the queue. Nor is
+    /// the process-wide lock waited for past `queue_limit` (at least three
+    /// times `wait`) from the start: a use of the list stalled under it
+    /// (e.g. a read on a hung mount) never hangs every other for good.
+    /// Returns the process-wide lock, held from the last try on (none when
+    /// it was never had), what that try gave (a holder or a lock file that
+    /// kept changing told with the whole wait, never the last short try's)
+    /// and whether the cap ended it.
     fn lock_in_tries(
         path: &Path,
         wait: std::time::Duration,
+        queue_limit: std::time::Duration,
     ) -> (
-        std::sync::MutexGuard<'static, ()>,
+        Option<std::sync::MutexGuard<'static, ()>>,
         Result<std::fs::File>,
         bool,
     ) {
         let mut left = wait;
         let started = std::time::Instant::now();
         let overall = started + wait * 3;
+        let queue_deadline = started + queue_limit.max(wait * 3);
         let mut capped = false;
         loop {
-            let in_process = in_process_lock();
+            let Some(in_process) = in_process_lock_until(queue_deadline) else {
+                let e = std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!(
+                        "{} was not tried: this process's other uses of the list held \
+                         it all along (e.g. a read of the list stalled on its mount); \
+                         gave up after {:?} in all, queued behind this process's \
+                         other uses of the list",
+                        RevocationList::lock_path_of(path).display(),
+                        started.elapsed()
+                    ),
+                );
+                return (None, Err(ConfigError::IoError(e)), true);
+            };
             if std::time::Instant::now() >= overall {
                 left = std::time::Duration::ZERO;
                 capped = true;
@@ -514,9 +534,9 @@ impl RevocationList {
                     } else {
                         std::io::Error::new(std::io::ErrorKind::WouldBlock, message)
                     };
-                    return (in_process, Err(ConfigError::IoError(e)), capped);
+                    return (Some(in_process), Err(ConfigError::IoError(e)), capped);
                 }
-                taken => return (in_process, taken, capped),
+                taken => return (Some(in_process), taken, capped),
             }
         }
     }
@@ -1147,8 +1167,23 @@ impl std::fmt::Display for KeptChanging {
 
 impl std::error::Error for KeptChanging {}
 
+/// `path` as the process-wide notes key it: its directory resolved (links
+/// followed, `.` and `..` taken), so every spelling of one list is one
+/// entry; as written, made absolute, when its directory cannot be resolved
+fn list_key(path: &Path) -> std::path::PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    match (absolute.parent(), absolute.file_name()) {
+        (Some(dir), Some(name)) => dir
+            .canonicalize()
+            .map(|dir| dir.join(name))
+            .unwrap_or(absolute),
+        _ => absolute,
+    }
+}
+
 /// The lists whose lock a full wait timed out on, another process holding
-/// it, and that has not been taken since (see [`RevocationList::with_lock`])
+/// it, and that has not been taken since (see [`RevocationList::with_lock`]),
+/// by [`list_key`]
 fn held_since() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
     static HELD: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
@@ -1159,12 +1194,40 @@ fn held_since() -> &'static std::sync::Mutex<std::collections::HashSet<std::path
 /// Serializes list updates within this process. The file lock alone does
 /// not: on NFS, Linux emulates flock() with fcntl locks, which belong to the
 /// whole process, so two threads (e.g. two web UI requests) would both get
-/// it. One lock for every list is enough (updates are rare and short).
+/// it. One lock for every list is enough: its uses are short, and one that
+/// stalls (see [`in_process_lock_until`]) never holds the others for good.
+static IN_PROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The process-wide lock (see [`IN_PROCESS`]), waited for as long as it takes
+#[cfg(test)]
 fn in_process_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     // A panic while holding it leaves no state behind to protect
-    LOCK.lock()
+    IN_PROCESS
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The process-wide lock (see [`IN_PROCESS`]), or none if it is still held
+/// at `deadline`
+fn in_process_lock_until(
+    deadline: std::time::Instant,
+) -> Option<std::sync::MutexGuard<'static, ()>> {
+    loop {
+        match IN_PROCESS.try_lock() {
+            Ok(guard) => return Some(guard),
+            // A panic while holding it leaves no state behind to protect
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(
+                    std::time::Duration::from_millis(5)
+                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                );
+            }
+        }
+    }
 }
 
 /// Whether a directory with `mode`, owned by `uid`, is one others share,
@@ -1350,6 +1413,72 @@ mod tests {
         // (not root, or no shared directory: never refused)
         assert!(RevocationList::root_first_in_sticky_as(&link, true, kind(&link), false).is_ok());
         assert!(RevocationList::root_first_in_sticky_as(&link, false, kind(&link), true).is_ok());
+    }
+
+    #[test]
+    fn a_stalled_use_never_holds_this_processs_others_for_good() {
+        let _serial = timing_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        // (a use of a list stalled under the process-wide lock, e.g. a read
+        // on a hung mount, until told to stop)
+        let (ready, go) = std::sync::mpsc::channel();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let stalled = std::thread::spawn(move || {
+            let in_process = in_process_lock();
+            ready.send(()).unwrap();
+            let _ = stopped.recv();
+            drop(in_process);
+        });
+        go.recv().unwrap();
+        let wait = std::time::Duration::from_millis(100);
+        let asked = std::time::Instant::now();
+        let issued = RevocationList::with_lock_within(&path, wait, |_| Ok(()));
+        let issued_in = asked.elapsed();
+        let asked = std::time::Instant::now();
+        let revoked = RevocationList::update_within(&path, wait, |list| list.revoke("alice"));
+        let revoked_in = asked.elapsed();
+        stop.send(()).unwrap();
+        stalled.join().unwrap();
+        // (both given up, told as queued behind this process, in bounded time)
+        for (e, took) in [
+            (issued.unwrap_err(), issued_in),
+            (revoked.unwrap_err(), revoked_in),
+        ] {
+            assert!(RevocationList::held_by_another(&e), "{e}");
+            assert!(e.to_string().contains("this process's other uses"), "{e}");
+            assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+        }
+        // (no holder met: no window noted)
+        assert!(
+            !held_since()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&list_key(&path))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn every_spelling_of_a_list_is_one_note() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let plain = dir.path().join("revoked-clients.json");
+        let dotted = dir
+            .path()
+            .join("sub")
+            .join("..")
+            .join(".")
+            .join("revoked-clients.json");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let linked = link.join("revoked-clients.json");
+        assert_eq!(list_key(&plain), list_key(&dotted));
+        assert_eq!(list_key(&plain), list_key(&linked));
+        // (a directory not there: as written, absolute)
+        let missing = dir.path().join("none").join("revoked-clients.json");
+        assert_eq!(list_key(&missing), missing);
+        assert_ne!(list_key(&plain), list_key(&dir.path().join("other.json")));
     }
 
     #[test]
@@ -1671,7 +1800,7 @@ mod tests {
         held_since()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(path.clone());
+            .insert(list_key(&path));
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
         // (this process's lock held past the cap, three times the 50ms
         // try: the issue's one try is past it)
@@ -1692,7 +1821,7 @@ mod tests {
             !held_since()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&path)
+                .contains(&list_key(&path))
         );
     }
 
@@ -1769,7 +1898,7 @@ mod tests {
             !held_since()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&path)
+                .contains(&list_key(&path))
         );
     }
 

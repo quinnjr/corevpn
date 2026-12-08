@@ -60,6 +60,9 @@ pub fn create_router(state: WebUiState) -> Router {
         .route("/admin/settings", get(settings_page))
         .route("/admin/settings/", get(settings_page))
         // Apply authentication middleware to all admin routes
+        // (each browser's own session, for its forms' CSRF tokens: set only
+        // once signed in, as this runs inside the login check)
+        .layer(middleware::from_fn(csrf::session_middleware))
         .layer(middleware::from_fn(auth::require_auth))
         .with_state(state);
 
@@ -166,7 +169,7 @@ impl ClientsQuery {
 }
 
 async fn clients_list(
-    State(state): State<WebUiState>,
+    axum::Extension(session): axum::Extension<csrf::SessionId>,
     axum::extract::Query(query): axum::extract::Query<ClientsQuery>,
 ) -> Html<String> {
     // In a real implementation, this would fetch from the database
@@ -174,7 +177,7 @@ async fn clients_list(
     let clients: Vec<templates::ClientInfo> = vec![];
 
     // Generate CSRF token for forms
-    let session_id = get_session_id_from_state(&state);
+    let session_id = session.0.clone();
     let csrf_token = csrf::generate_token(&session_id);
 
     Html(templates::clients_list(
@@ -184,9 +187,11 @@ async fn clients_list(
     ))
 }
 
-async fn new_client_form(State(state): State<WebUiState>) -> Html<String> {
+async fn new_client_form(
+    axum::Extension(session): axum::Extension<csrf::SessionId>,
+) -> Html<String> {
     // Generate CSRF token for this session
-    let session_id = get_session_id_from_state(&state);
+    let session_id = session.0.clone();
     let csrf_token = csrf::generate_token(&session_id);
     Html(templates::new_client(&csrf_token))
 }
@@ -208,10 +213,11 @@ fn default_expires() -> u32 {
 
 async fn create_client(
     State(state): State<WebUiState>,
+    axum::Extension(session): axum::Extension<csrf::SessionId>,
     Form(form): Form<CreateClientForm>,
 ) -> Response {
     // Validate CSRF token
-    let session_id = get_session_id_from_state(&state);
+    let session_id = session.0.clone();
     if !csrf::validate_token(&session_id, &form.csrf_token) {
         return error_response(403, "Invalid CSRF token");
     }
@@ -252,10 +258,11 @@ async fn create_client(
 
 async fn download_client_config(
     State(state): State<WebUiState>,
+    axum::Extension(session): axum::Extension<csrf::SessionId>,
     Path(id): Path<String>,
     Form(form): Form<CsrfForm>,
 ) -> Response {
-    if !csrf_valid(&state, &form.csrf_token) {
+    if !csrf_valid(&session, &form.csrf_token) {
         return error_response(403, "Invalid or expired form: reload the page");
     }
     // Validate and sanitize path parameter
@@ -305,16 +312,17 @@ struct CsrfForm {
 }
 
 /// Whether `token` is a CSRF token issued to this web UI session
-fn csrf_valid(state: &WebUiState, token: &str) -> bool {
-    csrf::validate_token(&get_session_id_from_state(state), token)
+fn csrf_valid(session: &csrf::SessionId, token: &str) -> bool {
+    csrf::validate_token(&session.0, token)
 }
 
 async fn revoke_client(
     State(state): State<WebUiState>,
+    axum::Extension(session): axum::Extension<csrf::SessionId>,
     Path(id): Path<String>,
     Form(form): Form<RevokeClientForm>,
 ) -> Redirect {
-    revoke(state, id, form.csrf_token).await
+    revoke(state, session, id, form.csrf_token).await
 }
 
 /// Form on the clients page: revoke by the client's certificate name
@@ -326,14 +334,20 @@ struct RevokeByNameForm {
 
 async fn revoke_client_by_name(
     State(state): State<WebUiState>,
+    axum::Extension(session): axum::Extension<csrf::SessionId>,
     Form(form): Form<RevokeByNameForm>,
 ) -> Redirect {
-    revoke(state, form.name, form.csrf_token).await
+    revoke(state, session, form.name, form.csrf_token).await
 }
 
-async fn revoke(state: WebUiState, id: String, csrf_token: String) -> Redirect {
+async fn revoke(
+    state: WebUiState,
+    session: csrf::SessionId,
+    id: String,
+    csrf_token: String,
+) -> Redirect {
     // Validate CSRF token
-    let session_id = get_session_id_from_state(&state);
+    let session_id = session.0.clone();
     if !csrf::validate_token(&session_id, &csrf_token) {
         return Redirect::to("/admin/clients?error=csrf");
     }
@@ -395,10 +409,11 @@ fn revoke_failure(e: &corevpn_config::ConfigError) -> &'static str {
 /// Download mobile-optimized client config
 async fn download_client_config_mobile(
     State(state): State<WebUiState>,
+    axum::Extension(session): axum::Extension<csrf::SessionId>,
     Path(id): Path<String>,
     Form(form): Form<CsrfForm>,
 ) -> Response {
-    if !csrf_valid(&state, &form.csrf_token) {
+    if !csrf_valid(&session, &form.csrf_token) {
         return error_response(403, "Invalid or expired form: reload the page");
     }
     // Validate and sanitize path parameter
@@ -439,8 +454,10 @@ async fn download_client_config_mobile(
 }
 
 /// Quick generate form - simple one-field form for fast config generation
-async fn quick_generate_form(State(state): State<WebUiState>) -> Html<String> {
-    let session_id = get_session_id_from_state(&state);
+async fn quick_generate_form(
+    axum::Extension(session): axum::Extension<csrf::SessionId>,
+) -> Html<String> {
+    let session_id = session.0.clone();
     let csrf_token = csrf::generate_token(&session_id);
     Html(templates::quick_generate(&csrf_token))
 }
@@ -456,10 +473,11 @@ struct QuickGenerateForm {
 
 async fn quick_generate_download(
     State(state): State<WebUiState>,
+    axum::Extension(session): axum::Extension<csrf::SessionId>,
     Form(form): Form<QuickGenerateForm>,
 ) -> Response {
     // Validate CSRF token
-    let session_id = get_session_id_from_state(&state);
+    let session_id = session.0.clone();
     if !csrf::validate_token(&session_id, &form.csrf_token) {
         return error_response(403, "Invalid CSRF token");
     }
@@ -511,7 +529,10 @@ async fn quick_generate_download(
         .unwrap_or_else(|_| error_response(500, "Failed to build response"))
 }
 
-async fn sessions_list(State(state): State<WebUiState>) -> Html<String> {
+async fn sessions_list(
+    State(state): State<WebUiState>,
+    axum::Extension(session): axum::Extension<csrf::SessionId>,
+) -> Html<String> {
     // Get active sessions from session manager
     let sessions = {
         let sm = state.session_manager.read();
@@ -547,7 +568,7 @@ async fn sessions_list(State(state): State<WebUiState>) -> Html<String> {
         .collect();
 
     // Generate CSRF token for forms
-    let session_id = get_session_id_from_state(&state);
+    let session_id = session.0.clone();
     let csrf_token = csrf::generate_token(&session_id);
 
     Html(templates::sessions_list(&session_infos, &csrf_token))
@@ -560,11 +581,12 @@ struct DisconnectSessionForm {
 
 async fn disconnect_session(
     State(state): State<WebUiState>,
+    axum::Extension(session): axum::Extension<csrf::SessionId>,
     Path(id): Path<String>,
     Form(form): Form<DisconnectSessionForm>,
 ) -> Redirect {
     // Validate CSRF token
-    let session_id = get_session_id_from_state(&state);
+    let session_id = session.0.clone();
     if !csrf::validate_token(&session_id, &form.csrf_token) {
         return Redirect::to("/admin/sessions?error=csrf");
     }
@@ -594,10 +616,11 @@ struct DisconnectAllForm {
 
 async fn disconnect_all_sessions(
     State(state): State<WebUiState>,
+    axum::Extension(session): axum::Extension<csrf::SessionId>,
     Form(form): Form<DisconnectAllForm>,
 ) -> Redirect {
     // Validate CSRF token
-    let session_id = get_session_id_from_state(&state);
+    let session_id = session.0.clone();
     if !csrf::validate_token(&session_id, &form.csrf_token) {
         return Redirect::to("/admin/sessions?error=csrf");
     }
@@ -616,7 +639,10 @@ async fn disconnect_all_sessions(
     Redirect::to("/admin/sessions")
 }
 
-async fn settings_page(State(state): State<WebUiState>) -> Html<String> {
+async fn settings_page(
+    State(state): State<WebUiState>,
+    axum::Extension(session): axum::Extension<csrf::SessionId>,
+) -> Html<String> {
     let config = &state.config;
 
     let (oauth_enabled, oauth_provider) = config
@@ -626,7 +652,7 @@ async fn settings_page(State(state): State<WebUiState>) -> Html<String> {
         .unwrap_or((false, None));
 
     // Generate CSRF token for forms
-    let session_id = get_session_id_from_state(&state);
+    let session_id = session.0.clone();
     let csrf_token = csrf::generate_token(&session_id);
 
     let html = templates::settings(
@@ -750,13 +776,6 @@ fn error_response(status: u16, message: &str) -> Response {
 // ============================================================================
 // Security Helpers
 // ============================================================================
-
-/// Get session ID from state (simplified - uses a hash of config)
-fn get_session_id_from_state(_state: &WebUiState) -> String {
-    // In a real implementation, you'd use a proper session cookie
-    // For now, use a simple identifier
-    "default".to_string()
-}
 
 /// A Content-Disposition attachment header for a (sanitized) file name:
 /// an ASCII `filename` for old clients and the exact name as RFC 6266/5987
@@ -978,6 +997,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_post_refuses_a_forged_csrf_token() {
+        let session = csrf::SessionId("test-session".into());
         // (each POST handler checks its form's token itself: there is no
         // middleware doing it for them)
         let dir = tempfile::tempdir().unwrap();
@@ -991,6 +1011,7 @@ mod tests {
         };
         let created = create_client(
             State(state.clone()),
+            axum::Extension(session.clone()),
             Form(CreateClientForm {
                 name: "alice".into(),
                 email: "alice@example.com".into(),
@@ -1002,6 +1023,7 @@ mod tests {
         assert!(csrf_refused(created), "create");
         let quick = quick_generate_download(
             State(state.clone()),
+            axum::Extension(session.clone()),
             Form(QuickGenerateForm {
                 name: "alice".into(),
                 mobile: false,
@@ -1012,6 +1034,7 @@ mod tests {
         assert!(csrf_refused(quick), "quick generate");
         let revoked = revoke_client(
             State(state.clone()),
+            axum::Extension(session.clone()),
             Path("alice".into()),
             Form(RevokeClientForm {
                 csrf_token: forged(),
@@ -1021,6 +1044,7 @@ mod tests {
         assert!(csrf_refused(revoked.into_response()), "revoke");
         let by_name = revoke_client_by_name(
             State(state.clone()),
+            axum::Extension(session.clone()),
             Form(RevokeByNameForm {
                 name: "alice".into(),
                 csrf_token: forged(),
@@ -1030,6 +1054,7 @@ mod tests {
         assert!(csrf_refused(by_name.into_response()), "revoke by name");
         let one = disconnect_session(
             State(state.clone()),
+            axum::Extension(session.clone()),
             Path("x".into()),
             Form(DisconnectSessionForm {
                 csrf_token: forged(),
@@ -1039,6 +1064,7 @@ mod tests {
         assert!(csrf_refused(one.into_response()), "disconnect");
         let all = disconnect_all_sessions(
             State(state),
+            axum::Extension(session.clone()),
             Form(DisconnectAllForm {
                 csrf_token: forged(),
             }),
@@ -1049,6 +1075,7 @@ mod tests {
 
     #[tokio::test]
     async fn downloads_need_a_csrf_token() {
+        let session = csrf::SessionId("test-session".into());
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path());
         for mobile in [false, true] {
@@ -1057,17 +1084,30 @@ mod tests {
             });
             let path = Path("alice".to_string());
             let response = if mobile {
-                download_client_config_mobile(State(state.clone()), path, form).await
+                download_client_config_mobile(
+                    State(state.clone()),
+                    axum::Extension(session.clone()),
+                    path,
+                    form,
+                )
+                .await
             } else {
-                download_client_config(State(state.clone()), path, form).await
+                download_client_config(
+                    State(state.clone()),
+                    axum::Extension(session.clone()),
+                    path,
+                    form,
+                )
+                .await
             };
             assert_eq!(response.status(), 403, "mobile: {mobile}");
         }
         // A token from the page passes the check (and fails later, as
         // there is no CA here)
-        let token = csrf::generate_token(&get_session_id_from_state(&state));
+        let token = csrf::generate_token(&session.0);
         let response = download_client_config(
             State(state),
+            axum::Extension(session.clone()),
             Path("alice".to_string()),
             Form(CsrfForm { csrf_token: token }),
         )
@@ -1122,6 +1162,11 @@ mod tests {
         let unusable = super::super::auth::auth_problem().is_some();
         for uri in ["/admin", "/admin/clients", "/"] {
             let page = router.clone().oneshot(get(uri)).await.unwrap();
+            // (no session for one not signed in)
+            assert!(
+                !page.headers().contains_key(axum::http::header::SET_COOKIE),
+                "{uri}"
+            );
             assert_eq!(page.status(), if unusable { 503 } else { 401 }, "{uri}");
             assert_eq!(
                 page.headers()
