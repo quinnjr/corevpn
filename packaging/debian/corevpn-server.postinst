@@ -77,14 +77,11 @@ case "$1" in
         # key, and the servers still watch the revocation list's old place
         if [ -n "${upgraded}" ] && [ -d /run/systemd/system ]; then
             systemctl daemon-reload >/dev/null 2>&1 || true
-            # (not a held server, e.g. one that cannot read its ta.key,
-            # which would not start again; and none, nor the web UI, after
-            # an environment file was refused: isolate-ca-key said how to
-            # fix it)
-            /usr/lib/corevpn/isolate-ca-key --restart-running || true
             # (an older package's prerm stopped them first: the ones it
             # stopped, as preinst noted, are started again; with no note of
-            # which, e.g. written by an older preinst, the enabled ones)
+            # which, e.g. written by an older preinst, the enabled ones.
+            # Before the restart below, which may start a paused web UI:
+            # bound to its server, that would start a held one, unchecked)
             if [ -e /run/corevpn-stopped-for-upgrade ]; then
                 if [ "$(head -n 1 /run/corevpn-stopped-for-upgrade)" = recorded ]; then
                     COREVPN_STOPPED_UNITS="$(tail -n +2 /run/corevpn-stopped-for-upgrade)"
@@ -100,6 +97,11 @@ case "$1" in
                 fi
                 unset COREVPN_STOPPED_UNITS
             fi
+            # (not a held server, e.g. one that cannot read its ta.key,
+            # which would not start again; and none, nor the web UI, after
+            # an environment file was refused: isolate-ca-key said how to
+            # fix it)
+            /usr/lib/corevpn/isolate-ca-key --restart-running || true
         fi
 
         # Create environment file if it doesn't exist

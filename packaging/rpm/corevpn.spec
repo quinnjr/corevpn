@@ -148,6 +148,12 @@ fi
 if [ "$1" -ge 2 ] && [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     %{_prefix}/lib/corevpn/isolate-ca-key --mark-restart || true
+    # (no mark, e.g. /run full: %posttrans could not tell what the old
+    # %postun restarted, so all running ones restart here, once more at
+    # most, never left watching the list's old place)
+    if [ ! -f /run/corevpn-restart-mark ]; then
+        %{_prefix}/lib/corevpn/isolate-ca-key --restart-running || true
+    fi
     # (a held server is masked until %posttrans, so that %postun cannot
     # restart it: it would not start again; isolate-ca-key said how to fix
     # it)

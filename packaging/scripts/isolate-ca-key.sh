@@ -109,6 +109,15 @@ as_server() {
         shift 2
         setpriv --reuid "${asv_uid}" --regid "${asv_gid}" --init-groups \
             sh -c "${asv_c}" "$@" 9>&-
+    # (else runuser, of util-linux, which every such system has, in the
+    # group too: su alone would give the user's own groups, never the
+    # units' Group=)
+    elif [ -n "${asv_gid}" ] && asv_name="$(user_name "$1")" \
+        && command -v runuser >/dev/null 2>&1 \
+        && runuser -u "${asv_name}" -g "${GROUP}" -- true >/dev/null 2>&1 9>&-; then
+        asv_c="$2"
+        shift 2
+        runuser -u "${asv_name}" -g "${GROUP}" -- sh -c "${asv_c}" "$@" 9>&-
     else
         as_user "$@"
     fi
@@ -1794,15 +1803,30 @@ restarted_since() {
     rs_mark="$(cat /run/corevpn-restart-mark 2>/dev/null)"
     # (in UTC, never a local zone's abbreviation, which date may misread;
     # to the microsecond where systemd can, else to the second)
-    if rs_when="$(TZ=UTC systemctl show --timestamp=us+utc -p ActiveEnterTimestamp \
+    # (the C locale, so the weekday systemd writes is one date reads)
+    rs_at=""
+    if rs_when="$(LC_ALL=C TZ=UTC systemctl show --timestamp=us+utc -p ActiveEnterTimestamp \
         --value "$1" 2>/dev/null)"; then
-        rs_at="$(TZ=UTC date -d "${rs_when}" +%s%6N 2>/dev/null)"
-    else
-        # (an older systemd, to the second: compared in seconds, a start in
-        # the mark's own second counting as before it, so restarted again)
-        rs_when="$(TZ=UTC systemctl show -p ActiveEnterTimestamp --value "$1" 2>/dev/null)"
-        rs_at="$(TZ=UTC date -d "${rs_when}" +%s 2>/dev/null)"
+        rs_at="$(LC_ALL=C TZ=UTC date -d "${rs_when}" +%s%6N 2>/dev/null)"
     fi
+    case "${rs_at}" in
+        "" | *[!0-9]*)
+            # (else seconds since the epoch, as systemd gives them, with no
+            # text to read; else, an older systemd, its text to the second:
+            # compared in seconds, a start in the mark's own second counting
+            # as before it, so restarted again)
+            rs_when="$(LC_ALL=C systemctl show --timestamp=unix -p ActiveEnterTimestamp \
+                --value "$1" 2>/dev/null)" || rs_when=""
+            case "${rs_when}" in
+                @*) rs_at="${rs_when#@}" ;;
+                *)
+                    rs_when="$(LC_ALL=C TZ=UTC systemctl show -p ActiveEnterTimestamp \
+                        --value "$1" 2>/dev/null)"
+                    rs_at="$(LC_ALL=C TZ=UTC date -d "${rs_when}" +%s 2>/dev/null)"
+                    ;;
+            esac
+            ;;
+    esac
     [ -n "${rs_when}" ] || return 1
     for rs_n in "${rs_mark}" "${rs_at}"; do
         case "${rs_n}" in

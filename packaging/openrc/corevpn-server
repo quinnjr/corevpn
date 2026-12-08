@@ -48,6 +48,59 @@ depend() {
     use logger
 }
 
+# env_read FILE VAR: VAR's value in FILE, an environment file of NAME=value
+# lines, read as text, as systemd reads it, never run as shell code: the
+# last line setting it, unquoted when quoted whole. For a path (any VAR but
+# the admin password), one the shell would read otherwise (e.g. a blank or
+# `$`) is refused, never guessed
+env_read() {
+    if [ ! -f "$1" ]; then
+        return 0
+    fi
+    er_raw="$(VAR="$2" awk '
+        { sub(/\r$/, "") }
+        $0 ~ ("^[ \t]*(export[ \t]+)?" ENVIRON["VAR"] "=") {
+            v = $0
+            sub(/^[^=]*=/, "", v)
+            sub(/[ \t]+$/, "", v)
+            found = 1
+        }
+        END {
+            if (found) {
+                printf "%s", v
+            }
+        }' "$1")" || return 1
+    er_plain=yes
+    case "${er_raw}" in
+        \'*\')
+            er_value="${er_raw#\'}"
+            er_value="${er_value%\'}"
+            case "${er_value}" in
+                *\'*) er_plain="" ;;
+            esac
+            ;;
+        \"*\")
+            er_value="${er_raw#\"}"
+            er_value="${er_value%\"}"
+            case "${er_value}" in
+                *[\"\$\`\\]*) er_plain="" ;;
+            esac
+            ;;
+        *)
+            er_value="${er_raw}"
+            case "${er_raw}" in
+                *[!A-Za-z0-9_./:@%+,=-]*) er_plain="" ;;
+            esac
+            ;;
+    esac
+    if [ -z "${er_plain}" ] && [ "$2" != COREVPN_ADMIN_PASSWORD ]; then
+        eerror "$2 in $1 is not a plain value (${er_raw}): write it as"
+        eerror "$2=/a/path, with no blanks or shell syntax"
+        return 1
+    fi
+    printf '%s' "${er_value}"
+}
+
 # env_file_safe FILE: whether FILE, which this script runs as shell code as
 # root, is root's alone (as is its directory): one another user can write
 # would let that user run commands as root
@@ -112,11 +165,8 @@ start_pre() {
         conf_file=/etc/conf.d/corevpn-server
     fi
     for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
-        value="$(unset "${var}"
-        if [ -f "${env_file}" ]; then
-            . "${env_file}"
-        fi
-        eval "printf '%s' \"\${${var}:-}\"")"
+        # (read as text, never run: see env_read)
+        value="$(env_read "${env_file}" "${var}")" || return 1
         if [ -z "${conf_file}" ] && [ -f "/etc/conf.d/${RC_SVCNAME}" ] \
             && [ -n "$(unset "${var}"; . "/etc/conf.d/${RC_SVCNAME}"
                 eval "printf '%s' \"\${${var}:-}\"")" ]; then

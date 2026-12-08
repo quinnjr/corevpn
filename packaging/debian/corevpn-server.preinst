@@ -5,6 +5,7 @@ set -e
 # in the SINCE seconds before NOW, one per line
 note_stopped() {
     echo recorded
+    # (these two alone: no older prerm ever stopped an instance)
     for unit in corevpn-server.service corevpn-web.service; do
         if systemctl is-active --quiet "${unit}" 2>/dev/null; then
             continue
@@ -25,21 +26,32 @@ note_stopped() {
 
 case "$1" in
     upgrade)
-        # An older package's prerm (run just before this, by this dpkg)
+        # An older package's prerm, run by this dpkg just before this,
         # stopped the services on upgrade: the ones it stopped, gone inactive
-        # since this dpkg started, are noted, for postinst to start again;
-        # one the admin had stopped before stays stopped
+        # in the minute before this (and since this dpkg started), are noted,
+        # for postinst to start again; one the admin had stopped before
+        # stays stopped
         if [ -d /run/systemd/system ] \
             && grep -q 'remove|upgrade|deconfigure' /var/lib/dpkg/info/corevpn-server.prerm 2>/dev/null; then
             now="$(date +%s)"
-            # (since this dpkg, our parent, started; where that cannot be
-            # read, none is noted, and postinst starts the enabled ones)
+            # (how long this dpkg, our parent, has run, from /proc, never
+            # ps, which a minimal system may lack: the ticks it started at,
+            # after its name, which may hold blanks, against the uptime)
             since=""
-            if [ "$(ps -o comm= -p "${PPID}" 2>/dev/null)" = dpkg ]; then
-                ran="$(ps -o etimes= -p "${PPID}" 2>/dev/null | tr -d ' ')"
-                case "${ran}" in
-                    '' | *[!0-9]*) ;;
-                    *) since="$((ran + 1))" ;;
+            if [ "$(cat "/proc/${PPID}/comm" 2>/dev/null)" = dpkg ]; then
+                ticks="$(getconf CLK_TCK 2>/dev/null)"
+                started="$(sed 's/.*) //' "/proc/${PPID}/stat" 2>/dev/null | cut -d' ' -f20)"
+                up="$(cut -d. -f1 /proc/uptime 2>/dev/null)"
+                case "${ticks}:${started}:${up}" in
+                    *[!0-9:]* | :* | *::* | *:) ;;
+                    *)
+                        since="$((up - started / ticks + 1))"
+                        # (the old prerm's stop, just before this: never
+                        # one long before it in a long dpkg run)
+                        if [ "${since}" -gt 60 ]; then
+                            since=60
+                        fi
+                        ;;
                 esac
             fi
             if [ -z "${since}" ]; then

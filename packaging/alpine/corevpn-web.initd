@@ -39,6 +39,59 @@ depend() {
     use logger
 }
 
+# env_read FILE VAR: VAR's value in FILE, an environment file of NAME=value
+# lines, read as text, as systemd reads it, never run as shell code: the
+# last line setting it, unquoted when quoted whole. For a path (any VAR but
+# the admin password), one the shell would read otherwise (e.g. a blank or
+# `$`) is refused, never guessed
+env_read() {
+    if [ ! -f "$1" ]; then
+        return 0
+    fi
+    er_raw="$(VAR="$2" awk '
+        { sub(/\r$/, "") }
+        $0 ~ ("^[ \t]*(export[ \t]+)?" ENVIRON["VAR"] "=") {
+            v = $0
+            sub(/^[^=]*=/, "", v)
+            sub(/[ \t]+$/, "", v)
+            found = 1
+        }
+        END {
+            if (found) {
+                printf "%s", v
+            }
+        }' "$1")" || return 1
+    er_plain=yes
+    case "${er_raw}" in
+        \'*\')
+            er_value="${er_raw#\'}"
+            er_value="${er_value%\'}"
+            case "${er_value}" in
+                *\'*) er_plain="" ;;
+            esac
+            ;;
+        \"*\")
+            er_value="${er_raw#\"}"
+            er_value="${er_value%\"}"
+            case "${er_value}" in
+                *[\"\$\`\\]*) er_plain="" ;;
+            esac
+            ;;
+        *)
+            er_value="${er_raw}"
+            case "${er_raw}" in
+                *[!A-Za-z0-9_./:@%+,=-]*) er_plain="" ;;
+            esac
+            ;;
+    esac
+    if [ -z "${er_plain}" ] && [ "$2" != COREVPN_ADMIN_PASSWORD ]; then
+        eerror "$2 in $1 is not a plain value (${er_raw}): write it as"
+        eerror "$2=/a/path, with no blanks or shell syntax"
+        return 1
+    fi
+    printf '%s' "${er_value}"
+}
+
 # env_file_safe FILE: whether FILE, which this script runs as shell code as
 # root, is root's alone (as is its directory): one another user can write
 # would let that user run commands as root
@@ -97,11 +150,8 @@ start_pre() {
         env_file=/nonexistent/corevpn-environment
     fi
     for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
-        value="$(unset "${var}"
-        if [ -f "${env_file}" ]; then
-            . "${env_file}"
-        fi
-        eval "printf '%s' \"\${${var}:-}\"")"
+        # (read as text, never run: see env_read)
+        value="$(env_read "${env_file}" "${var}")" || return 1
         if [ -z "${value}" ] && [ "${RC_SVCNAME}" = corevpn-web ]; then
             eval "value=\"\${${var}:-}\""
             # (the server's conf.d must agree, or this records revocations
@@ -184,9 +234,7 @@ start_pre() {
             printf '%s' "${COREVPN_ADMIN_PASSWORD:-}")"
     fi
     if [ "${RC_SVCNAME}" != corevpn-web ] && [ -z "${own_confd}" ] && [ -f "${env_file}" ]; then
-        own_password="$(unset COREVPN_ADMIN_PASSWORD
-            . "${env_file}"
-            printf '%s' "${COREVPN_ADMIN_PASSWORD:-}")"
+        own_password="$(env_read "${env_file}" COREVPN_ADMIN_PASSWORD)"
         if [ -n "${own_password}" ]; then
             COREVPN_ADMIN_PASSWORD="${own_password}"
         fi
@@ -197,9 +245,7 @@ start_pre() {
         # (its password alone, read in a subshell: never its other
         # settings, e.g. an `export` line, or a variable of this script)
         if [ -f "${env_file}" ]; then
-            COREVPN_ADMIN_PASSWORD="$(unset COREVPN_ADMIN_PASSWORD
-                . "${env_file}"
-                printf '%s' "${COREVPN_ADMIN_PASSWORD:-}")"
+            COREVPN_ADMIN_PASSWORD="$(env_read "${env_file}" COREVPN_ADMIN_PASSWORD)"
         fi
         # (a copy's fallback to the main file: its password alone, never
         # the main config's other settings)
@@ -211,9 +257,7 @@ start_pre() {
             return 1
         fi
         if [ -z "${COREVPN_ADMIN_PASSWORD}" ] && [ -f /etc/corevpn/environment ]; then
-            COREVPN_ADMIN_PASSWORD="$(unset COREVPN_ADMIN_PASSWORD
-                . /etc/corevpn/environment
-                printf '%s' "${COREVPN_ADMIN_PASSWORD:-}")"
+            COREVPN_ADMIN_PASSWORD="$(env_read /etc/corevpn/environment COREVPN_ADMIN_PASSWORD)"
         fi
         # (the CA key's and revocation list's places chosen above, which
         # sourcing the file may have changed, e.g. to an empty value)

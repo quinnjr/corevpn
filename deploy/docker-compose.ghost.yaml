@@ -63,7 +63,10 @@ services:
           # (to a temporary name, renamed once whole and on disk: a crash
           # mid-copy leaves no partial key at $$new, only the temporary
           # one, removed on the next run)
-          cp -P -p "$$old" "$$tmp" || { rm -f "$$tmp"; exit 1; }
+          # (made private from the start, never readable wider while
+          # copied; its owner and times the original's)
+          (umask 077; cp -P --preserve=ownership,timestamps "$$old" "$$tmp") \
+            || { rm -f "$$tmp"; exit 1; }
           # (a copy always has one link: the original is checked again
           # instead, still the very file, with one link, that was checked)
           if [ -L "$$old" ] || [ -L "$$tmp" ] || [ ! -f "$$tmp" ] \
