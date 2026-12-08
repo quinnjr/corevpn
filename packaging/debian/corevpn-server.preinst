@@ -44,7 +44,9 @@ case "$1" in
         # stopped the services on upgrade: the ones it stopped, gone inactive
         # in the minute before this (and since this dpkg started), are noted,
         # for postinst to start again; one the admin had stopped before
-        # stays stopped
+        # stays stopped. When that cannot be read (dpkg's start, or a unit's
+        # stop), the marker is left empty: not known, so postinst starts
+        # every enabled unit instead, as it did before
         if [ -d /run/systemd/system ] \
             && grep -q 'remove|upgrade|deconfigure' /var/lib/dpkg/info/corevpn-server.prerm 2>/dev/null; then
             now="$(date +%s)"
@@ -75,7 +77,7 @@ case "$1" in
             if [ -z "${since}" ]; then
                 : > /run/corevpn-stopped-for-upgrade
             else
-                # (a stop that cannot be read: none noted, as above)
+                # (a stop that cannot be read: not known, as above)
                 if ! note_stopped "${now}" "${since}" > /run/corevpn-stopped-for-upgrade; then
                     : > /run/corevpn-stopped-for-upgrade
                 fi

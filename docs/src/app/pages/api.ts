@@ -36,7 +36,7 @@ import { SeoService } from '../services/seo.service';
 
             <h2 id="overview">API Overview</h2>
             <p>
-              The API is available at <code>https://your-server:8443/api/v1/</code>.
+              The API is available at <code>http://localhost:8080/api/v1/</code> (the web UI's address).
               All responses are JSON formatted.
             </p>
 
@@ -290,7 +290,7 @@ export class ApiComponent implements OnInit {
 
   healthResponse = `ok`;
 
-  statusCheck = `curl -u "admin:$COREVPN_ADMIN_PASSWORD" https://localhost:8443/api/v1/status`;
+  statusCheck = `curl -u "admin:$COREVPN_ADMIN_PASSWORD" http://localhost:8080/api/v1/status`;
 
   statusResponse = `{
   "version": "0.1.0",
@@ -309,12 +309,12 @@ export class ApiComponent implements OnInit {
   }
 }`;
 
-  listClients = `curl -u "admin:$COREVPN_ADMIN_PASSWORD" https://localhost:8443/api/v1/clients`;
+  listClients = `curl -u "admin:$COREVPN_ADMIN_PASSWORD" http://localhost:8080/api/v1/clients`;
 
   createClient = `curl -X POST -u "admin:$COREVPN_ADMIN_PASSWORD" \\
   -H "Content-Type: application/json" \\
   -d '{"name": "my-laptop"}' \\
-  https://localhost:8443/api/v1/clients`;
+  http://localhost:8080/api/v1/clients`;
 
   createClientBody = `{
   "name": "my-laptop",
@@ -336,10 +336,10 @@ export class ApiComponent implements OnInit {
   getClientConfig = `# Download .ovpn file
 curl -u "admin:$COREVPN_ADMIN_PASSWORD" \\
   -o my-laptop.ovpn \\
-  https://localhost:8443/api/v1/clients/client_abc123/config`;
+  http://localhost:8080/api/v1/clients/client_abc123/config`;
 
   revokeClient = `curl -X DELETE -u "admin:$COREVPN_ADMIN_PASSWORD" \\
-  https://localhost:8443/api/v1/clients/client_abc123`;
+  http://localhost:8080/api/v1/clients/client_abc123`;
 
   connectionsResponse = `{
   "connections": [
