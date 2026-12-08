@@ -229,6 +229,18 @@ impl RevocationList {
         match &taken {
             Err(e) if Self::held_by_another(e) => {
                 held.insert(path.to_path_buf());
+                // (a holder stuck since: never told as a brief wait)
+                if recently_held {
+                    return Err(ConfigError::IoError(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        format!(
+                            "{} is still locked by another process, which has held it \
+                             since an earlier wait of {:?} for it timed out",
+                            path.with_extension("json.lock").display(),
+                            timeout
+                        ),
+                    )));
+                }
             }
             _ => {
                 held.remove(path);
@@ -1098,6 +1110,12 @@ mod tests {
         let read = |list: &RevocationList| Ok(list.current_generation("alice"));
         let later = std::time::Instant::now();
         assert!(RevocationList::with_lock_within(&path, short, read).is_err());
+        let later_e = RevocationList::with_lock_within(&path, short, read).unwrap_err();
+        assert!(RevocationList::held_by_another(&later_e));
+        assert!(
+            later_e.to_string().contains("since an earlier wait"),
+            "{later_e}"
+        );
         assert!(
             later.elapsed() < std::time::Duration::from_millis(600),
             "waited in full again while still held"

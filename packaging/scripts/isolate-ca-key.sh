@@ -1315,6 +1315,7 @@ unmask_held() {
 # server, and the web UI bound to it), for an upgrade from a package that
 # stopped them first (which were running is not known)
 start_enabled() {
+    se_main_failed=""
     if [ ! -d /run/systemd/system ]; then
         return 0
     fi
@@ -1345,11 +1346,22 @@ start_enabled() {
                  "(held, see above): start it once that one runs"
             continue
         fi
+        # (the main server's start failed: the web UI, bound to it, stays
+        # stopped, as starting it would start that server again; warned of
+        # once)
+        if [ "${unit}" = corevpn-web.service ] && [ -n "${se_main_failed:-}" ]; then
+            warn "corevpn-web.service stays stopped with corevpn-server.service" \
+                 "(above): start it once that one runs"
+            continue
+        fi
         # (which ran before is not known: every enabled one is started)
         if unit_do start "${unit}" >/dev/null 2>&1; then
             echo "corevpn: ${unit} is enabled, so started after the upgrade (it" \
                  "may not have been running before)" >&2
         else
+            if [ "${unit}" = corevpn-server.service ] && [ -z "${unit_refused}" ]; then
+                se_main_failed=1
+            fi
             start_failed "${unit}"
         fi
     done
@@ -1882,7 +1894,11 @@ restart_running() {
                     main_restarted=1
                 fi
             else
-                if [ "${unit}" = corevpn-server.service ]; then
+                # (failed, not refused by the local policy: the server
+                # stopped, so the web UI bound to it is never started
+                # again; a refused one still runs its old self)
+                if [ "${unit}" = corevpn-server.service ] && [ -z "${unit_refused}" ] \
+                    && ! systemctl is-active --quiet "${unit}" 2>/dev/null; then
                     main_failed=1
                 fi
                 restart_failed "${unit}" "${rr_before}" "${rr_web_before}"

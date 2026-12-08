@@ -1306,23 +1306,33 @@ fn ca_key_environment(server: &ServiceEnvironment) -> ServiceEnvironment {
     env
 }
 
+/// Setup's next step for a client config: issued first, then saved to a
+/// new file this user owns, private (never one root owns in the current
+/// directory, never an existing one written over, e.g. another user's,
+/// and none left empty when issuing fails)
+const CLIENT_STEP: &str = "cfg=\"$(sudo corevpn-server client -u user@example.com --output \
+                           /dev/stdout)\" && (umask 077; set -C; printf '%s\\n' \"$cfg\" > \
+                           user.ovpn)";
+
+/// What setup says before the commands that start the services through an
+/// init system (`init`): the web UI refuses to start without its admin
+/// password, which setup never writes
+fn start_note(init: bool) -> Option<&'static str> {
+    init.then_some(
+        "First set COREVPN_ADMIN_PASSWORD in the environment file beside the config \
+         (/etc/corevpn/environment for the main one): the web UI refuses to start without it. \
+         Then:",
+    )
+}
+
 /// How setup's next steps start the server and the web UI here: through
 /// the init system running (systemd, else OpenRC), else as the deployment
 /// does (e.g. a container's)
 fn start_steps(systemd: bool, openrc: bool) -> Vec<&'static str> {
-    // (the web UI refuses to start without its admin password, which setup
-    // never writes)
-    const PASSWORD: &str = "first set COREVPN_ADMIN_PASSWORD in the environment file beside \
-                            the config (/etc/corevpn/environment for the main one): the web \
-                            UI refuses to start without it";
     if systemd {
-        vec![
-            PASSWORD,
-            "sudo systemctl enable --now corevpn-server corevpn-web",
-        ]
+        vec!["sudo systemctl enable --now corevpn-server corevpn-web"]
     } else if openrc {
         vec![
-            PASSWORD,
             "sudo rc-update add corevpn-server && sudo rc-update add corevpn-web",
             "sudo rc-service corevpn-server start && sudo rc-service corevpn-web start",
         ]
@@ -2012,6 +2022,11 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     // root by hand, which could read the CA key; a client config as a user
     // that can read the CA key, e.g. root, or from the web UI)
     println!("  1. Start the server and the web UI:");
+    if let Some(note) =
+        start_note(Path::new("/run/systemd/system").is_dir() || Path::new("/run/openrc").is_dir())
+    {
+        println!("     {note}");
+    }
     for line in start_steps(
         Path::new("/run/systemd/system").is_dir(),
         Path::new("/run/openrc").is_dir(),
@@ -2024,11 +2039,7 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
         "     {}",
         // (to stdout, into a file this user owns, private, never one root
         // owns in the current directory)
-        style(
-            "(umask 077; sudo corevpn-server client -u user@example.com --output /dev/stdout \
-             > user.ovpn)"
-        )
-        .cyan()
+        style(CLIENT_STEP).cyan()
     );
     println!();
     println!("  3. Import the .ovpn file into your VPN client");
@@ -3545,12 +3556,23 @@ mod tests {
 
     #[test]
     fn setups_next_steps_start_both_services_as_the_host_runs_them() {
-        let systemd = start_steps(true, false);
-        assert!(systemd[0].contains("COREVPN_ADMIN_PASSWORD"), "{systemd:?}");
-        assert!(systemd[1].contains("systemctl enable --now corevpn-server corevpn-web"));
-        let openrc = start_steps(false, true);
-        assert!(openrc[0].contains("COREVPN_ADMIN_PASSWORD"), "{openrc:?}");
-        let openrc = openrc.concat();
+        assert!(
+            start_steps(true, false)[0]
+                .contains("systemctl enable --now corevpn-server corevpn-web")
+        );
+        // (the password said first, as text, never among the commands)
+        assert!(start_note(true).is_some_and(|n| n.contains("COREVPN_ADMIN_PASSWORD")));
+        assert!(start_note(false).is_none());
+        for steps in [start_steps(true, false), start_steps(false, true)] {
+            assert!(steps.iter().all(|s| s.starts_with("sudo ")), "{steps:?}");
+        }
+        // (a client config: saved only once issued, private, never over
+        // an existing file)
+        let issue = CLIENT_STEP.find("sudo corevpn-server client").unwrap();
+        let save = CLIENT_STEP.find("> user.ovpn").unwrap();
+        assert!(issue < save && CLIENT_STEP.contains("&&"), "{CLIENT_STEP}");
+        assert!(CLIENT_STEP.contains("set -C") && CLIENT_STEP.contains("umask 077"));
+        let openrc = start_steps(false, true).concat();
         assert!(openrc.contains("rc-update add corevpn-web"), "{openrc}");
         assert!(openrc.contains("rc-service corevpn-web start"), "{openrc}");
         let none = start_steps(false, false).concat();
