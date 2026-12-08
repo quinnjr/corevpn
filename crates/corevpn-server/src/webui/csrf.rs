@@ -18,6 +18,11 @@ struct CsrfStore {
 /// Most valid tokens kept per session (the oldest are dropped)
 const TOKENS_PER_SESSION: usize = 32;
 
+/// Most sessions kept (the one whose newest token is oldest is dropped): a
+/// client that never sends its cookie back, e.g. a monitoring script, gets
+/// a new session each time, and never grows the store past this
+const SESSIONS: usize = 256;
+
 impl CsrfStore {
     fn generate_token(&mut self, session_id: &str) -> String {
         // Generate random token
@@ -26,6 +31,21 @@ impl CsrfStore {
             .take(32)
             .map(char::from)
             .collect();
+
+        // (a new session past the cap: the stalest dropped first)
+        if !self.tokens.contains_key(session_id) && self.tokens.len() >= SESSIONS {
+            self.cleanup_expired();
+            if self.tokens.len() >= SESSIONS {
+                let stalest = self
+                    .tokens
+                    .iter()
+                    .min_by_key(|(_, tokens)| tokens.iter().map(|(_, at)| *at).max())
+                    .map(|(id, _)| id.clone());
+                if let Some(stalest) = stalest {
+                    self.tokens.remove(&stalest);
+                }
+            }
+        }
 
         // Store with expiration (1 hour)
         let tokens = self.tokens.entry(session_id.to_string()).or_default();
@@ -84,6 +104,33 @@ fn session_from_cookies<'a>(cookies: impl Iterator<Item = &'a str>) -> Option<St
         .map(str::to_string)
 }
 
+/// Whether a request reached the web UI over HTTPS, as a TLS proxy in
+/// front of it says (`X-Forwarded-Proto` or `Forwarded`'s `proto`, its
+/// first hop): then the session cookie is Secure, never sent over plain
+/// HTTP to the same host. (A header claiming it falsely only makes the
+/// cookie stricter.)
+fn reached_over_https(headers: &header::HeaderMap) -> bool {
+    let first = |v: &header::HeaderValue| {
+        v.to_str()
+            .ok()
+            .and_then(|s| s.split(',').next())
+            .map(|s| s.trim().to_ascii_lowercase())
+    };
+    let forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(first)
+        .is_some_and(|p| p == "https");
+    let forwarded = headers
+        .get(header::FORWARDED)
+        .and_then(first)
+        .is_some_and(|hop| {
+            hop.split(';')
+                .filter_map(|pair| pair.trim().split_once('='))
+                .any(|(k, v)| k == "proto" && v.trim_matches('"') == "https")
+        });
+    forwarded_proto || forwarded
+}
+
 /// A new random session id
 fn new_session_id() -> String {
     rand::thread_rng()
@@ -107,11 +154,13 @@ pub async fn session_middleware(mut request: Request, next: Next) -> Response {
         Some(id) => (id, false),
         None => (new_session_id(), true),
     };
+    let secure = reached_over_https(request.headers());
     request.extensions_mut().insert(SessionId(id.clone()));
     let mut response = next.run(request).await;
     if new {
+        let secure = if secure { "; Secure" } else { "" };
         if let Ok(value) = header::HeaderValue::from_str(&format!(
-            "{SESSION_COOKIE}={id}; Path=/; HttpOnly; SameSite=Lax"
+            "{SESSION_COOKIE}={id}; Path=/; HttpOnly; SameSite=Lax{secure}"
         )) {
             response.headers_mut().append(header::SET_COOKIE, value);
         }
@@ -210,10 +259,70 @@ mod tests {
         assert!(again.headers().get(header::SET_COOKIE).is_none());
         let body = axum::body::to_bytes(again.into_body(), 1024).await.unwrap();
         assert_eq!(body, id.as_bytes());
+        // (behind a TLS proxy: Secure too)
+        let mut over_tls = get(None);
+        over_tls.headers_mut().insert(
+            "x-forwarded-proto",
+            header::HeaderValue::from_static("https"),
+        );
+        let secured = router.clone().oneshot(over_tls).await.unwrap();
+        let set = secured
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(set.ends_with("; Secure"), "{set}");
+        let plain = router.clone().oneshot(get(None)).await.unwrap();
+        let set = plain
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(!set.contains("Secure"), "{set}");
         // (another browser: another session)
         let other = router.oneshot(get(None)).await.unwrap();
         let body = axum::body::to_bytes(other.into_body(), 1024).await.unwrap();
         assert_ne!(body, id.as_bytes());
+    }
+
+    #[test]
+    fn sessions_are_capped_and_the_stalest_goes_first() {
+        let mut store = CsrfStore {
+            tokens: HashMap::new(),
+        };
+        let first = store.generate_token("first");
+        for n in 0..SESSIONS * 2 {
+            store.generate_token(&format!("s{n}"));
+        }
+        assert!(store.tokens.len() <= SESSIONS, "{}", store.tokens.len());
+        // (the oldest gone; the newest kept)
+        assert!(!store.validate_token("first", &first));
+        let last = format!("s{}", SESSIONS * 2 - 1);
+        let token = store.generate_token(&last);
+        assert!(store.validate_token(&last, &token));
+        assert!(store.tokens.len() <= SESSIONS);
+    }
+
+    #[test]
+    fn the_session_cookie_is_secure_behind_https() {
+        let with = |name: &'static str, value: &'static str| {
+            let mut headers = header::HeaderMap::new();
+            headers.insert(name, header::HeaderValue::from_static(value));
+            reached_over_https(&headers)
+        };
+        assert!(!reached_over_https(&header::HeaderMap::new()));
+        assert!(with("x-forwarded-proto", "https"));
+        assert!(with("x-forwarded-proto", "HTTPS, http"));
+        assert!(!with("x-forwarded-proto", "http"));
+        assert!(!with("x-forwarded-proto", "http, https"));
+        assert!(with(
+            "forwarded",
+            "for=192.0.2.1;proto=https;by=203.0.113.5"
+        ));
+        assert!(with("forwarded", "proto=\"https\""));
+        assert!(!with("forwarded", "proto=http, proto=https"));
     }
 
     #[test]

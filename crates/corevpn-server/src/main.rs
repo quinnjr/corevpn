@@ -1060,6 +1060,11 @@ fn revoke_failure(e: corevpn_config::ConfigError, path: &Path, user: &str) -> an
             "{e}: the lock file of {path:?} kept being replaced (e.g. a stale lock cleared \
              during an upgrade); {user:?} is NOT revoked: try again shortly"
         )
+    } else if corevpn_config::RevocationList::queued_here(&e) {
+        anyhow::anyhow!(
+            "{e}: this process's own uses of {path:?} held it (e.g. a read stalled on its \
+             mount); {user:?} is NOT revoked: check the list's mount, then try again"
+        )
     } else if corevpn_config::RevocationList::held_by_another(&e) {
         anyhow::anyhow!(
             "{e}: another process (e.g. a revoke still running) holds the lock of {path:?}; \

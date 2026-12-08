@@ -119,7 +119,9 @@ impl RevocationList {
         let (_in_process, taken, capped) = Self::lock_in_tries(path, wait, timeout * 3);
         // (a holder's wait ended by the cap, its last try a moment's, notes
         // nothing; any other outcome is noted, clearing a stale window)
-        let stuck = if capped && taken.as_ref().is_err_and(Self::held_by_another) {
+        let stuck = if (capped && taken.as_ref().is_err_and(Self::held_by_another))
+            || taken.as_ref().is_err_and(Self::queued_here)
+        {
             false
         } else {
             Self::note_attempt(
@@ -153,12 +155,15 @@ impl RevocationList {
                 // older install left another user's: every revocation fails
                 // on it, so said aloud)
                 let lock_path = RevocationList::lock_path_of(path);
+                // (keyed before the notes are locked: a stat on a hung mount
+                // never holds them)
+                let lock_key = list_key(&lock_path);
                 if Self::lock_denied(&e)
                     && lock_path.symlink_metadata().is_ok()
                     && denied_warned()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(list_key(&lock_path))
+                        .insert(lock_key)
                 {
                     tracing::warn!(
                         "Reading {} without its lock: {e}; {} is there but this user \
@@ -387,6 +392,14 @@ impl RevocationList {
             if io.get_ref().is_some_and(|inner| inner.is::<KeptChanging>()))
     }
 
+    /// Whether `e`, a lock never tried, is this process's own other uses of
+    /// the list holding it throughout (e.g. one stalled on a hung mount):
+    /// no other process, nor any holder of the lock file, is to blame
+    pub fn queued_here(e: &ConfigError) -> bool {
+        matches!(e, ConfigError::IoError(io)
+            if io.get_ref().is_some_and(|inner| inner.is::<QueuedHere>()))
+    }
+
     /// Whether `e`, a lock not taken, is one the list's place gives (a
     /// read-only mount, a directory this user cannot write, or others
     /// share, or that is not there, a filesystem without locks, or one full
@@ -419,13 +432,16 @@ impl RevocationList {
     ) -> Result<Self> {
         // (a revocation, the security-critical write, waits the whole
         // `timeout` for another holder, never failing fast as issuing does)
+        // (keyed before the notes are locked: a stat on a hung mount never
+        // holds them, nor every issue waiting on them)
+        let key = list_key(path);
         let (in_process, taken, capped) = Self::lock_in_tries(path, timeout, timeout * 3);
         match taken {
             Ok(lock) => {
                 held_since()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&list_key(path));
+                    .remove(&key);
                 let mut list = Self::load(path)?;
                 change(&mut list);
                 list.save(path)?;
@@ -442,7 +458,7 @@ impl RevocationList {
                     held_since()
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(list_key(path));
+                        .insert(key);
                 }
                 Err(e)
             }
@@ -476,18 +492,51 @@ impl RevocationList {
         let overall = started + wait * 3;
         let queue_deadline = started + queue_limit.max(wait * 3);
         let mut capped = false;
+        // (a holder an earlier try met, and whether its lock kept changing)
+        let mut met_holder: Option<bool> = None;
+        // (a holder told: the whole wait named; or, past the cap, the time
+        // given up after)
+        let holder_error = |changing: bool, capped: bool| {
+            let waited = if capped {
+                format!(
+                    "gave up after {:?} in all, queued behind this \
+                     process's other uses of the list",
+                    started.elapsed()
+                )
+            } else {
+                format!("waited {wait:?}")
+            };
+            let what = if changing {
+                format!("{KEPT_CHANGING} each time it was tried")
+            } else {
+                "is locked by another process".to_string()
+            };
+            let message = format!(
+                "{} {what} ({waited})",
+                RevocationList::lock_path_of(path).display()
+            );
+            let e = if changing {
+                std::io::Error::new(std::io::ErrorKind::WouldBlock, KeptChanging(message))
+            } else {
+                std::io::Error::new(std::io::ErrorKind::WouldBlock, message)
+            };
+            ConfigError::IoError(e)
+        };
         loop {
             let Some(in_process) = in_process_lock_until(queue_deadline) else {
+                // (a holder met before: told as one, never as this queue)
+                if let Some(changing) = met_holder {
+                    return (None, Err(holder_error(changing, true)), true);
+                }
                 let e = std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    format!(
-                        "{} was not tried: this process's other uses of the list held \
-                         it all along (e.g. a read of the list stalled on its mount); \
-                         gave up after {:?} in all, queued behind this process's \
-                         other uses of the list",
+                    std::io::ErrorKind::TimedOut,
+                    QueuedHere(format!(
+                        "{} was never tried: this process's other uses of the list \
+                         held it throughout (e.g. a read of the list stalled on its \
+                         mount); gave up after {:?}",
                         RevocationList::lock_path_of(path).display(),
                         started.elapsed()
-                    ),
+                    )),
                 );
                 return (None, Err(ConfigError::IoError(e)), true);
             };
@@ -498,6 +547,7 @@ impl RevocationList {
             let tried = std::time::Instant::now();
             match Self::lock_within(path, std::time::Duration::from_millis(50).min(left)) {
                 Err(e) if Self::held_by_another(&e) && !left.is_zero() => {
+                    met_holder = Some(Self::kept_changing(&e));
                     drop(in_process);
                     // (the try's own time first, so the pause never runs past
                     // what is left: a short wait is one try and a last one,
@@ -508,33 +558,8 @@ impl RevocationList {
                     left = left.saturating_sub(paused.elapsed());
                 }
                 Err(e) if Self::held_by_another(&e) => {
-                    let changing = Self::kept_changing(&e);
-                    // (the whole wait named; or, past the cap, the time
-                    // given up after)
-                    let waited = if capped {
-                        format!(
-                            "gave up after {:?} in all, queued behind this \
-                             process's other uses of the list",
-                            started.elapsed()
-                        )
-                    } else {
-                        format!("waited {wait:?}")
-                    };
-                    let what = if changing {
-                        format!("{KEPT_CHANGING} each time it was tried")
-                    } else {
-                        "is locked by another process".to_string()
-                    };
-                    let message = format!(
-                        "{} {what} ({waited})",
-                        RevocationList::lock_path_of(path).display()
-                    );
-                    let e = if changing {
-                        std::io::Error::new(std::io::ErrorKind::WouldBlock, KeptChanging(message))
-                    } else {
-                        std::io::Error::new(std::io::ErrorKind::WouldBlock, message)
-                    };
-                    return (Some(in_process), Err(ConfigError::IoError(e)), capped);
+                    let e = holder_error(Self::kept_changing(&e), capped);
+                    return (Some(in_process), Err(e), capped);
                 }
                 taken => return (Some(in_process), taken, capped),
             }
@@ -1105,6 +1130,19 @@ pub enum StaleLock {
     Replaced,
 }
 
+/// A lock never tried, this process's other uses of the list holding it
+/// throughout (see [`RevocationList::queued_here`]): told by its type
+#[derive(Debug)]
+pub struct QueuedHere(pub String);
+
+impl std::fmt::Display for QueuedHere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for QueuedHere {}
+
 /// A list's lock file refused for what it is (see
 /// [`RevocationList::lock_is_bad`]): told by its type
 #[derive(Debug)]
@@ -1440,12 +1478,15 @@ mod tests {
         let revoked_in = asked.elapsed();
         stop.send(()).unwrap();
         stalled.join().unwrap();
-        // (both given up, told as queued behind this process, in bounded time)
+        // (both given up, told as queued behind this process, never as
+        // another holding the lock, in bounded time)
         for (e, took) in [
             (issued.unwrap_err(), issued_in),
             (revoked.unwrap_err(), revoked_in),
         ] {
-            assert!(RevocationList::held_by_another(&e), "{e}");
+            assert!(RevocationList::queued_here(&e), "{e}");
+            assert!(!RevocationList::held_by_another(&e), "{e}");
+            assert!(!RevocationList::expected_lock_failure(&e), "{e}");
             assert!(e.to_string().contains("this process's other uses"), "{e}");
             assert!(took < std::time::Duration::from_secs(3), "{took:?}");
         }
@@ -1456,6 +1497,34 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains(&list_key(&path))
         );
+    }
+
+    #[test]
+    fn a_holder_met_before_the_queue_stalled_is_told_as_one() {
+        let _serial = timing_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        // (another holder of the lock file throughout)
+        let _held = RevocationList::lock(&path).unwrap();
+        // (and, after the first try, a use here stalled under the
+        // process-wide lock until told to stop)
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let stalled = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let in_process = in_process_lock();
+            let _ = stopped.recv();
+            drop(in_process);
+        });
+        let e =
+            RevocationList::update_within(&path, std::time::Duration::from_millis(100), |list| {
+                list.revoke("alice")
+            })
+            .unwrap_err();
+        stop.send(()).unwrap();
+        stalled.join().unwrap();
+        assert!(RevocationList::held_by_another(&e), "{e}");
+        assert!(!RevocationList::queued_here(&e), "{e}");
+        assert!(e.to_string().contains("locked by another process"), "{e}");
     }
 
     #[test]

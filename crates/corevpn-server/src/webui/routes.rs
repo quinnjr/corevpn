@@ -144,6 +144,11 @@ impl ClientsQuery {
                      name the lists so neither is the other's lock. The client is NOT \
                      revoked."
                 }
+                "revoke_queued" => {
+                    "Revocation FAILED: the web UI's other uses of the revoked-clients list \
+                     held it throughout (e.g. a read stalled on its mount): see the server \
+                     log, check the list's mount, and try again. The client is NOT revoked."
+                }
                 "revoke_bad_lock" => {
                     "Revocation FAILED: the revoked-clients list's lock file is a link, has \
                      other names, or is no regular file: see the server log for its path, \
@@ -399,6 +404,8 @@ fn revoke_failure(e: &corevpn_config::ConfigError) -> &'static str {
         "revoke_bad_lock"
     } else if corevpn_config::RevocationList::kept_changing(e) {
         "revoke_changing"
+    } else if corevpn_config::RevocationList::queued_here(e) {
+        "revoke_queued"
     } else if corevpn_config::RevocationList::held_by_another(e) {
         "revoke_locked"
     } else {
@@ -727,6 +734,13 @@ fn generation_failure(e: &corevpn_config::ConfigError) -> (u16, &'static str) {
             "The revocation list's lock file is a link, has other names, or is no \
              regular file, so nothing is issued: see the server log for its path, and \
              remove it (it is made afresh)",
+        )
+    } else if corevpn_config::RevocationList::queued_here(e) {
+        (
+            503,
+            "The web UI's other uses of the revocation list held it throughout (e.g. a \
+             read stalled on its mount), so nothing is issued: see the server log, check \
+             the list's mount, and try again",
         )
     } else if corevpn_config::RevocationList::kept_changing(e) {
         (
@@ -1273,6 +1287,20 @@ mod tests {
             Some(Notice::Error(text)) if text.contains("NOT revoked") && text.contains("remove it")
         ));
         assert_eq!(super::generation_failure(&bad).0, 503);
+        // (this process's own uses holding the list: said so, never another
+        // process blamed)
+        let queued = corevpn_config::ConfigError::IoError(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            corevpn_config::revocation::QueuedHere("x was never tried".into()),
+        ));
+        assert_eq!(super::revoke_failure(&queued), "revoke_queued");
+        assert!(matches!(
+            query(None, Some("revoke_queued")).notice(),
+            Some(Notice::Error(text)) if text.contains("NOT revoked") && !text.contains("another process")
+        ));
+        let (status, said) = super::generation_failure(&queued);
+        assert_eq!(status, 503);
+        assert!(!said.contains("another process"), "{said}");
         // (a lock file that kept changing: no holder, said so)
         let changing = corevpn_config::ConfigError::IoError(std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
