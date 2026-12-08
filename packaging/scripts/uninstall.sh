@@ -75,8 +75,13 @@ fi
 echo "Removing OpenRC scripts..."
 rm -f /etc/init.d/corevpn-server
 rm -f /etc/init.d/corevpn-web
-rm -f /etc/conf.d/corevpn-server
-rm -f /etc/conf.d/corevpn-web
+# (the conf.d files are the admin's settings, e.g. the CA key's and
+# revocation list's places the upgrade may have written there, which a
+# reinstall keeps: removed only with --purge, as /etc/corevpn is)
+if [[ "${PURGE}" == "true" ]]; then
+    rm -f /etc/conf.d/corevpn-server
+    rm -f /etc/conf.d/corevpn-web
+fi
 
 # Purge data if requested
 if [[ "${PURGE}" == "true" ]]; then

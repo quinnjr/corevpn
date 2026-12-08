@@ -82,21 +82,26 @@ interface DeploymentOption {
                 <span class="text-sm text-slate-500">terminal</span>
               </div>
               <div class="p-6 font-mono text-sm leading-relaxed">
-                <div class="text-slate-500"># Quick start with Docker</div>
+                <div class="text-slate-500"># Quick start with Docker Compose</div>
                 <div class="mt-2">
                   <span class="text-cyan-400">$</span>
-                  <span class="text-white"> docker run -d --name corevpn \\</span>
+                  <span class="text-white"> cd corevpn/deploy</span>
                 </div>
-                <div class="pl-4 text-white">-p 1194:1194/udp -p 8443:8443 \\</div>
-                <div class="pl-4 text-white">-e COREVPN_GHOST_MODE=true \\</div>
-                <div class="pl-4 text-white">ghcr.io/quinnjr/corevpn:latest</div>
+                <div>
+                  <span class="text-cyan-400">$</span>
+                  <span class="text-white"> docker compose run --rm corevpn-setup</span>
+                </div>
+                <div>
+                  <span class="text-cyan-400">$</span>
+                  <span class="text-white"> docker compose up -d</span>
+                </div>
                 <div class="mt-4 text-emerald-400">
                   <fa-icon [icon]="['fas', 'check']" class="mr-1"></fa-icon>
                   CoreVPN server started on port 1194
                 </div>
                 <div class="text-emerald-400">
                   <fa-icon [icon]="['fas', 'check']" class="mr-1"></fa-icon>
-                  Admin UI available at https://localhost:8443
+                  Web UI available at http://localhost:8080
                 </div>
                 <div class="text-purple-400">
                   <fa-icon [icon]="['fas', 'ghost']" class="mr-1"></fa-icon>
@@ -341,7 +346,7 @@ export class HomeComponent implements OnInit {
     },
     {
       question: 'How do I deploy CoreVPN?',
-      answer: 'CoreVPN can be deployed using Docker, Kubernetes with Helm, or native packages (DEB/RPM). The quickest way is: docker run -d -p 1194:1194/udp ghcr.io/quinnjr/corevpn:latest',
+      answer: 'CoreVPN can be deployed using Docker, Kubernetes with Helm, or native packages (DEB/RPM). The quickest way is the Docker Compose file in the repository: docker compose run --rm corevpn-setup once, then docker compose up -d, with the admin password for the web UI in deploy/.env',
     },
     {
       question: 'Does CoreVPN support OAuth2 and SAML?',

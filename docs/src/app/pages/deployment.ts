@@ -38,8 +38,8 @@ import { SeoService } from '../services/seo.service';
 
             <h2 id="docker">Docker Deployment</h2>
             <p>
-              The fastest way to deploy CoreVPN. Our container images are based on
-              hardened Alpine Linux with minimal attack surface.
+              The repository's Compose file runs the VPN server and the web UI in separate
+              containers: the server never holds the CA key or the admin password.
             </p>
 
             <h3>Quick Start</h3>
@@ -47,12 +47,12 @@ import { SeoService } from '../services/seo.service';
               language="bash"
               [code]="dockerQuick" />
 
-            <h3>Docker Compose (Recommended)</h3>
+            <h3>Ghost Mode</h3>
             <p>
-              For production deployments, use Docker Compose for easier management:
+              For zero logging, use <code>deploy/docker-compose.ghost.yaml</code>:
             </p>
             <app-code-block
-              language="yaml"
+              language="bash"
               [code]="dockerCompose" />
 
             <app-callout type="info" title="Persistent Data">
@@ -221,41 +221,22 @@ export class DeploymentComponent implements OnInit {
     { icon: '📦', title: 'Packages', description: 'DEB/RPM', link: '/deployment/packages' },
   ];
 
-  dockerQuick = `docker run -d --name corevpn \\
-  --cap-add NET_ADMIN \\
-  --sysctl net.ipv4.ip_forward=1 \\
-  -p 1194:1194/udp \\
-  -p 8443:8443 \\
-  -v corevpn-config:/etc/corevpn \\
-  -v corevpn-data:/var/lib/corevpn \\
-  -e COREVPN_GHOST_MODE=true \\
-  ghcr.io/quinnjr/corevpn:latest`;
+  dockerQuick = `git clone https://github.com/quinnjr/corevpn.git && cd corevpn/deploy
 
-  dockerCompose = `version: '3.8'
+# The web UI's admin password, kept in .env, private, which Compose reads
+(umask 077; printf 'COREVPN_ADMIN_PASSWORD=%s\\n' "$(openssl rand -base64 32)" > .env)
+cat .env
 
-services:
-  corevpn:
-    image: ghcr.io/quinnjr/corevpn:latest
-    container_name: corevpn
-    restart: unless-stopped
-    cap_add:
-      - NET_ADMIN
-    sysctls:
-      - net.ipv4.ip_forward=1
-    ports:
-      - "1194:1194/udp"
-      - "8443:8443"
-    volumes:
-      - ./config:/etc/corevpn
-      - ./data:/var/lib/corevpn
-    environment:
-      - COREVPN_GHOST_MODE=true
-      - COREVPN_LOG_LEVEL=info
-    healthcheck:
-      test: ["CMD", "corevpn-cli", "status"]
-      interval: 30s
-      timeout: 10s
-      retries: 3`;
+# Once: create the config and PKI, with the CA key in a volume only the
+# web UI mounts
+docker compose run --rm corevpn-setup
+
+# The VPN server, and the web UI that issues client configs
+docker compose up -d`;
+
+  dockerCompose = `cd corevpn/deploy
+docker compose -f docker-compose.ghost.yaml run --rm corevpn-admin
+docker compose -f docker-compose.ghost.yaml up -d`;
 
   helmInstall = `# Add the Helm repository (if published)
 helm repo add corevpn https://charts.pegasusheavy.com

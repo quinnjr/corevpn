@@ -50,10 +50,12 @@ import { SeoService } from '../services/seo.service';
               </app-callout>
 
               <section id="quick-start" aria-labelledby="quick-start-heading">
-                <h2 id="quick-start-heading">Quick Start with Docker</h2>
+                <h2 id="quick-start-heading">Quick Start with Docker Compose</h2>
                 <p>
-                  The fastest way to get started is with Docker. This single command will start
-                  CoreVPN with sensible defaults:
+                  The repository's Compose file runs the VPN server and the web UI in separate
+                  containers, so the server never holds the CA key or the admin password. It
+                  builds the image from the checkout (a Rust release build: the first run takes
+                  a while):
                 </p>
 
                 <app-code-block
@@ -61,32 +63,29 @@ import { SeoService } from '../services/seo.service';
                   [code]="dockerQuickStart" />
 
                 <p>
-                  This starts the VPN server on port 1194 (UDP) and the admin interface on port 8443.
-                  Ghost mode is enabled by default for maximum privacy.
+                  This starts the VPN server on port 1194 (UDP) and the web UI on
+                  <code>http://localhost:8080</code>. A bare <code>docker run</code> of the image
+                  has no config or PKI to start from.
                 </p>
               </section>
 
               <section id="docker-compose" aria-labelledby="docker-compose-heading">
-                <h2 id="docker-compose-heading">Docker Compose</h2>
+                <h2 id="docker-compose-heading">Ghost Mode with Docker Compose</h2>
                 <p>
-                  For persistent configuration and easier management, use Docker Compose:
+                  For zero logging, use <code>deploy/docker-compose.ghost.yaml</code>, where only
+                  the one-shot <code>corevpn-admin</code> container holds the CA key:
                 </p>
 
                 <app-code-block
-                  language="yaml"
-                  [code]="dockerCompose" />
-
-                <p>Start the services:</p>
-                <app-code-block
                   language="bash"
-                  [code]="'docker compose up -d'" />
+                  [code]="dockerCompose" />
               </section>
 
               <section id="access-admin" aria-labelledby="access-admin-heading">
                 <h2 id="access-admin-heading">Access the Admin Interface</h2>
                 <p>
-                  Once running, access the admin interface at
-                  <code>https://localhost:8443</code>. The default credentials are:
+                  Once running, access the web UI at
+                  <code>http://localhost:8080</code> with:
                 </p>
 
                 <div class="card my-6">
@@ -98,15 +97,16 @@ import { SeoService } from '../services/seo.service';
                       </tr>
                       <tr>
                         <td class="font-medium text-slate-300">Password</td>
-                        <td><code>admin</code> (change immediately!)</td>
+                        <td>the one in <code>deploy/.env</code> (<code>COREVPN_ADMIN_PASSWORD</code>)</td>
                       </tr>
                     </tbody>
                   </table>
                 </div>
 
                 <app-callout type="warning" title="Security Notice">
-                  Change the default admin credentials immediately after first login.
-                  In production, configure proper authentication via OAuth2 or SAML.
+                  There is no default password: without one, or with one this project ever
+                  published as an example, the web UI refuses to start. Use a random one, e.g.
+                  from <code>openssl rand -base64 32</code>.
                 </app-callout>
               </section>
 
@@ -210,32 +210,26 @@ export class GettingStartedComponent implements OnInit {
     },
   ];
 
-  dockerQuickStart = `docker run -d --name corevpn \\
-  -p 1194:1194/udp \\
-  -p 8443:8443 \\
-  -e COREVPN_GHOST_MODE=true \\
-  ghcr.io/quinnjr/corevpn:latest`;
+  dockerQuickStart = `git clone https://github.com/quinnjr/corevpn.git && cd corevpn/deploy
 
-  dockerCompose = `version: '3.8'
+# The web UI's admin password, kept in .env, private, which Compose reads
+(umask 077; printf 'COREVPN_ADMIN_PASSWORD=%s\\n' "$(openssl rand -base64 32)" > .env)
+cat .env
 
-services:
-  corevpn:
-    image: ghcr.io/quinnjr/corevpn:latest
-    container_name: corevpn
-    restart: unless-stopped
-    ports:
-      - "1194:1194/udp"
-      - "8443:8443"
-    volumes:
-      - ./config:/etc/corevpn
-      - ./data:/var/lib/corevpn
-    environment:
-      - COREVPN_GHOST_MODE=true
-      - COREVPN_LOG_LEVEL=info
-    cap_add:
-      - NET_ADMIN
-    sysctls:
-      - net.ipv4.ip_forward=1`;
+# Once: create the config and PKI, with the CA key in a volume only the
+# web UI mounts
+docker compose run --rm corevpn-setup
+
+# The VPN server, and the web UI that issues client configs
+docker compose up -d`;
+
+  dockerCompose = `cd corevpn/deploy
+
+# Once: create the config and PKI (the CA key only in corevpn-admin's volume)
+docker compose -f docker-compose.ghost.yaml run --rm corevpn-admin
+
+# The VPN server, with no logging
+docker compose -f docker-compose.ghost.yaml up -d`;
 
   cliGenerate = `# Generate a new client configuration
 docker exec corevpn corevpn-cli client create --name "my-laptop"
@@ -279,12 +273,12 @@ open my-laptop.ovpn`;
       'Learn how to deploy CoreVPN VPN server using Docker in just a few steps.',
       [
         {
-          name: 'Run the Docker container',
-          text: 'Run: docker run -d --name corevpn -p 1194:1194/udp -p 8443:8443 -e COREVPN_GHOST_MODE=true ghcr.io/quinnjr/corevpn:latest',
+          name: 'Start CoreVPN with Docker Compose',
+          text: 'In the repository\'s deploy directory, write a random COREVPN_ADMIN_PASSWORD to .env, run docker compose run --rm corevpn-setup once, then docker compose up -d',
         },
         {
           name: 'Access the admin interface',
-          text: 'Open https://localhost:8443 in your browser and login with admin/admin',
+          text: 'Open http://localhost:8080 in your browser and sign in as admin with the password in .env',
         },
         {
           name: 'Generate client configuration',

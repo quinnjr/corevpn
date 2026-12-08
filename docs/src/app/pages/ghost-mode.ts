@@ -341,10 +341,13 @@ export class GhostModeComponent implements OnInit {
 # Ghost Mode - no logging whatsoever
 mode = "none"`;
 
-  dockerGhost = `docker run -d --name corevpn \\
-  -p 1194:1194/udp \\
-  -e COREVPN_GHOST_MODE=true \\
-  ghcr.io/quinnjr/corevpn:latest`;
+  dockerGhost = `cd corevpn/deploy
+
+# Once: create the config and PKI (the CA key only in corevpn-admin's volume)
+docker compose -f docker-compose.ghost.yaml run --rm corevpn-admin
+
+# The VPN server, with no logging
+docker compose -f docker-compose.ghost.yaml up -d`;
 
   k8sGhost = `# Using the ghost mode values file
 helm install corevpn ./deploy/helm/corevpn \\

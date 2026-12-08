@@ -19,8 +19,9 @@ pub const ADMIN_USERNAME: &str = "admin";
 /// Passwords this project published, which anyone could sign in with: the
 /// literal text an older `install.sh` hint wrote (single-quoted, so never
 /// run), the Compose file's old default, the placeholders older package
-/// hints printed, and those the Kubernetes manifests still hold for the
-/// admin to replace (applied unchanged, the web UI refuses to start)
+/// hints printed, those the Kubernetes manifests still hold for the admin
+/// to replace (applied unchanged, the web UI refuses to start), and the
+/// docs site's old default and API examples
 const PUBLISHED_PASSWORDS: &[&str] = &[
     "$(openssl rand -base64 32)",
     "changeme",
@@ -28,6 +29,8 @@ const PUBLISHED_PASSWORDS: &[&str] = &[
     "your-password",
     "CHANGE_ME_GENERATE_SECURE_PASSWORD",
     "YOUR_PASSWORD_HERE",
+    "admin",
+    "password",
 ];
 
 /// Why `password` cannot be the admin password, if it cannot: empty (which
@@ -47,12 +50,23 @@ pub fn password_problem(password: &str) -> Option<&'static str> {
 }
 
 /// Why the configured admin password cannot be used, if it cannot: unset,
-/// empty, or published (see [`password_problem`])
+/// not UTF-8, empty, or published (see [`password_problem`])
 pub fn auth_problem() -> Option<&'static str> {
-    match get_admin_password() {
-        None => Some("is not set"),
-        Some(password) => password_problem(&password),
+    problem_of(std::env::var(ADMIN_PASSWORD_ENV))
+}
+
+/// [`auth_problem`] for `value`, the variable as read
+fn problem_of(value: Result<String, std::env::VarError>) -> Option<&'static str> {
+    match value {
+        Err(std::env::VarError::NotPresent) => Some("is not set"),
+        Err(std::env::VarError::NotUnicode(_)) => Some("is not valid UTF-8"),
+        Ok(password) => password_problem(&password),
     }
+}
+
+/// What a request is told when the admin password cannot be used, given why
+fn refusal(problem: &str) -> String {
+    format!("Admin password {problem}: set {ADMIN_PASSWORD_ENV} to a random password.")
 }
 
 /// Get the configured admin password
@@ -71,9 +85,7 @@ pub async fn require_auth(request: Request<Body>, next: Next) -> Response<Body> 
         (Some(p), None) => p,
         (_, problem) => {
             let problem = problem.unwrap_or("is not set");
-            return unauthorized_response(Some(&format!(
-                "Admin password {problem}: set {ADMIN_PASSWORD_ENV} to a random password."
-            )));
+            return unauthorized_response(Some(&refusal(problem)));
         }
     };
 
@@ -146,11 +158,33 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_password_that_cannot_be_used_is_told_why() {
+        use std::env::VarError;
+        assert_eq!(
+            super::problem_of(Err(VarError::NotPresent)),
+            Some("is not set")
+        );
+        assert_eq!(
+            super::problem_of(Err(VarError::NotUnicode(std::ffi::OsString::from("x")))),
+            Some("is not valid UTF-8")
+        );
+        assert_eq!(super::problem_of(Ok(String::new())), Some("is empty"));
+        assert_eq!(super::problem_of(Ok("Zk3+q0r1/aB9xYw=".to_string())), None);
+        let said = super::refusal("is empty");
+        assert!(
+            said.starts_with("Admin password is empty: set COREVPN_ADMIN_PASSWORD"),
+            "{said}"
+        );
+    }
+
+    #[test]
     fn a_published_or_empty_password_is_refused() {
         assert!(super::password_problem("").is_some());
         assert!(super::password_problem("  ").is_some());
         assert!(super::password_problem("$(openssl rand -base64 32)").is_some());
         assert!(super::password_problem("changeme").is_some());
+        assert!(super::password_problem("admin").is_some());
+        assert!(super::password_problem("password").is_some());
         // (every placeholder a hint or manifest printed)
         for placeholder in [
             "your-secure-password",
