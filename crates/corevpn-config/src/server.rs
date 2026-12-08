@@ -366,17 +366,28 @@ pub fn is_mount_point(path: &Path) -> bool {
     let Ok(real) = path.canonicalize() else {
         return false;
     };
-    let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+    // (bytes, never text: one mount whose name is not UTF-8 never hides
+    // every other)
+    let Ok(info) = std::fs::read("/proc/self/mountinfo") else {
         return false;
     };
-    info.lines()
-        .filter_map(|line| line.split(' ').nth(4))
-        .any(|point| Path::new(&unescape_mountinfo(point)) == real)
+    lists_mount_point(&info, &real)
+}
+
+/// Whether mountinfo `info` lists `real` as a mount point, compared byte
+/// for byte
+fn lists_mount_point(info: &[u8], real: &Path) -> bool {
+    #[cfg(unix)]
+    let real = std::os::unix::ffi::OsStrExt::as_bytes(real.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    let real = real.to_string_lossy().into_owned().into_bytes();
+    info.split(|&b| b == b'\n')
+        .filter_map(|line| line.split(|&b| b == b' ').nth(4))
+        .any(|point| unescape_mountinfo(point) == real)
 }
 
 /// A mountinfo field with its octal escapes (`\040` for a blank) decoded
-fn unescape_mountinfo(field: &str) -> String {
-    let bytes = field.as_bytes();
+fn unescape_mountinfo(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -402,7 +413,7 @@ fn unescape_mountinfo(field: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// Whether `text` assigns `var` on an `export` line
@@ -3142,14 +3153,24 @@ mod tests {
 
     #[test]
     fn mountinfo_escapes_beyond_a_byte_are_kept_as_written() {
-        assert_eq!(super::unescape_mountinfo("/a\\040b"), "/a b");
-        assert_eq!(
-            super::unescape_mountinfo("/a\\377"),
-            String::from_utf8_lossy(b"/a\xff")
-        );
+        assert_eq!(super::unescape_mountinfo(b"/a\\040b"), b"/a b");
+        assert_eq!(super::unescape_mountinfo(b"/a\\377"), b"/a\xff");
         // (\400 and up are no byte: kept, never overflowing)
-        assert_eq!(super::unescape_mountinfo("/a\\500b"), "/a\\500b");
-        assert_eq!(super::unescape_mountinfo("/a\\777"), "/a\\777");
+        assert_eq!(super::unescape_mountinfo(b"/a\\500b"), b"/a\\500b");
+        assert_eq!(super::unescape_mountinfo(b"/a\\777"), b"/a\\777");
+    }
+
+    #[test]
+    fn a_mount_named_in_another_encoding_hides_no_other() {
+        // (a Latin-1 label, not UTF-8, on one line; the config bind-mounted
+        // on another)
+        let info = b"36 35 98:0 / /media/caf\xe9 rw - vfat /dev/sdb1 rw\n\
+                     37 35 98:0 /c /etc/corevpn/config.toml rw - ext4 /dev/sda1 rw\n";
+        assert!(super::lists_mount_point(
+            info,
+            Path::new("/etc/corevpn/config.toml")
+        ));
+        assert!(!super::lists_mount_point(info, Path::new("/etc/corevpn")));
     }
 
     #[test]
@@ -3578,10 +3599,10 @@ mod tests {
     #[test]
     fn mountinfo_escapes_are_decoded() {
         assert_eq!(
-            unescape_mountinfo("/etc/core\\040vpn/config.toml"),
-            "/etc/core vpn/config.toml"
+            unescape_mountinfo(b"/etc/core\\040vpn/config.toml"),
+            b"/etc/core vpn/config.toml"
         );
-        assert_eq!(unescape_mountinfo("/a\\b\\0"), "/a\\b\\0");
+        assert_eq!(unescape_mountinfo(b"/a\\b\\0"), b"/a\\b\\0");
         assert!(is_mount_point(Path::new("/")));
         assert!(!is_mount_point(Path::new("/nonexistent-corevpn-test")));
     }
