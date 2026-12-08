@@ -3,12 +3,29 @@ set -e
 
 case "$1" in
     upgrade)
-        # An older package's prerm (still in place now) stopped the services
-        # on upgrade: postinst starts the enabled ones (which were running is
-        # not known)
+        # An older package's prerm (run just before this) stopped the
+        # services on upgrade: the ones it stopped, gone inactive in the last
+        # ten minutes, are noted, for postinst to start again; one the admin
+        # had stopped before stays stopped
         if [ -d /run/systemd/system ] \
             && grep -q 'remove|upgrade|deconfigure' /var/lib/dpkg/info/corevpn-server.prerm 2>/dev/null; then
-            : > /run/corevpn-stopped-for-upgrade
+            now="$(date +%s)"
+            {
+                echo recorded
+                for unit in corevpn-server.service corevpn-web.service; do
+                    if systemctl is-active --quiet "${unit}" 2>/dev/null; then
+                        continue
+                    fi
+                    when="$(TZ=UTC systemctl show -p InactiveEnterTimestamp --value "${unit}" 2>/dev/null)"
+                    if [ -z "${when}" ]; then
+                        continue
+                    fi
+                    at="$(TZ=UTC date -d "${when}" +%s 2>/dev/null)" || continue
+                    if [ "$((now - at))" -ge 0 ] && [ "$((now - at))" -lt 600 ]; then
+                        echo "${unit}"
+                    fi
+                done
+            } > /run/corevpn-stopped-for-upgrade
         fi
         ;;
 

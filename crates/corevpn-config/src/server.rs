@@ -380,12 +380,20 @@ fn unescape_mountinfo(field: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        // (three octal digits, a byte's worth: \000 to \377; any other
+        // backslash kept as it is)
         let octal = bytes
             .get(i + 1..i + 4)
-            .filter(|d| d.iter().all(|b| (b'0'..=b'7').contains(b)));
+            .filter(|d| d.iter().all(|b| (b'0'..=b'7').contains(b)))
+            .and_then(|d| {
+                let value = d
+                    .iter()
+                    .fold(0u32, |value, digit| value * 8 + u32::from(digit - b'0'));
+                u8::try_from(value).ok()
+            });
         match (bytes[i], octal) {
-            (b'\\', Some(d)) => {
-                out.push((d[0] - b'0') * 64 + (d[1] - b'0') * 8 + (d[2] - b'0'));
+            (b'\\', Some(byte)) => {
+                out.push(byte);
                 i += 4;
             }
             (b, _) => {
@@ -3130,6 +3138,18 @@ mod tests {
             );
             assert!(super::escapes(key, &data));
         }
+    }
+
+    #[test]
+    fn mountinfo_escapes_beyond_a_byte_are_kept_as_written() {
+        assert_eq!(super::unescape_mountinfo("/a\\040b"), "/a b");
+        assert_eq!(
+            super::unescape_mountinfo("/a\\377"),
+            String::from_utf8_lossy(b"/a\xff")
+        );
+        // (\400 and up are no byte: kept, never overflowing)
+        assert_eq!(super::unescape_mountinfo("/a\\500b"), "/a\\500b");
+        assert_eq!(super::unescape_mountinfo("/a\\777"), "/a\\777");
     }
 
     #[test]

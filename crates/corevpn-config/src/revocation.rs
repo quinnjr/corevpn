@@ -90,7 +90,21 @@ impl RevocationList {
             // (one its place gives, e.g. a read-only mount: read past
             // quietly, as issuing only reads the list)
             Err(e) if Self::expected_lock_failure(&e) => {
-                tracing::debug!("Reading {} without its lock: {e}", path.display());
+                // (a lock file there that this user cannot open, e.g. one an
+                // older install left another user's: every revocation fails
+                // on it, so said aloud)
+                let lock_path = path.with_extension("json.lock");
+                if Self::lock_denied(&e) && lock_path.symlink_metadata().is_ok() {
+                    tracing::warn!(
+                        "Reading {} without its lock: {e}; {} is there but this user \
+                         cannot open it, so every revocation fails until it is this \
+                         user's or removed",
+                        path.display(),
+                        lock_path.display()
+                    );
+                } else {
+                    tracing::debug!("Reading {} without its lock: {e}", path.display());
+                }
                 None
             }
             // (a lock refused for what it is: refused, as `update` does)
@@ -104,6 +118,13 @@ impl RevocationList {
     /// holder of the list's `.lock` file
     pub fn held_by_another(e: &ConfigError) -> bool {
         matches!(e, ConfigError::IoError(io) if io.kind() == std::io::ErrorKind::WouldBlock)
+    }
+
+    /// Whether `e`, a lock not taken, is one this user was denied: its lock
+    /// file, or the directory it would be made in, is not this user's to
+    /// open
+    pub fn lock_denied(e: &ConfigError) -> bool {
+        matches!(e, ConfigError::IoError(io) if io.kind() == std::io::ErrorKind::PermissionDenied)
     }
 
     /// Whether `e`, a lock not taken, is one whose lock file kept changing

@@ -1005,7 +1005,14 @@ async fn run_doctor(
 /// with `e`: a lock another process holds says to try again, never taken
 /// for a list that could not be written
 fn revoke_failure(e: corevpn_config::ConfigError, path: &Path, user: &str) -> anyhow::Error {
-    if corevpn_config::RevocationList::kept_changing(&e) {
+    if corevpn_config::RevocationList::lock_denied(&e) {
+        anyhow::anyhow!(
+            "{e}: this user cannot open the lock file of {path:?} ({:?}), or make it \
+             (e.g. a lock an older install left another user's): give it to this user, or \
+             remove it; {user:?} is NOT revoked",
+            path.with_extension("json.lock")
+        )
+    } else if corevpn_config::RevocationList::kept_changing(&e) {
         anyhow::anyhow!(
             "{e}: the lock file of {path:?} kept being replaced (e.g. a stale lock cleared \
              during an upgrade); {user:?} is NOT revoked: try again shortly"
@@ -1031,8 +1038,14 @@ mod tests {
             "alice",
         );
         assert!(format!("{held:#}").contains("try again"));
-        let other = super::revoke_failure(
+        let denied = super::revoke_failure(
             corevpn_config::ConfigError::IoError(std::io::ErrorKind::PermissionDenied.into()),
+            path,
+            "alice",
+        );
+        assert!(format!("{denied:#}").contains("revoked-clients.json.lock"));
+        let other = super::revoke_failure(
+            corevpn_config::ConfigError::IoError(std::io::ErrorKind::StorageFull.into()),
             path,
             "alice",
         );

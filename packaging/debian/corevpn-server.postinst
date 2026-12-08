@@ -82,13 +82,19 @@ case "$1" in
             # an environment file was refused: isolate-ca-key said how to
             # fix it)
             /usr/lib/corevpn/isolate-ca-key --restart-running || true
-            # (an older package's prerm stopped them first: which were
-            # running is not known, so the enabled ones are started)
+            # (an older package's prerm stopped them first: the ones it
+            # stopped, as preinst noted, are started again; with no note of
+            # which, e.g. written by an older preinst, the enabled ones)
             if [ -e /run/corevpn-stopped-for-upgrade ]; then
+                if [ "$(head -n 1 /run/corevpn-stopped-for-upgrade)" = recorded ]; then
+                    COREVPN_STOPPED_UNITS="$(tail -n +2 /run/corevpn-stopped-for-upgrade)"
+                    export COREVPN_STOPPED_UNITS
+                fi
                 rm -f /run/corevpn-stopped-for-upgrade
                 /usr/lib/corevpn/isolate-ca-key --start-enabled || true
+                unset COREVPN_STOPPED_UNITS
                 echo "corevpn: the previous package stopped corevpn-server and" \
-                     "corevpn-web for this upgrade; each enabled one's start is" \
+                     "corevpn-web for this upgrade; each one started again is" \
                      "named above: start any other you run" >&2
             fi
         fi

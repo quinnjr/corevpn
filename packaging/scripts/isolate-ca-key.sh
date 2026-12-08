@@ -1323,6 +1323,13 @@ start_enabled() {
         if ! systemctl is-enabled --quiet "${unit}" 2>/dev/null; then
             continue
         fi
+        # (only the ones the old package stopped, where its preinst noted
+        # them (COREVPN_STOPPED_UNITS, one per line): one the admin had
+        # stopped before stays stopped)
+        if [ -n "${COREVPN_STOPPED_UNITS+set}" ] \
+            && ! printf '%s\n' "${COREVPN_STOPPED_UNITS}" | grep -qxF "${unit}"; then
+            continue
+        fi
         # (after a refused environment file, nothing was moved for the web
         # UI's new user: started, it could neither issue nor revoke)
         if [ "${unit}" = corevpn-web.service ] && [ -f "${ENV_REFUSED}" ]; then
@@ -1355,10 +1362,13 @@ start_enabled() {
                  "(above): start it once that one runs"
             continue
         fi
-        # (which ran before is not known: every enabled one is started)
         if unit_do start "${unit}" >/dev/null 2>&1; then
-            echo "corevpn: ${unit} is enabled, so started after the upgrade (it" \
-                 "may not have been running before)" >&2
+            if [ -n "${COREVPN_STOPPED_UNITS+set}" ]; then
+                echo "corevpn: ${unit} was stopped for the upgrade and is started again" >&2
+            else
+                echo "corevpn: ${unit} is enabled, so started after the upgrade (it" \
+                     "may not have been running before)" >&2
+            fi
         else
             if [ "${unit}" = corevpn-server.service ]; then
                 if [ -n "${unit_refused}" ]; then

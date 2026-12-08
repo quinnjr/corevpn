@@ -119,6 +119,12 @@ impl ClientsQuery {
                     "Revocation FAILED: the revoked-clients list could not be written \
                      (see the server log). The client is NOT revoked."
                 }
+                "revoke_denied" => {
+                    "Revocation FAILED: the web UI's user cannot open the revoked-clients \
+                     list's lock file, or make it (e.g. a lock an older install left \
+                     another user's): see the server log for its path, then give it to \
+                     the web UI's user or remove it. The client is NOT revoked."
+                }
                 "revoke_changing" => {
                     "Revocation FAILED: the revoked-clients list's lock file kept being \
                      replaced (e.g. a stale lock cleared during an upgrade). The client is \
@@ -350,7 +356,9 @@ async fn revoke(state: WebUiState, id: String, csrf_token: String) -> Redirect {
 /// process holds is one to try again, never taken for a list that could
 /// not be written
 fn revoke_failure(e: &corevpn_config::ConfigError) -> &'static str {
-    if corevpn_config::RevocationList::kept_changing(e) {
+    if corevpn_config::RevocationList::lock_denied(e) {
+        "revoke_denied"
+    } else if corevpn_config::RevocationList::kept_changing(e) {
         "revoke_changing"
     } else if corevpn_config::RevocationList::held_by_another(e) {
         "revoke_locked"
@@ -1016,10 +1024,21 @@ mod tests {
         );
         assert_eq!(
             super::revoke_failure(&corevpn_config::ConfigError::IoError(
-                std::io::ErrorKind::PermissionDenied.into()
+                std::io::ErrorKind::StorageFull.into()
             )),
             "revoke_failed"
         );
+        // (a lock file this user cannot open: said so, never "not written")
+        assert_eq!(
+            super::revoke_failure(&corevpn_config::ConfigError::IoError(
+                std::io::ErrorKind::PermissionDenied.into()
+            )),
+            "revoke_denied"
+        );
+        assert!(matches!(
+            query(None, Some("revoke_denied")).notice(),
+            Some(Notice::Error(text)) if text.contains("NOT revoked") && text.contains("lock file")
+        ));
         // (a lock file that kept changing: no holder, said so)
         let changing = corevpn_config::ConfigError::IoError(std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
