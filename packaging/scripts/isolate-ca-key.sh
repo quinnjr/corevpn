@@ -660,13 +660,16 @@ env_overrides() {
     fi
     # (shell syntax, e.g. `${DIR}/ca.key`, which the services' shell may
     # expand: the admin's own setting, never read literally or rewritten;
-    # systemd's EnvironmentFile= expands no `$` or backquote, so there the
-    # path is the one written, checked as any other)
+    # systemd's EnvironmentFile= expands no `$` or backquote, so under a
+    # running systemd the path is the one written, checked as any other)
     shell_syntax=""
     case "${value}" in
         *\\*) shell_syntax=1 ;;
         *'$'* | *'`'*)
-            if [ -d /run/openrc ]; then
+            # (literal only where systemd is known to read the file: with
+            # no init system running (e.g. an image build), OpenRC's shell
+            # may source it later)
+            if [ -d /run/openrc ] || [ ! -d /run/systemd/system ]; then
                 shell_syntax=1
             fi
             ;;
@@ -2221,17 +2224,32 @@ take_file() {
     take_copied=""
     if ! in_dir "${from}" sh -c 'ln -- "./$0" "$1" && unlink "./$0"' "${name}" "${stage}/file" \
         2>/dev/null; then
-        # (linked, but not unlinked: the link goes, the original being
-        # still in place; its name gone meanwhile (e.g. unlinked by the
-        # server's user), the staged link is the move, the last link to
-        # the file: kept, never unlinked, and checked below as moved)
+        # (linked, but not unlinked: the link goes only where the name
+        # still leads to the very file staged; its name gone meanwhile, or
+        # another file there now (e.g. the server's user unlinked it and
+        # planted one), the staged link is the move, the last link to the
+        # original: kept, never unlinked, and checked below as moved)
         take_gone=""
         if [ -e "${stage}/file" ]; then
-            if in_dir "${from}" sh -c '[ -e "$0" ] || [ -L "$0" ]' "${name}"; then
-                unlink "${stage}/file"
-            else
-                take_gone=1
-            fi
+            in_dir "${from}" sh -c '
+                [ -e "./$0" ] || [ -L "./$0" ] || exit 3
+                [ ! -L "./$0" ] && [ "./$0" -ef "$1" ] && exit 0
+                exit 4
+            ' "${name}" "${stage}/file"
+            case $? in
+                0) unlink "${stage}/file" ;;
+                3 | 4) take_gone=1 ;;
+                *)
+                    # (the directory itself could not be checked, e.g.
+                    # swapped for a link: whether the original is still
+                    # there cannot be told, so the staged link stays)
+                    warn "could not check ${from} again while moving $1: a link to" \
+                         "it is kept in ${stage}/file; once $1 is in place, remove" \
+                         "that link, then run $0 again"
+                    stage="" take_from="" take_to="" take_named="" take_copied=""
+                    return 1
+                    ;;
+            esac
         fi
         if [ -z "${take_gone}" ]; then
             # Another filesystem or mount (no link across it): copied instead,

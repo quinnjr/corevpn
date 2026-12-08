@@ -25,6 +25,9 @@ services:
     command:
       - |
         old=/var/lib/corevpn/ca.key new=/var/lib/corevpn-ca/ca.key
+        tmp=/var/lib/corevpn-ca/.ca.key.moving
+        # (a copy an earlier run left unfinished: never the key, removed)
+        rm -f "$$tmp"
         if [ -e "$$old" ] || [ -L "$$old" ]; then
           # (a move cut short after its copy, e.g. by a reboot: the same
           # key, plain, one link each, finished; anything else refused)
@@ -53,16 +56,20 @@ services:
           esac
           # (copied, and on disk, before the original goes: the volumes are
           # different filesystems, and a crash must never leave neither)
-          cp -P -p "$$old" "$$new" || { rm -f "$$new"; exit 1; }
+          # (to a temporary name, renamed once whole and on disk: a crash
+          # mid-copy leaves no partial key at $$new, only the temporary
+          # one, removed on the next run)
+          cp -P -p "$$old" "$$tmp" || { rm -f "$$tmp"; exit 1; }
           # (a copy always has one link: the original is checked again
           # instead, still the very file, with one link, that was checked)
-          if [ -L "$$old" ] || [ -L "$$new" ] || [ ! -f "$$new" ] \
+          if [ -L "$$old" ] || [ -L "$$tmp" ] || [ ! -f "$$tmp" ] \
               || [ "$$(stat -c %d:%i:%h "$$old" 2>/dev/null)" != "$$was" ]; then
-            rm -f "$$new"
+            rm -f "$$tmp"
             echo "$$old changed while being moved: run again" >&2
             exit 1
           fi
-          chmod 0600 "$$new" && sync && rm -f "$$old" || exit 1
+          chmod 0600 "$$tmp" && sync && mv -fT "$$tmp" "$$new" && sync \
+            && rm -f "$$old" || exit 1
         fi
     volumes:
       - corevpn-pki:/var/lib/corevpn
