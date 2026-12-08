@@ -1411,8 +1411,13 @@ clear_stale_rev_files() {
     # with no lock yet gets one, private, as the web UI makes it: a revoke
     # starting meanwhile then waits for it, never has its change copied
     # over)
-    for rev_file in "${REV_ROOT}"/*.json "${REV_ROOT}"/*/*.json \
-        "${REV_ROOT}"/*.json.lock "${REV_ROOT}"/*/*.json.lock; do
+    # (every list there, whatever its name, as COREVPN_REVOCATION_LIST may
+    # name any: the web UI may write only there; a lock is the list's whole
+    # name and .lock; a write's temporary file, never)
+    for rev_file in "${REV_ROOT}"/* "${REV_ROOT}"/*/*; do
+        case "${rev_file}" in
+            *.tmp | *.corevpn-tmp) continue ;;
+        esac
         if [ ! -f "${rev_file}" ] || [ -L "${rev_file}" ] \
             || [ "$(stat -c %U "${rev_file}" 2>/dev/null)" = "${WEB_USER}" ]; then
             continue
@@ -1423,7 +1428,7 @@ clear_stale_rev_files() {
             continue
         fi
         case "${rev_file}" in
-            *.json.lock) rev_lock="${rev_file}" ;;
+            *.lock) rev_lock="${rev_file}" ;;
             *) rev_lock="${rev_file}.lock" ;;
         esac
         as_user "${WEB_USER}" '
@@ -1448,7 +1453,7 @@ clear_stale_rev_files() {
             fi
             flock -n 8 || exit 1
             case "$0" in
-                *.json.lock) rm -f -- "$0" ;;
+                *.lock) rm -f -- "$0" ;;
                 *) umask 022; t="$0.corevpn-tmp"; rm -f -- "$t" \
                     && cp -- "$0" "$t" && mv -f -- "$t" "$0" ;;
             esac' "${rev_file}" "${rev_lock}" \

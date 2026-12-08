@@ -3336,11 +3336,15 @@ fn set_resource_limits() -> Result<()> {
     } else {
         65536
     };
-    let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE)?;
-    let wanted = raised_soft_limit(soft, hard, nofile_target);
-    match setrlimit(Resource::RLIMIT_NOFILE, wanted, hard) {
-        Ok(()) => info!("Set RLIMIT_NOFILE to {}", wanted),
-        Err(e) => warn!("Could not raise RLIMIT_NOFILE to {wanted} (kept {soft}): {e}"),
+    match getrlimit(Resource::RLIMIT_NOFILE) {
+        Ok((soft, hard)) => {
+            let wanted = raised_soft_limit(soft, hard, nofile_target);
+            match setrlimit(Resource::RLIMIT_NOFILE, wanted, hard) {
+                Ok(()) => info!("Set RLIMIT_NOFILE to {}", wanted),
+                Err(e) => warn!("Could not raise RLIMIT_NOFILE to {wanted} (kept {soft}): {e}"),
+            }
+        }
+        Err(e) => warn!("Could not read RLIMIT_NOFILE (kept as it is): {e}"),
     }
 
     // (processes, Linux only: at least 256 where the hard limit allows,
@@ -3348,11 +3352,17 @@ fn set_resource_limits() -> Result<()> {
     // which other processes or containers may share)
     #[cfg(target_os = "linux")]
     {
-        let (soft, hard) = getrlimit(Resource::RLIMIT_NPROC)?;
-        let wanted = raised_soft_limit(soft, hard, 256);
-        match setrlimit(Resource::RLIMIT_NPROC, wanted, hard) {
-            Ok(()) => info!("Set RLIMIT_NPROC to {}", wanted),
-            Err(e) => warn!("Could not raise RLIMIT_NPROC to {wanted} (kept {soft}): {e}"),
+        match getrlimit(Resource::RLIMIT_NPROC) {
+            Ok((soft, hard)) => {
+                let wanted = raised_soft_limit(soft, hard, 256);
+                match setrlimit(Resource::RLIMIT_NPROC, wanted, hard) {
+                    Ok(()) => info!("Set RLIMIT_NPROC to {}", wanted),
+                    Err(e) => {
+                        warn!("Could not raise RLIMIT_NPROC to {wanted} (kept {soft}): {e}")
+                    }
+                }
+            }
+            Err(e) => warn!("Could not read RLIMIT_NPROC (kept as it is): {e}"),
         }
     }
 

@@ -1018,7 +1018,7 @@ fn revoke_failure(e: corevpn_config::ConfigError, path: &Path, user: &str) -> an
             "{e}: this user cannot open the lock file of {path:?} ({:?}) (e.g. one an \
              older install left another user's): give it to this user, or remove it; \
              {user:?} is NOT revoked",
-            path.with_extension("json.lock")
+            corevpn_config::RevocationList::lock_path_of(path)
         )
     } else if corevpn_config::RevocationList::kept_changing(&e) {
         anyhow::anyhow!(

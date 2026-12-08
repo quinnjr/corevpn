@@ -45,6 +45,16 @@ pub struct RevocationList {
 }
 
 impl RevocationList {
+    /// The lock file of the list at `path`: its whole name and `.lock`
+    /// (`revoked-clients.json.lock`), so lists named alike but for their
+    /// extension never share one, and the upgrade helper finds it beside
+    /// its list
+    pub fn lock_path_of(path: &Path) -> std::path::PathBuf {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".lock");
+        std::path::PathBuf::from(name)
+    }
+
     /// Load the list; a missing or empty file is an empty list. Read
     /// without blocking and only from a regular file (see
     /// [`crate::generator::read_regular_file`]).
@@ -120,7 +130,7 @@ impl RevocationList {
                 format!(
                     "{} is still locked by another process, which has held it \
                      since an earlier wait of {:?} for it timed out",
-                    path.with_extension("json.lock").display(),
+                    RevocationList::lock_path_of(path).display(),
                     timeout
                 ),
             ))),
@@ -135,7 +145,7 @@ impl RevocationList {
                 // (a lock file there that this user cannot open, e.g. one an
                 // older install left another user's: every revocation fails
                 // on it, so said aloud)
-                let lock_path = path.with_extension("json.lock");
+                let lock_path = RevocationList::lock_path_of(path);
                 if Self::lock_denied(&e)
                     && lock_path.symlink_metadata().is_ok()
                     && denied_warned()
@@ -316,7 +326,7 @@ impl RevocationList {
                     };
                     let message = format!(
                         "{} {what} ({waited})",
-                        path.with_extension("json.lock").display()
+                        RevocationList::lock_path_of(path).display()
                     );
                     let e = if changing {
                         std::io::Error::new(std::io::ErrorKind::WouldBlock, KeptChanging(message))
@@ -381,7 +391,7 @@ impl RevocationList {
                         std::io::ErrorKind::WouldBlock,
                         KeptChanging(format!(
                             "{} {KEPT_CHANGING} while it was opened (waited {:?})",
-                            path.with_extension("json.lock").display(),
+                            RevocationList::lock_path_of(path).display(),
                             timeout
                         )),
                     )));
@@ -398,7 +408,7 @@ impl RevocationList {
             {
                 use std::os::unix::fs::MetadataExt as _;
                 let held = lock.metadata()?;
-                let named = std::fs::symlink_metadata(path.with_extension("json.lock"));
+                let named = std::fs::symlink_metadata(RevocationList::lock_path_of(path));
                 if !named.is_ok_and(|n| n.dev() == held.dev() && n.ino() == held.ino()) {
                     if std::time::Instant::now() >= deadline {
                         // (contention, e.g. a stale lock cleared meanwhile: one to
@@ -407,7 +417,7 @@ impl RevocationList {
                             std::io::ErrorKind::WouldBlock,
                             KeptChanging(format!(
                                 "{} {KEPT_CHANGING} while it was locked (waited {:?})",
-                                path.with_extension("json.lock").display(),
+                                RevocationList::lock_path_of(path).display(),
                                 timeout
                             )),
                         )));
@@ -456,7 +466,7 @@ impl RevocationList {
         timeout: std::time::Duration,
         deadline: std::time::Instant,
     ) -> Result<Option<std::fs::File>> {
-        let lock_path = path.with_extension("json.lock");
+        let lock_path = RevocationList::lock_path_of(path);
         let mut create = std::fs::OpenOptions::new();
         create.write(true).create_new(true);
         // (private from the start: one others could open before its mode
@@ -888,6 +898,25 @@ fn lock_takes_dir_owner(lock: (u32, u32), dir: (u32, u32), dir_mode: u32) -> boo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lists_lock_is_its_whole_name_and_lock() {
+        use super::RevocationList;
+        use std::path::Path;
+        assert_eq!(
+            RevocationList::lock_path_of(Path::new("/x/revoked-clients.json")),
+            Path::new("/x/revoked-clients.json.lock")
+        );
+        // (never sharing one with a list named alike but its extension)
+        assert_eq!(
+            RevocationList::lock_path_of(Path::new("/x/clients.list")),
+            Path::new("/x/clients.list.lock")
+        );
+        assert_ne!(
+            RevocationList::lock_path_of(Path::new("/x/clients.list")),
+            RevocationList::lock_path_of(Path::new("/x/clients.json"))
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_lock_goes_to_its_directorys_owner_only_where_that_is_no_shut_out() {
@@ -955,9 +984,9 @@ mod tests {
         let result = RevocationList::lock_within(&path, std::time::Duration::from_secs(1));
         if nix::unistd::geteuid().is_root() {
             assert!(result.is_err());
-            assert!(!path.with_extension("json.lock").exists());
+            assert!(!RevocationList::lock_path_of(&path).exists());
             // (also with a lock the web UI left, issuing, and no list)
-            std::fs::write(path.with_extension("json.lock"), "").unwrap();
+            std::fs::write(RevocationList::lock_path_of(&path), "").unwrap();
             assert!(RevocationList::lock_within(&path, std::time::Duration::from_secs(1)).is_err());
         } else {
             assert!(result.is_ok(), "anyone else makes it, as its own");
@@ -975,7 +1004,7 @@ mod tests {
         use std::os::unix::fs::MetadataExt as _;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("revoked-clients.json");
-        let lock_path = path.with_extension("json.lock");
+        let lock_path = RevocationList::lock_path_of(&path);
         let held = std::fs::File::create(&lock_path).unwrap();
         fs4::FileExt::try_lock(&held).unwrap();
         // (removed, then let go, while the other waits: as the upgrade
@@ -1002,7 +1031,7 @@ mod tests {
         let path = dir.path().join("revoked-clients.json");
         let other = dir.path().join("other");
         std::fs::write(&other, "").unwrap();
-        std::fs::hard_link(&other, path.with_extension("json.lock")).unwrap();
+        std::fs::hard_link(&other, RevocationList::lock_path_of(&path)).unwrap();
         assert!(RevocationList::update(&path, |list| list.revoke("alice")).is_err());
         // (issuing, too: never read past it)
         assert!(
@@ -1291,16 +1320,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("revoked-clients.json");
         // (a lock file there, not this user's to open)
-        std::fs::write(path.with_extension("json.lock"), b"").unwrap();
+        std::fs::write(RevocationList::lock_path_of(&path), b"").unwrap();
         std::fs::set_permissions(
-            path.with_extension("json.lock"),
+            RevocationList::lock_path_of(&path),
             std::fs::Permissions::from_mode(0o000),
         )
         .unwrap();
         let e = RevocationList::update(&path, |list| list.revoke("alice")).unwrap_err();
         assert!(RevocationList::lock_denied(&e), "{e}");
         // (none there, the directory unwritable: never told as a lock file)
-        std::fs::remove_file(path.with_extension("json.lock")).unwrap();
+        std::fs::remove_file(RevocationList::lock_path_of(&path)).unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
         let e = RevocationList::update(&path, |list| list.revoke("alice")).unwrap_err();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1472,7 +1501,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("revoked-clients.json");
         let status = std::process::Command::new("mkfifo")
-            .arg(path.with_extension("json.lock"))
+            .arg(RevocationList::lock_path_of(&path))
             .status()
             .unwrap();
         assert!(status.success());
@@ -1489,7 +1518,7 @@ mod tests {
         std::fs::write(&victim, "x").unwrap();
         std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
         let path = dir.path().join("revoked-clients.json");
-        std::os::unix::fs::symlink(&victim, path.with_extension("json.lock")).unwrap();
+        std::os::unix::fs::symlink(&victim, RevocationList::lock_path_of(&path)).unwrap();
 
         assert!(RevocationList::update(&path, |list| list.revoke("alice")).is_err());
         let mode = std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
@@ -1504,7 +1533,7 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
         let path = dir.path().join("revoked-clients.json");
         RevocationList::update(&path, |list| list.revoke("alice")).unwrap();
-        let lock = path.with_extension("json.lock");
+        let lock = RevocationList::lock_path_of(&path);
         let mode = || std::fs::metadata(&lock).unwrap().permissions().mode() & 0o777;
         // (the group, e.g. the VPN server's, may read the list, never lock it)
         assert_eq!(mode(), 0o600);
