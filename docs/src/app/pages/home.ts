@@ -85,11 +85,11 @@ interface DeploymentOption {
                 <div class="text-slate-500"># Quick start with Docker Compose</div>
                 <div class="mt-2">
                   <span class="text-cyan-400">$</span>
-                  <span class="text-white"> cd corevpn/deploy</span>
+                  <span class="text-white"> git clone https://github.com/quinnjr/corevpn.git &amp;&amp; cd corevpn/deploy</span>
                 </div>
                 <div>
                   <span class="text-cyan-400">$</span>
-                  <span class="text-white"> echo "COREVPN_ADMIN_PASSWORD=$(openssl rand -base64 32)" &gt; .env</span>
+                  <span class="text-white"> (umask 077; printf 'COREVPN_ADMIN_PASSWORD=%s\n' "$(openssl rand -base64 32)" &gt; .env)</span>
                 </div>
                 <div>
                   <span class="text-cyan-400">$</span>

@@ -66,7 +66,8 @@ if command -v rc-service &> /dev/null; then
         /etc/init.d/corevpn-server.* /etc/init.d/corevpn-server; do
         if [[ -e "${service}" || -L "${service}" ]]; then
             rc-service "${service##*/}" stop 2>/dev/null || true
-            rc-update del "${service##*/}" 2>/dev/null || true
+            # (from every runlevel, e.g. boot too, not only the current one)
+            rc-update -a del "${service##*/}" 2>/dev/null || true
         fi
     done
 fi

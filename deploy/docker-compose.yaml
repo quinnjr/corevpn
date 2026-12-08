@@ -52,8 +52,9 @@ services:
           # mid-copy leaves no partial key at $$new, only the temporary
           # one, removed on the next run)
           # (made private from the start, never readable wider while
-          # copied; its owner and times the original's)
-          (umask 077; cp -P --preserve=ownership,timestamps "$$old" "$$tmp") \
+          # copied; its owner and times the original's; in a time limit, as
+          # a FIFO swapped in after the checks would block the copy forever)
+          (umask 077; timeout 60 cp -P --preserve=ownership,timestamps "$$old" "$$tmp") \
             || { rm -f "$$tmp"; exit 1; }
           # (a copy always has one link: the original is checked again
           # instead, still the very file, with one link, that was checked)
