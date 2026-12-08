@@ -1638,9 +1638,18 @@ pause_web() {
         done
     fi
     # (and one its service did not start, e.g. by hand, or under neither
-    # init system: still running, as one not paused)
-    if [ -z "${WEB_STILL_RUNNING}" ] && command -v pgrep >/dev/null 2>&1 \
-        && pgrep -f '(^|/)corevpn-server web( |$)' >/dev/null 2>&1; then
+    # init system: still running, as one not paused; only on this host,
+    # never one in a container, in a PID namespace of its own)
+    pw_here=""
+    if [ -z "${WEB_STILL_RUNNING}" ] && command -v pgrep >/dev/null 2>&1; then
+        pw_ns="$(readlink /proc/self/ns/pid 2>/dev/null)"
+        for pw_pid in $(pgrep -f '(^|/)corevpn-server web( |$)' 2>/dev/null); do
+            if [ "$(readlink "/proc/${pw_pid}/ns/pid" 2>/dev/null)" = "${pw_ns}" ]; then
+                pw_here=1
+            fi
+        done
+    fi
+    if [ -n "${pw_here}" ]; then
         warn "a web UI (corevpn-server web) runs outside its service, so it keeps" \
              "running while the CA key and revocation list move: a revocation made" \
              "in it meanwhile may be lost; stop it, then start it again afterwards"

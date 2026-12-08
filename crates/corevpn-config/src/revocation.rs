@@ -204,6 +204,21 @@ impl RevocationList {
         }
     }
 
+    /// The refusal of `lock_path`, the lock of the list at `path`, which
+    /// holds data (see [`lock_holds_data`](Self::lock_holds_data))
+    fn not_a_lock(lock_path: &Path, path: &Path) -> ConfigError {
+        ConfigError::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            NotALock(format!(
+                "{} holds data (e.g. another revocation list), so it is not the lock of \
+                 {}: name the lists so neither is the other's lock (its extension \
+                 replaced by json.lock)",
+                lock_path.display(),
+                path.display()
+            )),
+        ))
+    }
+
     /// Whether `e`, a lock not taken, is one whose lock file holds data, so
     /// is no lock (e.g. another list named as it): never one to try again
     pub fn lock_holds_data(e: &ConfigError) -> bool {
@@ -239,14 +254,18 @@ impl RevocationList {
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         // (its directory never through a link either, which a user who can
-        // write the directory above it could put there: everything after
-        // is done in what was opened, never by its name again)
-        let dir = open(
-            dir,
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(errno)?;
+        // write the directory above it could put there, but one only root
+        // could have: e.g. an admin's revocation directory moved to another
+        // disk. Everything after is done in what was opened, never by its
+        // name again)
+        let dir_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+        let dir = match open(dir, dir_flags | OFlag::O_NOFOLLOW, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::ELOOP | Errno::ENOTDIR) if root_placed_link(dir) => {
+                open(dir, dir_flags, Mode::empty()).map_err(errno)?
+            }
+            Err(e) => return Err(errno(e)),
+        };
         // (read and write: an exclusive lock over NFS, emulated with fcntl
         // locks, needs a descriptor open for writing; nothing is written)
         let lock = match openat(
@@ -612,6 +631,12 @@ impl RevocationList {
                     let none = !std::fs::symlink_metadata(path).is_ok_and(|l| l.is_file());
                     Self::root_first_in_sticky(path, sticky, none)?;
                 }
+                // (one holding data is no lock, e.g. another list named as
+                // it: refused as such before it is opened, never as a lock
+                // this user cannot open, which the admin is told to remove)
+                if std::fs::symlink_metadata(&lock_path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                    return Err(Self::not_a_lock(&lock_path, path));
+                }
                 let mut options = std::fs::OpenOptions::new();
                 options.write(true);
                 // Never through a symlink: root (e.g. `corevpn-server revoke`)
@@ -642,16 +667,7 @@ impl RevocationList {
         // (a lock is always empty: one holding data is something else, e.g.
         // another list named as this one's lock, never re-moded or re-owned)
         if lock.metadata()?.len() > 0 {
-            return Err(ConfigError::IoError(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                NotALock(format!(
-                    "{} holds data (e.g. another revocation list), so it is not the lock \
-                     of {}: name the lists so neither is the other's lock (its extension \
-                     replaced by json.lock)",
-                    lock_path.display(),
-                    path.display()
-                )),
-            )));
+            return Err(Self::not_a_lock(&lock_path, path));
         }
         // (one name only: root chmods and chowns it below, never another
         // file a hard link planted at the lock's name leads to)
@@ -919,6 +935,34 @@ fn is_quota(code: i32) -> bool {
 /// locked (contention, e.g. a stale lock cleared), never a holder
 const KEPT_CHANGING: &str = "kept changing";
 
+/// Whether `dir`, a link, is one only root could have put there: root's,
+/// in a directory root owns that no one else can write (a link there is
+/// followed as the directory it names)
+#[cfg(unix)]
+fn root_placed_link(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let parent = dir
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    match (std::fs::symlink_metadata(dir), std::fs::metadata(parent)) {
+        (Ok(link), Ok(above)) => link_placed_by_root(
+            link.file_type().is_symlink(),
+            link.uid(),
+            above.uid(),
+            above.mode(),
+        ),
+        _ => false,
+    }
+}
+
+/// See [`root_placed_link`]: a link `is_link` owned by `link_uid`, in a
+/// directory owned by `parent_uid` with `parent_mode`
+#[cfg(unix)]
+fn link_placed_by_root(is_link: bool, link_uid: u32, parent_uid: u32, parent_mode: u32) -> bool {
+    is_link && link_uid == 0 && parent_uid == 0 && parent_mode & 0o022 == 0
+}
+
 /// What [`RevocationList::clear_stale_lock`] did
 #[derive(Debug, PartialEq, Eq)]
 pub enum StaleLock {
@@ -1104,6 +1148,35 @@ mod tests {
         );
         assert!(RevocationList::clear_stale_lock(&fifo).is_err());
         assert!(fifo.symlink_metadata().is_ok());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_a_link_root_alone_could_place_is_followed() {
+        use super::link_placed_by_root as placed;
+        assert!(placed(true, 0, 0, 0o755));
+        // (another's link, or in a directory another owns or can write)
+        assert!(!placed(true, 1000, 0, 0o755));
+        assert!(!placed(true, 0, 1000, 0o755));
+        assert!(!placed(true, 0, 0, 0o775));
+        assert!(!placed(true, 0, 0, 0o1777));
+        // (no link at all)
+        assert!(!placed(false, 0, 0, 0o755));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_lock_holding_data_this_user_cannot_open_is_still_no_lock() {
+        use super::RevocationList;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("foo.json");
+        let other = dir.path().join("foo.json.lock");
+        std::fs::write(&other, b"{\"revoked\":[]}").unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let err = RevocationList::lock(&list).unwrap_err();
+        assert!(RevocationList::lock_holds_data(&err), "{err}");
+        assert!(!RevocationList::lock_denied(&err), "{err}");
     }
 
     #[test]
