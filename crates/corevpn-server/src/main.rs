@@ -551,8 +551,16 @@ async fn run_doctor(
 
         // Check certificates
         print!("Checking CA certificate... ");
+        // (checked as the web UI checks it at start: one it cannot issue
+        // from, e.g. an intermediate CA's, is an issue, not "found")
         if config.ca_cert_path().exists() {
-            println!("{} Found", CHECK);
+            match ca_certificate_problem(&config.ca_cert_path(), &config.ca_key_path()) {
+                None => println!("{} Found", CHECK),
+                Some(problem) => {
+                    println!("{} {}", CROSS, problem);
+                    issues.push(problem);
+                }
+            }
         } else {
             println!("{} Not found", CROSS);
             issues.push("Run 'corevpn-server setup' to initialize PKI".to_string());

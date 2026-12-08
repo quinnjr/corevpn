@@ -12,6 +12,10 @@ Type=simple
 # server's certificates and ta.key (it writes the revocation list in
 # /var/lib/corevpn-revocation, which the server reads). The packages keep
 # /var/lib/corevpn-ca and /var/lib/corevpn-revocation this user's.
+# Where an upgrade's isolate-ca-key could not move the CA key or the list
+# out of /var/lib/corevpn (it says why), the web UI cannot issue or revoke
+# until that is fixed and the helper run again: deliberately, never the
+# key put back in the VPN server's user's reach. It says so at start.
 User=corevpn-web
 Group=corevpn
 
