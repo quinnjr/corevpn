@@ -6,7 +6,7 @@ use axum::{extract::Request, http::header, middleware::Next, response::Response}
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use sha2::Sha256;
-use std::sync::LazyLock;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long a form's token stays good
@@ -20,18 +20,35 @@ const TOKEN_LIFETIME: Duration = Duration::from_secs(3600);
 /// anyway, and a token is still bound to its browser's session cookie,
 /// which no other site can read. The derivation is Argon2id, as a password
 /// hash, so a leaked cookie and token are as slow to guess the password
-/// from as one
-static TOKEN_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
-    token_key_from(
-        super::auth::get_admin_password().as_deref(),
-        &token_key_params(),
-    )
-});
+/// from as one, salted with the deployment (its CA certificate), so no
+/// table made once serves for every install
+static TOKEN_KEY: OnceLock<[u8; 32]> = OnceLock::new();
 
-/// Derives the token key now (a moment's work), rather than in the first
-/// page that needs it
-pub fn prepare_token_key() {
-    LazyLock::force(&TOKEN_KEY);
+/// Derives the token key now (a moment's work), for the deployment whose
+/// CA certificate is `deployment` (every replica's alike), rather than in
+/// the first page that needs it
+pub fn prepare_token_key(deployment: &[u8]) {
+    TOKEN_KEY.get_or_init(|| {
+        token_key_from(
+            super::auth::get_admin_password().as_deref(),
+            deployment,
+            &token_key_params(),
+        )
+    });
+}
+
+/// The token key (unprepared, e.g. in a test: for no deployment)
+fn token_key() -> &'static [u8; 32] {
+    prepare_token_key(b"");
+    TOKEN_KEY.get().expect("prepared above")
+}
+
+/// The token key's Argon2id salt for the deployment whose CA certificate
+/// is `deployment`
+fn token_key_salt(deployment: &[u8]) -> Vec<u8> {
+    let mut salt = b"corevpn web UI CSRF token key v2\0".to_vec();
+    salt.extend_from_slice(&<Sha256 as sha2::Digest>::digest(deployment));
+    salt
 }
 
 /// The token key's Argon2id cost: OWASP's for password storage (19 MiB,
@@ -40,10 +57,10 @@ fn token_key_params() -> argon2::Params {
     argon2::Params::new(19 * 1024, 2, 1, Some(32)).expect("valid Argon2 parameters")
 }
 
-/// The token key for admin password `password`, at cost `params`; random
-/// (this process's alone) with none, as the web UI then serves no form
-/// anyway
-fn token_key_from(password: Option<&str>, params: &argon2::Params) -> [u8; 32] {
+/// The token key for admin password `password` in the deployment whose CA
+/// certificate is `deployment`, at cost `params`; random (this process's
+/// alone) with none, as the web UI then serves no form anyway
+fn token_key_from(password: Option<&str>, deployment: &[u8], params: &argon2::Params) -> [u8; 32] {
     match password {
         Some(password) if !password.is_empty() => {
             let argon = argon2::Argon2::new(
@@ -53,11 +70,7 @@ fn token_key_from(password: Option<&str>, params: &argon2::Params) -> [u8; 32] {
             );
             let mut key = [0u8; 32];
             argon
-                .hash_password_into(
-                    password.as_bytes(),
-                    b"corevpn web UI CSRF token key v1",
-                    &mut key,
-                )
+                .hash_password_into(password.as_bytes(), &token_key_salt(deployment), &mut key)
                 .expect("Argon2 takes this password, salt and length");
             key
         }
@@ -249,6 +262,14 @@ pub async fn session_middleware(mut request: Request, next: Next) -> Response {
         Some(id) => (id, false),
         None => (new_session_id(), true),
     };
+    // (a new one is set only from a page's GET: a POST without the cookie,
+    // e.g. another site's form, which SameSite=Lax keeps it from, must
+    // never replace the browser's, expiring its open forms)
+    let new = new
+        && matches!(
+            *request.method(),
+            axum::http::Method::GET | axum::http::Method::HEAD
+        );
     request.extensions_mut().insert(SessionId(id.clone()));
     let mut response = next.run(request).await;
     if new {
@@ -264,12 +285,12 @@ pub async fn session_middleware(mut request: Request, next: Next) -> Response {
 
 /// A CSRF token for a session's form
 pub fn generate_token(session_id: &str) -> String {
-    token_for(&*TOKEN_KEY, session_id, unix_now())
+    token_for(token_key(), session_id, unix_now())
 }
 
 /// Whether `token` is one made for this session's form, and still good
 pub fn validate_token(session_id: &str, token: &str) -> bool {
-    token_valid(&*TOKEN_KEY, session_id, token, unix_now())
+    token_valid(token_key(), session_id, token, unix_now())
 }
 
 #[cfg(test)]
@@ -326,7 +347,8 @@ mod tests {
                 "/",
                 axum::routing::get(
                     |axum::Extension(s): axum::Extension<SessionId>| async move { s.0 },
-                ),
+                )
+                .post(|| async { "posted" }),
             )
             .layer(axum::middleware::from_fn(session_middleware));
         let get = |cookie: Option<&str>| {
@@ -352,6 +374,15 @@ mod tests {
         let body = axum::body::to_bytes(first.into_body(), 1024).await.unwrap();
         let id = String::from_utf8(body.to_vec()).unwrap();
         assert!(set.starts_with(&format!("{SESSION_COOKIE}={id};")), "{set}");
+        // (a POST without one, e.g. another site's form: none set, never
+        // replacing the browser's)
+        let post = axum::http::Request::builder()
+            .method("POST")
+            .uri("/")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let posted = router.clone().oneshot(post).await.unwrap();
+        assert!(posted.headers().get(header::SET_COOKIE).is_none());
         // (sent back: the same one, never set again)
         let cookie = format!("{SESSION_COOKIE}={id}");
         let again = router.clone().oneshot(get(Some(&cookie))).await.unwrap();
@@ -459,7 +490,7 @@ mod tests {
     fn every_replica_signs_with_one_key_from_the_password() {
         // (cheap parameters: the derivation, not its cost, is tested)
         let params = argon2::Params::new(8, 1, 1, Some(32)).unwrap();
-        let token_key_from = |password| token_key_from(password, &params);
+        let token_key_from = |password| token_key_from(password, b"CA cert", &params);
         let a = token_key_from(Some("Zk3+q0r1/aB9xYw="));
         let b = token_key_from(Some("Zk3+q0r1/aB9xYw="));
         assert_eq!(a, b);
@@ -473,11 +504,16 @@ mod tests {
         )
         .hash_password_into(
             b"Zk3+q0r1/aB9xYw=",
-            b"corevpn web UI CSRF token key v1",
+            &token_key_salt(b"CA cert"),
             &mut argon2id,
         )
         .unwrap();
         assert_eq!(a, argon2id);
+        // (salted with the deployment: another's key differs)
+        assert_ne!(
+            a,
+            super::token_key_from(Some("Zk3+q0r1/aB9xYw="), b"another CA", &params)
+        );
         assert_eq!(token_key_params().m_cost(), 19 * 1024);
         assert_eq!(token_key_params().t_cost(), 2);
         // (a token one replica made is good on another)

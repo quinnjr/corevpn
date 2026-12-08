@@ -3,19 +3,10 @@ set -e
 
 case "$1" in
     purge)
-        # Remove user and group
-        if getent passwd corevpn >/dev/null; then
-            deluser --quiet --system corevpn || true
-        fi
-
-        # The web UI's user (before its primary group, corevpn)
-        if getent passwd corevpn-web >/dev/null; then
-            deluser --quiet --system corevpn-web || true
-        fi
-
-        if getent group corevpn >/dev/null; then
-            delgroup --quiet --system corevpn || true
-        fi
+        # The users and group are kept (as Debian policy advises for
+        # system users): the data directories, kept too, are theirs, and an
+        # id freed while they remain could go to another package's user,
+        # which would then own the CA private key
 
         # Remove data directories (user must explicitly confirm)
         echo ""
@@ -26,6 +17,8 @@ case "$1" in
         echo ""
         echo "To completely remove, run:"
         echo "  rm -rf /var/lib/corevpn /var/lib/corevpn-ca /var/lib/corevpn-revocation /var/log/corevpn /etc/corevpn"
+        echo "then, with nothing left of theirs, remove the users and group:"
+        echo "  deluser --system corevpn-web; deluser --system corevpn; delgroup --system corevpn"
         echo ""
         ;;
 

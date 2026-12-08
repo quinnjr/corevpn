@@ -289,7 +289,16 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("Failed to load config from {:?}", config))?;
 
             setup_logging(&server_config);
-            webui::csrf::prepare_token_key();
+            // (the CA certificate, every replica's alike, salts the CSRF
+            // token key; none readable: the web UI says so as it starts)
+            webui::csrf::prepare_token_key(
+                corevpn_config::generator::read_regular_file(
+                    &server_config.ca_cert_path(),
+                    1024 * 1024,
+                )
+                .unwrap_or_default()
+                .as_bytes(),
+            );
             run_web_ui(server_config, listen).await?;
         }
     }

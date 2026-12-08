@@ -180,7 +180,6 @@ fn unavailable_response() -> Response<Body> {
         .unwrap()
 }
 
-/// Constant-time string comparison to prevent timing attacks
 /// The encoded credentials of a `Basic` Authorization header, its scheme
 /// matched in any case (RFC 7235: auth schemes are case-insensitive)
 fn basic_credentials(header: &str) -> Option<&str> {
@@ -190,6 +189,7 @@ fn basic_credentials(header: &str) -> Option<&str> {
         .then(|| encoded.trim_start())
 }
 
+/// Constant-time string comparison to prevent timing attacks
 fn constant_time_eq(a: &str, b: &str) -> bool {
     use subtle::ConstantTimeEq;
 
