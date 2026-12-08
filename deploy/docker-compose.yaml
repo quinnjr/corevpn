@@ -120,7 +120,8 @@ services:
 
     environment:
       - RUST_LOG=info
-      - COREVPN_ADMIN_PASSWORD=${COREVPN_ADMIN_PASSWORD:-changeme}
+      # (no admin password: a compromised server could sign in to the web
+      # UI with it and have it issue certificates)
       - COREVPN_REVOCATION_LIST=/var/lib/corevpn-revocation/revoked-clients.json
       # (not mounted here: `setup` in this container refuses rather than
       # leave a new CA key in corevpn-data; run corevpn-setup)
@@ -179,7 +180,12 @@ services:
         condition: service_completed_successfully
 
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O-", "http://localhost:8080/health"]
+      # (bash's own /dev/tcp: the image has no wget or curl)
+      test:
+        - CMD
+        - bash
+        - -c
+        - "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /health HTTP/1.0\r\n\r\n' >&3 && head -n 1 <&3 | grep -q ' 200 '"
       interval: 30s
       timeout: 5s
       retries: 3

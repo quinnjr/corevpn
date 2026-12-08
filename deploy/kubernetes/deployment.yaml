@@ -65,11 +65,8 @@ spec:
           env:
             - name: RUST_LOG
               value: "info"
-            - name: COREVPN_ADMIN_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: corevpn-secrets
-                  key: admin-password
+            # (no admin password: a compromised server could sign in to the
+            # web UI with it and have it issue certificates)
 
           ports:
             - name: vpn-udp

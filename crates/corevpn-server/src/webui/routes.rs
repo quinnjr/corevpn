@@ -66,7 +66,16 @@ pub fn create_router(state: WebUiState) -> Router {
         .with_state(state);
 
     // Combine with fallback (fallback doesn't need auth)
-    admin_routes.fallback(not_found)
+    // (a health check for probes, which cannot sign in: says only that the
+    // web UI answers)
+    Router::new()
+        .route("/health", get(health))
+        .merge(admin_routes)
+        .fallback(not_found)
+}
+
+async fn health() -> &'static str {
+    "ok"
 }
 
 // ============================================================================
@@ -618,11 +627,15 @@ async fn settings_page(State(state): State<WebUiState>) -> Html<String> {
     Html(html)
 }
 
-async fn not_found() -> Html<String> {
-    Html(templates::error_page(
-        404,
-        "The page you're looking for doesn't exist.",
-    ))
+async fn not_found() -> (StatusCode, Html<String>) {
+    // (told as 404, never 200: a probe of a page that is not there fails)
+    (
+        StatusCode::NOT_FOUND,
+        Html(templates::error_page(
+            404,
+            "The page you're looking for doesn't exist.",
+        )),
+    )
 }
 
 // ============================================================================
@@ -982,6 +995,32 @@ mod tests {
             "attachment; filename=\"j_rgen_example_com.ovpn\"; \
              filename*=UTF-8''j%C3%BCrgen_example_com.ovpn"
         );
+    }
+
+    #[tokio::test]
+    async fn health_answers_without_a_login_and_nothing_else_does() {
+        use tower::ServiceExt as _;
+        let config = corevpn_config::ServerConfig::default_config("vpn.example.com");
+        let sessions = corevpn_core::SessionManager::new(8, chrono::Duration::hours(1));
+        let router = super::create_router(super::WebUiState::new(config, sessions));
+        let get = |uri: &str| {
+            axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let health = router.clone().oneshot(get("/health")).await.unwrap();
+        assert_eq!(health.status(), 200);
+        let body = axum::body::to_bytes(health.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"ok");
+        let missing = router.clone().oneshot(get("/nonexistent")).await.unwrap();
+        assert_eq!(missing.status(), 404);
+        for uri in ["/admin", "/admin/clients", "/"] {
+            let page = router.clone().oneshot(get(uri)).await.unwrap();
+            assert_eq!(page.status(), 401, "{uri}");
+        }
     }
 
     #[test]

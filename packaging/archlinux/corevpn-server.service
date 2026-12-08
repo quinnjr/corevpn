@@ -39,6 +39,10 @@ InaccessiblePaths=-/var/lib/corevpn-ca
 # Environment and configuration
 Environment=RUST_LOG=info
 EnvironmentFile=-/etc/corevpn/environment
+# (the web UI's admin password, which the file also holds, never reaches
+# the server: with it, a compromised server could sign in to the web UI and
+# have it issue the certificates its missing CA key cannot)
+UnsetEnvironment=COREVPN_ADMIN_PASSWORD
 
 # Runtime directory
 RuntimeDirectory=corevpn

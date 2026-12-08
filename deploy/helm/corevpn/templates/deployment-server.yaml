@@ -67,11 +67,8 @@ spec:
           env:
             - name: RUST_LOG
               value: {{ .Values.logging.level }}
-            - name: COREVPN_ADMIN_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "corevpn.secretName" . }}
-                  key: {{ .Values.secrets.existingSecretKey | default "admin-password" }}
+            # (no admin password: a compromised server could sign in to the
+            # web UI with it and have it issue certificates)
           ports:
             - name: vpn-udp
               containerPort: {{ .Values.server.port }}
