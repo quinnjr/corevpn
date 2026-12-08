@@ -1405,70 +1405,112 @@ clear_stale_rev_files() {
     # web UI's user's own and renamed over it. Done as that user, which owns
     # these directories (nothing there is done as root: a name it swaps for a
     # link leads only to its own files); also in an instance's directory)
-    # (each under its lock, taken without waiting: one held, e.g. by a
-    # `corevpn-server revoke` running now or a web UI started otherwise, is
-    # left as it is, and said; the lists first, their locks after. A list
-    # with no lock yet gets one, private, as the web UI makes it: a revoke
-    # starting meanwhile then waits for it, never has its change copied
-    # over)
     # (every list there, whatever its name, as COREVPN_REVOCATION_LIST may
     # name any: the web UI may write only there; a write's temporary file,
     # never. A list's lock is its name with its extension replaced by
-    # json.lock, as the server names it; a file so named is taken as a lock,
-    # but copied over itself as a list is, never removed, so a list named
-    # like one keeps its entries)
-    for rev_file in "${REV_ROOT}"/* "${REV_ROOT}"/.[!.]* "${REV_ROOT}"/*/* \
-        "${REV_ROOT}"/*/.[!.]*; do
-        case "${rev_file}" in
-            *.tmp | *.corevpn-tmp) continue ;;
-        esac
-        if [ ! -f "${rev_file}" ] || [ -L "${rev_file}" ] \
-            || [ "$(stat -c %U "${rev_file}" 2>/dev/null)" = "${WEB_USER}" ]; then
-            continue
-        fi
-        if ! command -v flock >/dev/null 2>&1; then
-            warn "${rev_file} is not ${WEB_USER}'s, and flock is missing to take its" \
-                 "lock: give it to ${WEB_USER} yourself (a lock may simply be removed)"
-            continue
-        fi
-        rev_base="${rev_file##*/}"
-        case "${rev_file}" in
-            *.json.lock) rev_lock="${rev_file}" ;;
-            *)
-                # (the extension: after the last dot, but a leading dot
-                # alone starts no extension, as for the server)
-                case "${rev_base}" in
-                    ?*.*) rev_lock="${rev_file%.*}.json.lock" ;;
-                    *) rev_lock="${rev_file}.json.lock" ;;
-                esac
-                ;;
-        esac
-        as_user "${WEB_USER}" '
-            # (a lock only as a regular file, never through a link or at a
-            # FIFO, which would hang the open: a new one made with
-            # noclobber, so a name put there meanwhile is never followed)
-            if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
-                exit 1
+    # json.lock, as the server names it, and always empty: a file so named
+    # and empty is a lock; one with entries is a list, copied, never removed)
+    if ! command -v flock >/dev/null 2>&1; then
+        for rev_file in "${REV_ROOT}"/* "${REV_ROOT}"/.[!.]* "${REV_ROOT}"/..?* \
+            "${REV_ROOT}"/*/* "${REV_ROOT}"/*/.[!.]* "${REV_ROOT}"/*/..?*; do
+            if rev_stale "${rev_file}"; then
+                warn "${rev_file} is not ${WEB_USER}'s, and flock is missing to take" \
+                     "its lock: give it to ${WEB_USER} yourself (a lock may simply be removed)"
             fi
-            if [ ! -e "$1" ]; then
-                (umask 077 && set -C && : >"$1") 2>/dev/null || [ -f "$1" ] || exit 1
+        done
+        return 0
+    fi
+    # (the locks first: one the old install made, private to the server's
+    # user, cannot be opened by the web UI's user, so neither taken nor
+    # copied; it is removed as the directory's owner: taken first when it can
+    # be, else as it is, as the server, once it holds a lock, checks its name
+    # still leads to it and takes it again if not. Then each list, under its
+    # lock, taken without waiting: one held, e.g. by a `corevpn-server
+    # revoke` running now or a web UI started otherwise, is left as it is,
+    # and said. A list with no lock yet gets one, private, as the web UI
+    # makes it: a revoke starting meanwhile then waits for it, never has its
+    # change copied over)
+    for rev_pass in lock list; do
+        for rev_file in "${REV_ROOT}"/* "${REV_ROOT}"/.[!.]* "${REV_ROOT}"/..?* \
+            "${REV_ROOT}"/*/* "${REV_ROOT}"/*/.[!.]* "${REV_ROOT}"/*/..?*; do
+            if ! rev_stale "${rev_file}"; then
+                continue
             fi
-            if [ -L "$1" ] || [ ! -f "$1" ]; then
-                exit 1
+            case "${rev_file}" in
+                *.json.lock)
+                    if [ -s "${rev_file}" ]; then
+                        rev_kind=list
+                    else
+                        rev_kind=lock
+                    fi
+                    ;;
+                *) rev_kind=list ;;
+            esac
+            if [ "${rev_kind}" != "${rev_pass}" ]; then
+                continue
             fi
-            # (opened read and write: never blocking, even on a FIFO put
-            # there since, and lockable over NFS, as the server opens it;
-            # then what was opened checked, never what the name is now)
-            exec 8<>"$1" || exit 1
-            if [ -L "$1" ] || [ ! -f /dev/fd/8 ] || [ ! /dev/fd/8 -ef "$1" ]; then
-                exit 1
+            if [ "${rev_kind}" = lock ]; then
+                as_user "${WEB_USER}" '
+                    # (taken, never waiting, when this user can open it as a
+                    # regular file: one held is left; else removed as it is)
+                    if [ ! -L "$0" ] && [ -f "$0" ] && [ -r "$0" ] && [ -w "$0" ]; then
+                        exec 8<>"$0" || exit 1
+                        if [ -L "$0" ] || [ ! -f /dev/fd/8 ] || [ ! /dev/fd/8 -ef "$0" ]; then
+                            exit 1
+                        fi
+                        flock -n 8 || exit 1
+                    fi
+                    rm -f -- "$0"' "${rev_file}" \
+                    || warn "${rev_file}, a revocation list's lock, is not ${WEB_USER}'s, and" \
+                            "could not be removed now (it is held): remove it yourself once" \
+                            "no revocation runs"
+                continue
             fi
-            flock -n 8 || exit 1
-            umask 022; t="$0.corevpn-tmp"; rm -f -- "$t" \
-                && cp -- "$0" "$t" && mv -f -- "$t" "$0"' "${rev_file}" "${rev_lock}" \
-            || warn "${rev_file} is not ${WEB_USER}'s, and could not be made so now" \
-                    "(its lock is held, or unreadable): give it to ${WEB_USER} yourself"
+            # (the list's lock: its name, its extension, after the last dot,
+            # but a leading dot alone starts none, as for the server,
+            # replaced by json.lock)
+            rev_base="${rev_file##*/}"
+            case "${rev_base}" in
+                ?*.*) rev_lock="${rev_file%.*}.json.lock" ;;
+                *) rev_lock="${rev_file}.json.lock" ;;
+            esac
+            as_user "${WEB_USER}" '
+                # (a lock only as a regular file, never through a link or at a
+                # FIFO, which would hang the open: a new one made with
+                # noclobber, so a name put there meanwhile is never followed)
+                if [ -L "$1" ] || { [ -e "$1" ] && [ ! -f "$1" ]; }; then
+                    exit 1
+                fi
+                if [ ! -e "$1" ]; then
+                    (umask 077 && set -C && : >"$1") 2>/dev/null || [ -f "$1" ] || exit 1
+                fi
+                if [ -L "$1" ] || [ ! -f "$1" ]; then
+                    exit 1
+                fi
+                # (opened read and write: never blocking, even on a FIFO put
+                # there since, and lockable over NFS, as the server opens it;
+                # then what was opened checked, never what the name is now)
+                exec 8<>"$1" || exit 1
+                if [ -L "$1" ] || [ ! -f /dev/fd/8 ] || [ ! /dev/fd/8 -ef "$1" ]; then
+                    exit 1
+                fi
+                flock -n 8 || exit 1
+                umask 022; t="$0.corevpn-tmp"; rm -f -- "$t" \
+                    && cp -- "$0" "$t" && mv -f -- "$t" "$0"' "${rev_file}" "${rev_lock}" \
+                || warn "${rev_file} is not ${WEB_USER}'s, and could not be made so now" \
+                        "(its lock is held, or unreadable): give it to ${WEB_USER} yourself"
+        done
     done
+}
+
+# rev_stale FILE: whether FILE, in the revocation directory, is a regular
+# file (never a link) not the web UI's user's, nor a write's temporary file
+rev_stale() {
+    case "$1" in
+        *.tmp | *.corevpn-tmp) return 1 ;;
+    esac
+    [ -f "$1" ] && [ ! -L "$1" ] \
+        && [ "$(stat -c %U "$1" 2>/dev/null)" != "${WEB_USER}" ]
 }
 
 # pause_failed SERVICE: warns that the running web UI SERVICE could not
