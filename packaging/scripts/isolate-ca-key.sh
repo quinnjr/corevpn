@@ -1411,14 +1411,16 @@ clear_stale_rev_files() {
     # named, empty and no list a config names, is a lock)
     # (named lists compared as paths, by any spelling or link)
     rev_is_named() {
-        printf '%s\n' "${rev_named}" | {
+        # (in a subshell of its own, whatever shell runs this: its exit
+        # never ends the helper)
+        printf '%s\n' "${rev_named}" | (
             while IFS= read -r rin_named; do
                 if [ -n "${rin_named}" ] && same_path "$1" "${rin_named}"; then
                     exit 0
                 fi
             done
             exit 1
-        }
+        )
     }
     rev_named=""
     for rev_config in /etc/corevpn/config.toml /etc/corevpn/*/config.toml; do
@@ -1614,6 +1616,7 @@ pause_web() {
                      "init script that cannot stop one alone: they keep running while" \
                      "the CA key and revocation list move, and a revocation made" \
                      "meanwhile may be lost; stop them, then restart them, afterwards"
+                WEB_STILL_RUNNING=1
                 trap 'resume_web done' EXIT
                 trap on_signal INT TERM HUP
                 return 0
@@ -1633,6 +1636,15 @@ pause_web() {
                 fi
             fi
         done
+    fi
+    # (and one its service did not start, e.g. by hand, or under neither
+    # init system: still running, as one not paused)
+    if [ -z "${WEB_STILL_RUNNING}" ] && command -v pgrep >/dev/null 2>&1 \
+        && pgrep -f '(^|/)corevpn-server web( |$)' >/dev/null 2>&1; then
+        warn "a web UI (corevpn-server web) runs outside its service, so it keeps" \
+             "running while the CA key and revocation list move: a revocation made" \
+             "in it meanwhile may be lost; stop it, then start it again afterwards"
+        WEB_STILL_RUNNING=1
     fi
     trap 'resume_web done' EXIT
     # (dash and BusyBox sh skip the EXIT trap on a signal: an interrupted

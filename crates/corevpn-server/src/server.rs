@@ -3339,10 +3339,13 @@ fn set_resource_limits() -> Result<()> {
     match getrlimit(Resource::RLIMIT_NOFILE) {
         Ok((soft, hard)) => {
             let wanted = raised_soft_limit(soft, hard, nofile_target);
-            match setrlimit(Resource::RLIMIT_NOFILE, wanted, hard) {
-                Ok(()) if wanted == soft => debug!("Kept RLIMIT_NOFILE at {soft}"),
-                Ok(()) => info!("Raised RLIMIT_NOFILE from {soft} to {wanted}"),
-                Err(e) => warn!("Could not raise RLIMIT_NOFILE to {wanted} (kept {soft}): {e}"),
+            if wanted == soft {
+                debug!("Kept RLIMIT_NOFILE at {soft}");
+            } else {
+                match setrlimit(Resource::RLIMIT_NOFILE, wanted, hard) {
+                    Ok(()) => info!("Raised RLIMIT_NOFILE from {soft} to {wanted}"),
+                    Err(e) => warn!("Could not raise RLIMIT_NOFILE to {wanted} (kept {soft}): {e}"),
+                }
             }
         }
         Err(e) => warn!("Could not read RLIMIT_NOFILE (kept as it is): {e}"),
@@ -3356,11 +3359,14 @@ fn set_resource_limits() -> Result<()> {
         match getrlimit(Resource::RLIMIT_NPROC) {
             Ok((soft, hard)) => {
                 let wanted = raised_soft_limit(soft, hard, 256);
-                match setrlimit(Resource::RLIMIT_NPROC, wanted, hard) {
-                    Ok(()) if wanted == soft => debug!("Kept RLIMIT_NPROC at {soft}"),
-                    Ok(()) => info!("Raised RLIMIT_NPROC from {soft} to {wanted}"),
-                    Err(e) => {
-                        warn!("Could not raise RLIMIT_NPROC to {wanted} (kept {soft}): {e}")
+                if wanted == soft {
+                    debug!("Kept RLIMIT_NPROC at {soft}");
+                } else {
+                    match setrlimit(Resource::RLIMIT_NPROC, wanted, hard) {
+                        Ok(()) => info!("Raised RLIMIT_NPROC from {soft} to {wanted}"),
+                        Err(e) => {
+                            warn!("Could not raise RLIMIT_NPROC to {wanted} (kept {soft}): {e}")
+                        }
                     }
                 }
             }
