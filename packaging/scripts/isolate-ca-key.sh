@@ -1952,14 +1952,23 @@ restart_running() {
             && [ -z "${rr_refused}" ] && rc_running corevpn-server; then
             if rc-service corevpn-server restart >/dev/null 2>&1 9>&-; then
                 rr_main=1
-            else
+            elif rc_running corevpn-server; then
                 warn "could not restart corevpn-server, which keeps watching its" \
                      "revocation list's old place until it is: run \`rc-service" \
                      "corevpn-server restart\` to see why (e.g. an instance running" \
                      "the main config too: stop that one first)"
+            else
+                # (stopped: the web UI, which needs it, is never started or
+                # restarted again here, as that would start it to fail again;
+                # warned of once)
+                main_failed=1
+                warn "could not restart corevpn-server: it is stopped, and the web UI" \
+                     "with it: run \`rc-service corevpn-server start\` to see why," \
+                     "then start both (e.g. an instance running the main config" \
+                     "too: stop that one first)"
             fi
         fi
-        if [ -z "${rr_main}" ] && [ -z "${rr_refused}" ]; then
+        if [ -z "${rr_main}" ] && [ -z "${rr_refused}" ] && [ -z "${main_failed}" ]; then
             rc-service --ifstarted corevpn-web restart >/dev/null 2>&1 9>&- || true
         fi
         # Instances (corevpn-server.NAME, linked to the server's script, its
@@ -2087,8 +2096,8 @@ restart_running() {
     # it would start that server again, warned of once)
     if [ -n "${main_failed:-}" ] && [ -f "${WEB_PAUSED_MARK}" ]; then
         rm -f "${WEB_PAUSED_MARK}"
-        warn "the web UI, stopped for the upgrade, stays stopped with" \
-             "corevpn-server.service (above): start it once that one runs"
+        warn "the web UI, stopped for the upgrade, stays stopped with the main" \
+             "server (corevpn-server, above): start it once that one runs"
     else
         start_paused_web
     fi

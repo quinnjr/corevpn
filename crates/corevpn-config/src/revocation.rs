@@ -174,11 +174,18 @@ impl RevocationList {
                     left = left.saturating_sub(tried.elapsed());
                 }
                 Err(e) => {
-                    if Self::held_by_another(&e) {
-                        held_since()
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(path.to_path_buf());
+                    // (a lock file that kept changing, e.g. a stale one
+                    // cleared, is no holder: said as it is, no window)
+                    if Self::held_by_another(&e) && !e.to_string().contains(KEPT_CHANGING) {
+                        // (only a full wait timed out on a holder opens the
+                        // window, never one ended by the cap, whose last try
+                        // was a moment's)
+                        if !capped {
+                            held_since()
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(path.to_path_buf());
+                        }
                         // (the whole wait named, never the last short try's;
                         // or, past the cap, the time given up after)
                         let waited = if capped {
@@ -1071,6 +1078,13 @@ mod tests {
         holder.join().unwrap();
         let e = revoked.expect_err("waited past three times its timeout");
         assert!(e.to_string().contains("gave up after"), "{e}");
+        // (no full wait timed out: later issues still wait in full)
+        assert!(
+            !held_since()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&path)
+        );
     }
 
     #[test]
