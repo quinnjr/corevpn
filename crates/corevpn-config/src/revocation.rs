@@ -100,8 +100,9 @@ impl RevocationList {
         // wait never queues this process's revokes or other issues; held
         // from the last try on, also when the list is read past its lock)
         let (_in_process, taken, capped) = Self::lock_in_tries(path, wait);
-        // (a wait ended by the cap, its last try a moment's, notes nothing)
-        let stuck = if capped && taken.is_err() {
+        // (a holder's wait ended by the cap, its last try a moment's, notes
+        // nothing; any other outcome is noted, clearing a stale window)
+        let stuck = if capped && taken.as_ref().is_err_and(Self::held_by_another) {
             false
         } else {
             Self::note_attempt(
@@ -1161,6 +1162,46 @@ mod tests {
             });
         holder.join().unwrap();
         assert!(revoked.is_ok(), "{:?}", revoked.err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_capped_issue_that_reads_past_its_lock_clears_the_window() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let _serial = timing_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        // (a window an earlier holder opened; the directory now unwritable,
+        // so no lock can be made there: an issue reads past it)
+        held_since()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path.clone());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        // (this process's lock held past the cap, three times the 50ms
+        // try: the issue's one try is past it)
+        let (ready, go) = std::sync::mpsc::channel();
+        let queue = std::thread::spawn(move || {
+            let in_process = in_process_lock();
+            ready.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(in_process);
+        });
+        go.recv().unwrap();
+        let issued = RevocationList::with_lock_within(&path, LOCK_TIMEOUT, |_| Ok(()));
+        queue.join().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        issued.unwrap();
+        // (no holder met: the window is closed, later issues wait in full)
+        assert!(
+            !held_since()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&path)
+        );
     }
 
     #[test]

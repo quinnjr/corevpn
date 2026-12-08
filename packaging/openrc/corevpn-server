@@ -58,13 +58,17 @@ env_read() {
         return 0
     fi
     er_out="$(VAR="$2" awk '
-        # (a value as the shell reads one word of it: "OPEN" when a quote
-        # or a backslash carries it to the next line, "BAD" when the shell
-        # would expand or run something, else "OK" and the value)
-        function word(s,    i, n, c, d, q, out) {
+        # (a value as the shell reads it: "OPEN" when a quote or a
+        # backslash carries it to the next line (told even past what the
+        # shell would expand or run, the whole line scanned for it), else
+        # "BAD" when the shell would expand or run something, else "OK"
+        # and the value)
+        function word(s,    i, n, c, d, q, out, bad, ws) {
             n = length(s)
             q = ""
             out = ""
+            bad = 0
+            ws = 0
             for (i = 1; i <= n; i++) {
                 c = substr(s, i, 1)
                 if (q == "\047") {
@@ -73,7 +77,7 @@ env_read() {
                 }
                 if (q == "\"") {
                     if (c == "\"") { q = ""; continue }
-                    if (c == "$" || c == "`") { return "BAD" }
+                    if (c == "$" || c == "`") { bad = 1 }
                     if (c == "\\") {
                         if (i == n) { return "OPEN" }
                         d = substr(s, i + 1, 1)
@@ -82,22 +86,29 @@ env_read() {
                     out = out c
                     continue
                 }
-                if (c == "\047" || c == "\"") { q = c; continue }
+                if (c == "\047" || c == "\"") { q = c; ws = 0; continue }
                 if (c == "\\") {
                     if (i == n) { return "OPEN" }
                     i++
                     out = out substr(s, i, 1)
+                    ws = 0
                     continue
                 }
+                # (a comment, after a blank: the rest of the line, its quotes
+                # none)
+                if (c == "#" && ws) { break }
                 if (c ~ /[ \t]/) {
-                    if (substr(s, i) ~ /^[ \t]*(#.*)?$/) { break }
-                    return "BAD"
+                    ws = 1
+                    if (substr(s, i) !~ /^[ \t]*(#.*)?$/) { bad = 1 }
+                    continue
                 }
-                if (c ~ /[;&|<>()$`]/) { return "BAD" }
-                if (c == "~" && (i == 1 || substr(s, i - 1, 1) == ":")) { return "BAD" }
+                ws = 0
+                if (c ~ /[;&|<>()$`]/) { bad = 1 }
+                if (c == "~" && (i == 1 || substr(s, i - 1, 1) == ":")) { bad = 1 }
                 out = out c
             }
             if (q != "") { return "OPEN" }
+            if (bad) { return "BAD" }
             return "OK" out
         }
         { sub(/\r$/, "") }
