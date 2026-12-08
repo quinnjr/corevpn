@@ -439,9 +439,9 @@ impl RevocationList {
 
 /// Give a new copy of the list its directory's owner (who manages the
 /// list; the owner of the list it replaces where the directory's cannot be
-/// read) and a mode every reader can use. In a sticky directory, where
-/// only a file's owner may replace it, the old list's owner is kept, and a
-/// new list stays its creator's.
+/// read) and a mode every reader can use (see [`list_owner`]). In a sticky
+/// directory, where only a file's owner may replace it, or root's, the old
+/// list's owner is kept.
 ///
 /// The list is managed by root (`corevpn-server revoke`) and the service
 /// user alike; without this, a file written by root under a restrictive
@@ -473,15 +473,32 @@ fn share_like_existing(file: &std::fs::File, path: &Path) -> std::io::Result<()>
             }
         })
         .and_then(|d| std::fs::metadata(d).ok());
-    let sticky = dir.as_ref().is_some_and(|d| shared_dir(d.mode(), d.uid()));
-    // (a new list in a directory others share stays its creator's)
-    let owner = if sticky { existing } else { dir.or(existing) };
-    if let Some(owner) = owner {
+    let owner = list_owner(
+        dir.as_ref().map(|d| (d.uid(), d.gid(), d.mode())),
+        existing.as_ref().map(|m| (m.uid(), m.gid())),
+    );
+    if let Some((uid, gid)) = owner {
         // Only root can give a file away; for anyone else this is a no-op
         // (the file is already theirs) or not permitted, which is fine.
-        let _ = std::os::unix::fs::fchown(file, Some(owner.uid()), Some(owner.gid()));
+        let _ = std::os::unix::fs::fchown(file, Some(uid), Some(gid));
     }
     Ok(())
+}
+
+/// The owner (uid, gid) a new copy of a list takes, from its directory's
+/// (uid, gid, mode) and the old list's: the directory's, unless that is
+/// one others share (sticky, or root's and writable by all), where the old
+/// list's is kept and a new list stays its creator's, or root's, where the
+/// old list's is kept too, as its lock's is (see
+/// [`lock_takes_dir_owner`]): never the web UI's list made root's
+#[cfg(unix)]
+fn list_owner(dir: Option<(u32, u32, u32)>, existing: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    match dir {
+        Some((uid, _, mode)) if shared_dir(mode, uid) => existing,
+        Some((0, gid, _)) => existing.or(Some((0, gid))),
+        Some((uid, gid, _)) => Some((uid, gid)),
+        None => existing,
+    }
 }
 
 /// Serializes list updates within this process. The file lock alone does
@@ -530,6 +547,32 @@ mod tests {
         assert!(!lock_takes_dir_owner((998, 998), (997, 997), 0o1770));
         // (a root-owned shared directory: kept, never root's)
         assert!(!lock_takes_dir_owner((1000, 1000), (0, 0), 0o777));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_list_goes_to_its_directorys_owner_unless_shared_or_roots() {
+        use super::list_owner;
+        // (the directory's owner's, over another user's old list)
+        assert_eq!(
+            list_owner(Some((997, 997, 0o750)), Some((998, 998))),
+            Some((997, 997))
+        );
+        // (sticky: the old list's; a new one its creator's)
+        assert_eq!(
+            list_owner(Some((997, 997, 0o1770)), Some((998, 998))),
+            Some((998, 998))
+        );
+        assert_eq!(list_owner(Some((997, 997, 0o1770)), None), None);
+        // (root's, group-writable: the old list's, as its lock's, never
+        // root's; a new one root's)
+        assert_eq!(
+            list_owner(Some((0, 997, 0o770)), Some((998, 997))),
+            Some((998, 997))
+        );
+        assert_eq!(list_owner(Some((0, 997, 0o770)), None), Some((0, 997)));
+        // (a directory that cannot be read: the old list's)
+        assert_eq!(list_owner(None, Some((998, 998))), Some((998, 998)));
     }
 
     #[cfg(unix)]

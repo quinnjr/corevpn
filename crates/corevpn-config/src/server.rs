@@ -82,6 +82,12 @@ pub fn env_file_value(file: &Path, var: &str) -> std::io::Result<Option<String>>
     Ok(env_file_assignment(file, var)?.filter(|v| !v.is_empty()))
 }
 
+/// [`env_file_value`], read as OpenRC's shell reads it (`openrc`) or as
+/// systemd does, whichever runs here
+pub fn env_file_value_as(file: &Path, var: &str, openrc: bool) -> std::io::Result<Option<String>> {
+    Ok(env_file_assignment_as(file, var, openrc)?.filter(|v| !v.is_empty()))
+}
+
 /// The file older OpenRC conf.d templates told admins to source for the
 /// web UI's password (`. /etc/corevpn/admin-password`)
 const ADMIN_PASSWORD_FILE: &str = "/etc/corevpn/admin-password";
@@ -228,8 +234,20 @@ fn line_leaves_open(line: &str, open: Option<char>, openrc: bool) -> Option<char
 }
 
 /// As [`env_file_value`], an empty value included (`VAR=`): systemd passes
-/// one on, overriding an earlier file's or `Environment=`
+/// one on, overriding an earlier file's or `Environment=`. Read as the init
+/// system running here reads it (OpenRC's shell where /run/openrc is):
+/// where the caller knows which reads `file`, see [`env_file_assignment_as`]
 pub fn env_file_assignment(file: &Path, var: &str) -> std::io::Result<Option<String>> {
+    env_file_assignment_as(file, var, Path::new("/run/openrc").is_dir())
+}
+
+/// [`env_file_assignment`], read as OpenRC's shell reads it (`openrc`) or
+/// as systemd does
+pub fn env_file_assignment_as(
+    file: &Path,
+    var: &str,
+    openrc: bool,
+) -> std::io::Result<Option<String>> {
     // (never blocking on a FIFO, only a regular file, and bounded: a file
     // planted in an instance's directory cannot hang or swamp the reader)
     const LIMIT: u64 = 1 << 20;
@@ -255,7 +273,6 @@ pub fn env_file_assignment(file: &Path, var: &str) -> std::io::Result<Option<Str
     // (what the lines so far leave open for the next, kept up to date line
     // by line: never a rescan of them all, which a file of many such lines
     // would make take hours)
-    let openrc = Path::new("/run/openrc").is_dir();
     // (the one command older conf.d templates suggested: read as setting
     // nothing where the file it sources plainly sets nothing for `var`)
     let bytes = if openrc {
@@ -528,6 +545,23 @@ fn many_lines_that_are_not_utf8_are_read_at_once() {
     // (after a comment ending in a backslash: another variable's)
     std::fs::write(&file, b"# note \\\nPASS=caf\xe9\n").unwrap();
     assert_eq!(env_file_value(&file, "COREVPN_CA_KEY").unwrap(), None);
+}
+
+#[cfg(test)]
+#[test]
+fn a_file_is_read_as_the_init_system_named_reads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("environment");
+    // (a blank in an unquoted value: systemd takes it as written, the
+    // shell as a command run with VAR set, refused)
+    std::fs::write(&file, "COREVPN_CA_KEY=/srv/ca key.pem\n").unwrap();
+    assert_eq!(
+        env_file_value_as(&file, "COREVPN_CA_KEY", false)
+            .unwrap()
+            .as_deref(),
+        Some("/srv/ca key.pem")
+    );
+    assert!(env_file_value_as(&file, "COREVPN_CA_KEY", true).is_err());
 }
 
 #[cfg(test)]
