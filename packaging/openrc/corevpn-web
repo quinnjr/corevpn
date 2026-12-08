@@ -39,92 +39,164 @@ depend() {
     use logger
 }
 
-# env_read FILE VAR: VAR's value in FILE, read as the shell would read its
-# NAME=value lines (the last assignment, quotes and escapes resolved, a
-# comment after a blank dropped), but never run. The whole file is refused,
-# the value never shown, unless every line is blank, a comment, or one
-# plain [export] NAME=value assignment the shell reads without expanding or
-# running anything (`$`, a backquote, a command or another assignment after
-# it) and without a quote left open: on any other, e.g. a heredoc's or
-# `readonly`'s, what the shell sets cannot be told, as setup refuses it
+# env_read FILE VAR: VAR's value in FILE, as the shell would set it by
+# reading the file's NAME=value lines (the last assignment, quotes and
+# escapes resolved), but never run, and only as setup and the upgrade read
+# it: the whole file is refused, the value never shown, where what the
+# shell sets cannot be told (a command, e.g. `set -a` or a heredoc, or a
+# `;`, `&`, `|`, redirection or backquote outside quotes, a quote or `$(`
+# left open at its end, `readonly` naming VAR, or VAR other than set or
+# read), and VAR's own value where the shell would expand it (`$`, a
+# backquote, `~`). Another variable's value may expand (e.g. the admin
+# password's `$(openssl ...)`): it cannot set VAR
 env_read() {
     if [ ! -f "$1" ]; then
         return 0
     fi
     er_out="$(VAR="$2" awk '
-        # (a value as the shell reads it: "OPEN" when a quote or a
-        # backslash carries it to the next line (told even past what the
-        # shell would expand or run, the whole line scanned for it), else
-        # "BAD" when the shell would expand or run something, else "OK"
-        # and the value)
-        function word(s,    i, n, c, d, q, out, bad, ws) {
+        # (logical line s as the shell splits it into words: words[],
+        # each as written; vals[], unquoted; plains[], whether it expands
+        # nothing. "OPEN" when a quote, `$(` or a backslash carries it on,
+        # "UNCLEAR" on shell syntax outside quotes, else "OK")
+        function scan(s,    i, n, c, d, q, depth, inw, w, dec, pl) {
             n = length(s)
             q = ""
-            out = ""
-            bad = 0
-            ws = 0
+            depth = 0
+            nw = 0
+            inw = 0
+            w = ""
+            dec = ""
+            pl = 1
             for (i = 1; i <= n; i++) {
                 c = substr(s, i, 1)
-                if (q == "\047") {
-                    if (c == "\047") { q = "" } else { out = out c }
-                    continue
-                }
-                if (q == "\"") {
-                    if (c == "\"") { q = ""; continue }
-                    if (c == "$" || c == "`") { bad = 1 }
-                    if (c == "\\") {
+                if (q != "") {
+                    w = w c
+                    if (c == q) {
+                        q = ""
+                    } else if (q == "\"" && c == "\\") {
                         if (i == n) { return "OPEN" }
-                        d = substr(s, i + 1, 1)
-                        if (d ~ /[$`"\\]/) { out = out d; i++; continue }
+                        i++
+                        d = substr(s, i, 1)
+                        w = w d
+                        if (d == "\n") { continue }
+                        if (d ~ /[$`"\\]/) { dec = dec d } else { dec = dec c d }
+                    } else {
+                        if (q == "\"" && (c == "$" || c == "`")) { pl = 0 }
+                        dec = dec c
                     }
-                    out = out c
                     continue
                 }
-                if (c == "\047" || c == "\"") { q = c; ws = 0; continue }
                 if (c == "\\") {
                     if (i == n) { return "OPEN" }
                     i++
-                    out = out substr(s, i, 1)
-                    ws = 0
+                    d = substr(s, i, 1)
+                    if (d == "\n") { continue }
+                    inw = 1
+                    w = w c d
+                    dec = dec d
                     continue
                 }
-                # (a comment, after a blank: the rest of the line, its quotes
-                # none)
-                if (c == "#" && ws) { break }
-                if (c ~ /[ \t]/) {
-                    ws = 1
-                    if (substr(s, i) !~ /^[ \t]*(#.*)?$/) { bad = 1 }
+                if (c == "\"" || c == "\047") {
+                    inw = 1
+                    q = c
+                    w = w c
                     continue
                 }
-                ws = 0
-                if (c ~ /[;&|<>()$`]/) { bad = 1 }
-                if (c == "~" && (i == 1 || substr(s, i - 1, 1) == ":")) { bad = 1 }
-                out = out c
+                if (depth > 0) {
+                    w = w c
+                    if (c == "(") { depth++ } else if (c == ")") { depth-- }
+                    continue
+                }
+                if (c == "$" && substr(s, i + 1, 1) == "(") {
+                    inw = 1
+                    w = w "$("
+                    i++
+                    depth = 1
+                    pl = 0
+                    continue
+                }
+                if (c == "#" && !inw) { break }
+                if (c ~ /[ \t\n]/) {
+                    if (inw) {
+                        nw++
+                        words[nw] = w
+                        vals[nw] = dec
+                        plains[nw] = pl
+                        w = ""
+                        dec = ""
+                        pl = 1
+                        inw = 0
+                    }
+                    continue
+                }
+                if (c ~ /[;&|()<>`]/) { return "UNCLEAR" }
+                if (c == "$" || c == "~") { pl = 0 }
+                inw = 1
+                w = w c
+                dec = dec c
             }
-            if (q != "") { return "OPEN" }
-            if (bad) { return "BAD" }
-            return "OK" out
+            if (q != "" || depth > 0) { return "OPEN" }
+            if (inw) {
+                nw++
+                words[nw] = w
+                vals[nw] = dec
+                plains[nw] = pl
+            }
+            return "OK"
         }
+        # (whether word w names var other than as a read, $VAR or ${VAR})
+        function names(w, var,    t) {
+            t = w
+            gsub("\\$\\{" var "\\}", "", t)
+            gsub("\\$" var "([^A-Za-z0-9_]|$)", "", t)
+            return t ~ ("(^|[^A-Za-z0-9_])" var "([^A-Za-z0-9_]|$)")
+        }
+        BEGIN { var = ENVIRON["VAR"] }
         { sub(/\r$/, "") }
-        /^[ \t]*(#.*)?$/ { next }
-        /^[ \t]*(export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=/ {
-            v = $0
-            sub(/^[^=]*=/, "", v)
-            r = word(v)
-            if (r !~ /^OK/) { unclear = 1 }
-            if ($0 ~ ("^[ \t]*(export[ \t]+)?" ENVIRON["VAR"] "=")) { last = r }
-            next
+        {
+            logical = (pending == "") ? $0 : pending "\n" $0
+            r = scan(logical)
+            if (r == "OPEN") { pending = logical; next }
+            pending = ""
+            if (r != "OK") { unclear = 1; next }
+            st = 1
+            bare = 0
+            if (words[1] == "export" || words[1] == "readonly") {
+                st = 2
+                bare = 1
+            }
+            for (k = st; k <= nw; k++) {
+                if (words[k] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+                    name = substr(words[k], 1, index(words[k], "=") - 1)
+                    value = substr(words[k], index(words[k], "=") + 1)
+                } else if (bare && words[k] ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+                    name = words[k]
+                    value = ""
+                } else {
+                    unclear = 1
+                    break
+                }
+                if (name == var && words[1] == "readonly") { unclear = 1; break }
+                if (words[k] ~ ("^" var "=")) {
+                    if (plains[k]) {
+                        last = "OK" substr(vals[k], index(vals[k], "=") + 1)
+                    } else {
+                        last = "BAD"
+                    }
+                    continue
+                }
+                if (names(value, var)) { unclear = 1; break }
+            }
         }
-        { unclear = 1 }
         END {
-            if (unclear) { print "BAD"; exit }
+            if (pending != "" || unclear || last == "BAD") { print "BAD"; exit }
             printf "%s", last
         }' "$1")" || return 1
     case "${er_out}" in
         BAD)
-            eerror "$1 is not one this script can read without running it, so"
-            eerror "$2 there cannot be told: write only NAME=value lines (and"
-            eerror "comments), quoted with '...' where a value holds blanks, \$ or quotes"
+            eerror "$2 in $1 cannot be told without running the file: write only"
+            eerror "NAME=value lines (and comments), and $2's value with no \$ or"
+            eerror "backquote, quoted with '...' where it holds blanks or quotes"
             return 1
             ;;
     esac

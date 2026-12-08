@@ -199,7 +199,8 @@ echo "  2. Initialize PKI:"
 echo "     ${PREFIX}/bin/corevpn-server setup --data-dir ${DATA_DIR}"
 echo ""
 echo "  3. Set admin password:"
-echo "     echo 'COREVPN_ADMIN_PASSWORD=\$(openssl rand -base64 32)' >> ${CONFIG_DIR}/environment"
+# (the password made now, never the command's text, and shown once)
+echo "     echo \"COREVPN_ADMIN_PASSWORD=\$(openssl rand -base64 32)\" | sudo tee -a ${CONFIG_DIR}/environment"
 echo ""
 if [[ "${INSTALL_SYSTEMD}" == "true" ]]; then
     echo "  4. Start the server:"
