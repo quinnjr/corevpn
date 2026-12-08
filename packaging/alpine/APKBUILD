@@ -9,7 +9,7 @@ arch="all"
 license="MIT OR Apache-2.0"
 depends="openssl libgcc"
 makedepends="cargo rust openssl-dev"
-install="$pkgname-server.pre-install $pkgname-server.post-install $pkgname-server.post-upgrade $pkgname-server.pre-deinstall $pkgname-server-openrc.post-upgrade"
+install="$pkgname-server.pre-install $pkgname-server.post-install $pkgname-server.post-upgrade $pkgname-server-openrc.post-upgrade $pkgname-server-openrc.pre-deinstall"
 subpackages="$pkgname-server:server $pkgname-cli:cli $pkgname-server-openrc:server_openrc $pkgname-doc"
 source="$pkgname-$pkgver.tar.gz
 	corevpn-server.initd
@@ -77,7 +77,9 @@ server_openrc() {
 	pkgdesc="CoreVPN Server (OpenRC init scripts)"
 	# (the exact server version: its post-upgrade starts the web UI the
 	# server package's paused, so the two are upgraded together)
-	depends="$pkgname-server=$pkgver-r$pkgrel openrc"
+	# (0.45 or later: the first to give a service its `capabilities`,
+	# which the server needs, running as its own user)
+	depends="$pkgname-server=$pkgver-r$pkgrel openrc>=0.45"
 	install_if="openrc $pkgname-server=$pkgver-r$pkgrel"
 
 	# Install OpenRC init scripts

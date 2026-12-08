@@ -40,11 +40,14 @@ CoreVPN Server installed successfully!
 Quick start:
   1. Edit /etc/corevpn/config.toml
   2. Run: sudo corevpn-server setup --data-dir /var/lib/corevpn
-  3. Set admin password in /etc/corevpn/environment
-  4. Enable and start:
-     - OpenRC: rc-update add corevpn-server && rc-service corevpn-server start
+  3. Set admin password in /etc/corevpn/environment:
+     echo "COREVPN_ADMIN_PASSWORD=$(openssl rand -base64 32)" >> /etc/corevpn/environment
+  4. Enable and start both:
+     rc-update add corevpn-server && rc-update add corevpn-web
+     rc-service corevpn-server start && rc-service corevpn-web start
 
-For ghost mode (zero logging), add --ghost flag or set:
+For ghost mode (zero logging), set COREVPN_GHOST_MODE="yes" in
+/etc/conf.d/corevpn-server, or set:
   [logging]
   connection_mode = "none"
 

@@ -39,8 +39,10 @@ fi
 output_log="${log_dir}/server.log"
 error_log="${log_dir}/server.err"
 
-# Capabilities needed for VPN
-caps="^cap_net_admin,^cap_net_bind_service,^cap_net_raw"
+# Capabilities needed for VPN, as the server runs as its own user (the
+# variable openrc-run reads, from OpenRC 0.45; `^`: ambient, kept by the
+# server's process)
+capabilities="^cap_net_admin,^cap_net_bind_service,^cap_net_raw"
 
 depend() {
     need net

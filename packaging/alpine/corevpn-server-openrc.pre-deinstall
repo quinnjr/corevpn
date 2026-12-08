@@ -1,5 +1,7 @@
 #!/bin/sh
 
+# (this package's, as it ships the scripts: apk removes it before the server
+# package it depends on, so a hook there would find no scripts to stop)
 # Stop services: the web UIs first, as they need their servers, and the
 # copies too (corevpn-web.NAME, corevpn-server.NAME, links to the scripts
 # this removes), each taken out of every runlevel, not only default; the

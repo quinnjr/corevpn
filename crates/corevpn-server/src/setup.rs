@@ -1351,20 +1351,30 @@ fn client_steps(init: bool, container: bool) -> (Option<&'static str>, Vec<&'sta
 }
 
 /// What setup says before the commands that start the services through an
-/// init system (`init`): the web UI refuses to start without its admin
-/// password, which setup never writes
-fn start_note(init: bool) -> Option<&'static str> {
-    init.then_some(
-        "First set COREVPN_ADMIN_PASSWORD in the environment file beside the config \
-         (/etc/corevpn/environment for the main one): the web UI refuses to start without it. \
-         Then:",
-    )
+/// init system (`init`), or by hand on a host with neither (not in a
+/// `container`, whose deployment gives the password): the web UI refuses to
+/// start without its admin password, which setup never writes
+fn start_note(init: bool, container: bool) -> Option<&'static str> {
+    if init {
+        Some(
+            "First set COREVPN_ADMIN_PASSWORD in the environment file beside the config \
+             (/etc/corevpn/environment for the main one): the web UI refuses to start without \
+             it. Then:",
+        )
+    } else if !container {
+        Some(
+            "Give the web UI COREVPN_ADMIN_PASSWORD in its environment: it refuses to start \
+             without it. Then:",
+        )
+    } else {
+        None
+    }
 }
 
 /// How setup's next steps start the server and the web UI here: through
-/// the init system running (systemd, else OpenRC), else as the deployment
-/// does (e.g. a container's)
-fn start_steps(systemd: bool, openrc: bool) -> Vec<&'static str> {
+/// the init system running (systemd, else OpenRC), else in a `container` as
+/// the deployment does, else through the host's own (e.g. runit)
+fn start_steps(systemd: bool, openrc: bool, container: bool) -> Vec<&'static str> {
     if systemd {
         vec!["sudo systemctl enable --now corevpn-server corevpn-web"]
     } else if openrc {
@@ -1372,10 +1382,18 @@ fn start_steps(systemd: bool, openrc: bool) -> Vec<&'static str> {
             "sudo rc-update add corevpn-server && sudo rc-update add corevpn-web",
             "sudo rc-service corevpn-server start && sudo rc-service corevpn-web start",
         ]
+    } else if container {
+        vec![
+            "in a container: start them as your deployment does (Compose: \
+             docker compose up -d; Helm: its notes)",
+        ]
     } else {
         vec![
-            "no init system runs here (e.g. a container): start them as your \
-             deployment does (Compose: docker compose up -d; Helm: its notes)",
+            "neither systemd nor OpenRC runs here: run these through your init system \
+             (e.g. runit), the server as root (it drops to the data directory's owner) and \
+             the web UI as a user of its own that can read the CA key:",
+            "corevpn-server run --config /etc/corevpn/config.toml",
+            "corevpn-server web --config /etc/corevpn/config.toml",
         ]
     }
 }
@@ -2060,18 +2078,18 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     println!("  1. Start the server and the web UI:");
     let systemd = Path::new("/run/systemd/system").is_dir();
     let openrc = Path::new("/run/openrc").is_dir();
-    if let Some(note) = start_note(systemd || openrc) {
+    // (in a container: Docker's mark, or Podman's)
+    let container = Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
+    if let Some(note) = start_note(systemd || openrc, container) {
         println!("     {note}");
     }
-    for line in start_steps(systemd, openrc) {
+    for line in start_steps(systemd, openrc, container) {
         println!("     {}", style(line).cyan());
     }
     println!();
     println!("  2. Generate a client config (from the web UI, or):");
     // (to stdout, into a file this user owns, private, never one root owns
     // in the current directory)
-    // (in a container: Docker's mark, or Podman's)
-    let container = Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
     let (place, steps) = client_steps(systemd || openrc, container);
     if let Some(place) = place {
         println!("     {place}:");
@@ -3595,13 +3613,22 @@ mod tests {
     #[test]
     fn setups_next_steps_start_both_services_as_the_host_runs_them() {
         assert!(
-            start_steps(true, false)[0]
+            start_steps(true, false, false)[0]
                 .contains("systemctl enable --now corevpn-server corevpn-web")
         );
         // (the password said first, as text, never among the commands)
-        assert!(start_note(true).is_some_and(|n| n.contains("COREVPN_ADMIN_PASSWORD")));
-        assert!(start_note(false).is_none());
-        for steps in [start_steps(true, false), start_steps(false, true)] {
+        for (init, container) in [(true, false), (true, true), (false, false)] {
+            assert!(
+                start_note(init, container).is_some_and(|n| n.contains("COREVPN_ADMIN_PASSWORD")),
+                "{init} {container}"
+            );
+        }
+        // (a container's deployment gives it)
+        assert!(start_note(false, true).is_none());
+        for steps in [
+            start_steps(true, false, false),
+            start_steps(false, true, false),
+        ] {
             assert!(steps.iter().all(|s| s.starts_with("sudo ")), "{steps:?}");
         }
         // (a client config: saved only once issued, private, never over
@@ -3639,13 +3666,22 @@ mod tests {
             "{place:?}"
         );
         assert_eq!(steps, vec![CONTAINER_CLIENT_STEP, GHOST_CLIENT_STEP]);
-        let openrc = start_steps(false, true).concat();
+        let openrc = start_steps(false, true, false).concat();
         assert!(openrc.contains("rc-update add corevpn-web"), "{openrc}");
         assert!(openrc.contains("rc-service corevpn-web start"), "{openrc}");
-        let none = start_steps(false, false).concat();
-        assert!(
-            !none.contains("systemctl") && !none.contains("rc-service"),
-            "{none}"
-        );
+        // (a container: as its deployment does; a host with neither, e.g.
+        // runit: both services through it, never Docker)
+        let container = start_steps(false, false, true).concat();
+        assert!(container.contains("docker compose up -d"), "{container}");
+        let host = start_steps(false, false, false).concat();
+        assert!(host.contains("corevpn-server run --config"), "{host}");
+        assert!(host.contains("corevpn-server web --config"), "{host}");
+        for none in [&container, &host] {
+            assert!(
+                !none.contains("systemctl") && !none.contains("rc-service"),
+                "{none}"
+            );
+        }
+        assert!(!host.contains("docker"), "{host}");
     }
 }
