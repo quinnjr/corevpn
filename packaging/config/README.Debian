@@ -18,7 +18,7 @@ Quick Start
 
 3. Set the admin password for the web UI:
 
-   echo "COREVPN_ADMIN_PASSWORD=$(openssl rand -base64 32)" | sudo tee -a /etc/corevpn/environment
+   echo "COREVPN_ADMIN_PASSWORD=$(openssl rand -base64 32)" | sudo tee -a /etc/corevpn/environment >/dev/null
    sudo chmod 600 /etc/corevpn/environment
 
 4. Start the server:

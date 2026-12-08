@@ -139,7 +139,7 @@ if [[ "${INSTALL_OPENRC}" == "true" ]]; then
     # (OpenRC 0.45 or later gives the server its network capabilities;
     # the server script refuses to start under an older one)
     openrc_version="$(openrc --version 2>/dev/null \
-        | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+/) { print $i; exit } }')"
+        | awk '{ for (i = 1; i <= NF; i++) { if ($i ~ /^[0-9]+\.[0-9]+/) { print $i; exit } } }')"
     if [[ -n "${openrc_version}" ]]; then
         openrc_major="${openrc_version%%.*}"
         openrc_minor="${openrc_version#*.}"
