@@ -3316,30 +3316,44 @@ impl ServerStats {
     }
 }
 
-/// The soft limit to set under the hard limit `hard`: within `floor` and
-/// `ceiling`, but never above `hard` (a hard limit below the floor, which a
-/// server without root cannot raise, is kept, never refused as EINVAL)
-fn soft_limit_under(hard: u64, floor: u64, ceiling: u64) -> u64 {
-    hard.min(ceiling).max(floor.min(hard))
+/// The soft limit to set: the current one, `soft`, raised toward `target`,
+/// never above the hard limit `hard` (which a server without root cannot
+/// raise: more would fail as EINVAL) and never lowered (a lower process
+/// limit could starve a uid other processes share of threads)
+fn raised_soft_limit(soft: u64, hard: u64, target: u64) -> u64 {
+    soft.max(target.min(hard))
 }
 
-/// Set resource limits for the server process
+/// Raise the server's file and process limits where it can: a limit the
+/// system still refuses is warned of, never a failure to start
 fn set_resource_limits() -> Result<()> {
     use nix::sys::resource::{Resource, getrlimit, setrlimit};
 
-    // Set RLIMIT_NOFILE (file descriptors) - available on all Unix platforms
-    let (_, hard_limit) = getrlimit(Resource::RLIMIT_NOFILE)?;
-    let soft_limit = soft_limit_under(hard_limit, 1024, 65536); // At least 1024, max 65536
-    setrlimit(Resource::RLIMIT_NOFILE, soft_limit, hard_limit)?;
-    info!("Set RLIMIT_NOFILE to {}", soft_limit);
+    // (file descriptors, up to 65536; on macOS up to its OPEN_MAX, 10240,
+    // above which it refuses even an unlimited hard limit's soft one)
+    let nofile_target = if cfg!(target_os = "macos") {
+        10240
+    } else {
+        65536
+    };
+    let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE)?;
+    let wanted = raised_soft_limit(soft, hard, nofile_target);
+    match setrlimit(Resource::RLIMIT_NOFILE, wanted, hard) {
+        Ok(()) => info!("Set RLIMIT_NOFILE to {}", wanted),
+        Err(e) => warn!("Could not raise RLIMIT_NOFILE to {wanted} (kept {soft}): {e}"),
+    }
 
-    // Set RLIMIT_NPROC (processes) - prevent fork bombs (Linux only)
+    // (processes, Linux only: at least 256 where the hard limit allows,
+    // never lowered, as Linux counts it across every process of the uid,
+    // which other processes or containers may share)
     #[cfg(target_os = "linux")]
     {
-        let (_, hard_limit_proc) = getrlimit(Resource::RLIMIT_NPROC)?;
-        let soft_limit_proc = soft_limit_under(hard_limit_proc, 256, 4096);
-        setrlimit(Resource::RLIMIT_NPROC, soft_limit_proc, hard_limit_proc)?;
-        info!("Set RLIMIT_NPROC to {}", soft_limit_proc);
+        let (soft, hard) = getrlimit(Resource::RLIMIT_NPROC)?;
+        let wanted = raised_soft_limit(soft, hard, 256);
+        match setrlimit(Resource::RLIMIT_NPROC, wanted, hard) {
+            Ok(()) => info!("Set RLIMIT_NPROC to {}", wanted),
+            Err(e) => warn!("Could not raise RLIMIT_NPROC to {wanted} (kept {soft}): {e}"),
+        }
     }
 
     Ok(())
@@ -4355,15 +4369,17 @@ async fn oauth_complete(
 #[cfg(test)]
 mod revocation_tests {
     #[test]
-    fn a_soft_limit_never_exceeds_the_hard_one() {
-        use super::soft_limit_under as soft_limit;
-        // (a hard limit below the floor: kept, never EINVAL)
-        assert_eq!(soft_limit(512, 1024, 65536), 512);
-        assert_eq!(soft_limit(4096, 1024, 65536), 4096);
-        assert_eq!(soft_limit(1_000_000, 1024, 65536), 65536);
-        // (unlimited)
-        assert_eq!(soft_limit(u64::MAX, 256, 4096), 4096);
-        assert_eq!(soft_limit(100, 256, 4096), 100);
+    fn a_soft_limit_is_raised_never_past_the_hard_one_nor_lowered() {
+        use super::raised_soft_limit as raised;
+        // (toward the target, never past the hard limit: never EINVAL)
+        assert_eq!(raised(256, 512, 65536), 512);
+        assert_eq!(raised(1024, 1_000_000, 65536), 65536);
+        // (unlimited, e.g. macOS's default, to its target)
+        assert_eq!(raised(256, u64::MAX, 10240), 10240);
+        // (never lowered: a process limit above 256 is kept)
+        assert_eq!(raised(100_000, 1_000_000, 65536), 100_000);
+        assert_eq!(raised(8000, u64::MAX, 256), 8000);
+        assert_eq!(raised(100, 200, 256), 200);
     }
 
     use super::*;
