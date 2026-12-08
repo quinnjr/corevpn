@@ -579,7 +579,7 @@ impl RevocationList {
                 }
                 // (paused, as for a held lock: never spinning on one a
                 // peer keeps replacing)
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(pause_until(deadline));
                 continue;
             };
             // (still the file at the lock's name: one removed or replaced
@@ -604,7 +604,7 @@ impl RevocationList {
                         )));
                     }
                     drop(lock);
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    std::thread::sleep(pause_until(deadline));
                     continue;
                 }
             }
@@ -826,7 +826,7 @@ impl RevocationList {
             match fs4::FileExt::try_lock(&lock) {
                 Ok(()) => return Ok(Some(lock)),
                 Err(fs4::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    std::thread::sleep(pause_until(deadline));
                 }
                 Err(fs4::TryLockError::WouldBlock) => {
                     // (held by another, e.g. a long revoke: issuing waits
@@ -1062,6 +1062,13 @@ fn root_placed_link(dir: &Path) -> bool {
 #[cfg(unix)]
 fn link_placed_by_root(is_link: bool, link_uid: u32, parent_uid: u32, parent_mode: u32) -> bool {
     is_link && link_uid == 0 && parent_uid == 0 && parent_mode & 0o022 == 0
+}
+
+/// A retry's pause: 50ms, never past `deadline`, so a short wait is never
+/// overrun by a whole pause
+fn pause_until(deadline: std::time::Instant) -> std::time::Duration {
+    std::time::Duration::from_millis(50)
+        .min(deadline.saturating_duration_since(std::time::Instant::now()))
 }
 
 /// What [`RevocationList::clear_stale_lock`] did
@@ -1343,6 +1350,16 @@ mod tests {
         // (not root, or no shared directory: never refused)
         assert!(RevocationList::root_first_in_sticky_as(&link, true, kind(&link), false).is_ok());
         assert!(RevocationList::root_first_in_sticky_as(&link, false, kind(&link), true).is_ok());
+    }
+
+    #[test]
+    fn a_retrys_pause_never_runs_past_its_deadline() {
+        let now = std::time::Instant::now();
+        assert!(super::pause_until(now) == std::time::Duration::ZERO);
+        let soon = super::pause_until(now + std::time::Duration::from_millis(10));
+        assert!(soon <= std::time::Duration::from_millis(10), "{soon:?}");
+        let later = super::pause_until(now + std::time::Duration::from_secs(5));
+        assert_eq!(later, std::time::Duration::from_millis(50));
     }
 
     #[test]
