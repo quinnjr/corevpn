@@ -511,10 +511,11 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
     Ok(())
 }
 
+/// Check the setup and print what is wrong, returning those issues
 async fn run_doctor(
     _config_path: &std::path::Path,
     config_result: Result<ServerConfig, corevpn_config::ConfigError>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     use console::{Emoji, style};
 
     static CHECK: Emoji<'_, '_> = Emoji("✅ ", "[OK] ");
@@ -538,7 +539,21 @@ async fn run_doctor(
     }
 
     // Check data directory
-    if let Ok(config) = &config_result {
+    // (a relative one names a place from `/` alone, where the services
+    // run: checked from anywhere else, it would be another directory's
+    // files said missing, and setup advised over the services' PKI)
+    let data_dir_clear = match &config_result {
+        Ok(config) => match setup::check_data_dir_is_clear(config) {
+            Ok(()) => true,
+            Err(e) => {
+                println!("Checking data directory... {} {e:#}", CROSS);
+                issues.push(format!("{e:#}"));
+                false
+            }
+        },
+        Err(_) => false,
+    };
+    if let (Ok(config), true) = (&config_result, data_dir_clear) {
         let data_dir = config.data_dir();
 
         print!("Checking data directory... ");
@@ -555,10 +570,11 @@ async fn run_doctor(
         // from, e.g. an intermediate CA's, is an issue, not "found")
         // (opened without blocking, never a FIFO the server's user put
         // there, which would hang doctor)
-        let unreadable = corevpn_config::generator::open_regular_file(&config.ca_cert_path())
-            .err()
-            .filter(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
-        if let Some(e) = unreadable {
+        let opened = corevpn_config::generator::open_regular_file(&config.ca_cert_path()).err();
+        if let Some(e) = opened
+            .as_ref()
+            .filter(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        {
             // (this user's own lack of access says nothing of the web
             // UI's, which reads it as its own user)
             println!("{} Cannot read it as this user ({e})", WARN);
@@ -566,7 +582,13 @@ async fn run_doctor(
                 "CA certificate not readable by this user ({e}): run doctor as root (or \
                  the web UI's user) to check it"
             ));
-        } else if config.ca_cert_path().exists() {
+        } else if !opened
+            .as_ref()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            // (there, or opened otherwise than as missing, e.g. a link
+            // loop: its own error said, never "not found" and setup advised
+            // over it)
             match ca_certificate_problem(&config.ca_cert_path(), &config.ca_key_path()) {
                 None => println!("{} Found", CHECK),
                 Some(problem) => {
@@ -681,7 +703,7 @@ async fn run_doctor(
         }
     }
 
-    Ok(())
+    Ok(issues)
 }
 
 #[cfg(test)]
@@ -708,6 +730,42 @@ mod tests {
                 .is_ok(),
             "doctor hung on the FIFO"
         );
+    }
+
+    /// The issues doctor finds for `config`
+    fn doctor_issues(config: corevpn_config::ServerConfig) -> Vec<String> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(super::run_doctor(std::path::Path::new("x"), Ok(config)))
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_never_advises_setup_over_a_pki_it_cannot_see() {
+        let setup = |issues: &[String]| issues.iter().any(|i| i.contains("corevpn-server setup"));
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = corevpn_config::ServerConfig::default_config("");
+        config.server.data_dir = dir.path().to_path_buf();
+        // (none there: setup advised)
+        assert!(setup(&doctor_issues(config.clone())));
+        // (a link that loops: its error said, never setup)
+        std::os::unix::fs::symlink(config.ca_cert_path(), config.ca_cert_path()).unwrap();
+        let issues = doctor_issues(config.clone());
+        assert!(!setup(&issues), "{issues:?}");
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.contains("Cannot read the CA certificate")),
+            "{issues:?}"
+        );
+        // (a relative data_dir, checked away from `/`, where the tests
+        // never run: refused, never setup)
+        config.server.data_dir = std::path::PathBuf::from("var/lib/corevpn");
+        let issues = doctor_issues(config);
+        assert!(!setup(&issues), "{issues:?}");
     }
 
     #[test]
