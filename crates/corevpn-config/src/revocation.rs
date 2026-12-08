@@ -615,11 +615,37 @@ impl RevocationList {
     /// `corevpn-server revoke`) would shut the web UI out of it, so it
     /// leaves the first list to the web UI's user
     #[cfg(unix)]
-    fn root_first_in_sticky(path: &Path, sticky: bool, no_list: bool) -> Result<()> {
-        if sticky && no_list && nix::unistd::geteuid().is_root() {
-            return Err(Self::shared_dir_refusal(path));
+    fn root_first_in_sticky(path: &Path, sticky: bool) -> Result<()> {
+        let list = std::fs::symlink_metadata(path).ok().map(|m| m.file_type());
+        Self::root_first_in_sticky_as(path, sticky, list, nix::unistd::geteuid().is_root())
+    }
+
+    /// See [`root_first_in_sticky`](Self::root_first_in_sticky): `list` what
+    /// is at the list's name, if anything, `root` whether this is root. A
+    /// list that is a link there is said to be one, never to be missing:
+    /// root follows none in a directory others share
+    #[cfg(unix)]
+    fn root_first_in_sticky_as(
+        path: &Path,
+        sticky: bool,
+        list: Option<std::fs::FileType>,
+        root: bool,
+    ) -> Result<()> {
+        if !(sticky && root) || list.is_some_and(|t| t.is_file()) {
+            return Ok(());
         }
-        Ok(())
+        if list.is_some_and(|t| t.is_symlink()) {
+            return Err(ConfigError::IoError(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is a symbolic link, in a directory others share (sticky, or \
+                     root's and writable by all), which root never follows there: name \
+                     the list where it really is (e.g. COREVPN_REVOCATION_LIST)",
+                    path.display()
+                ),
+            )));
+        }
+        Err(Self::shared_dir_refusal(path))
     }
 
     fn lock_until(
@@ -655,7 +681,7 @@ impl RevocationList {
                     let list = std::fs::symlink_metadata(path)
                         .ok()
                         .filter(|l| l.file_type().is_file());
-                    if let Err(e) = Self::root_first_in_sticky(path, sticky, list.is_none()) {
+                    if let Err(e) = Self::root_first_in_sticky(path, sticky) {
                         drop(created);
                         let _ = std::fs::remove_file(&lock_path);
                         return Err(e);
@@ -684,8 +710,7 @@ impl RevocationList {
                         .unwrap_or(Path::new("."));
                     let sticky =
                         std::fs::metadata(dir).is_ok_and(|d| shared_dir(d.mode(), d.uid()));
-                    let none = !std::fs::symlink_metadata(path).is_ok_and(|l| l.is_file());
-                    Self::root_first_in_sticky(path, sticky, none)?;
+                    Self::root_first_in_sticky(path, sticky)?;
                 }
                 // (one holding data is no lock, e.g. another list named as
                 // it: refused as such before it is opened, never as a lock
@@ -1272,6 +1297,29 @@ mod tests {
         std::fs::create_dir(dir.path().join("c.json.lock")).unwrap();
         let err = RevocationList::lock(&list).unwrap_err();
         assert!(RevocationList::lock_is_bad(&err), "{err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_linked_list_in_a_shared_directory_is_said_to_be_a_link() {
+        use super::RevocationList;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("list.json");
+        std::fs::write(&file, b"{}").unwrap();
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let kind = |p: &std::path::Path| std::fs::symlink_metadata(p).ok().map(|m| m.file_type());
+        let as_root =
+            |p: &std::path::Path| RevocationList::root_first_in_sticky_as(p, true, kind(p), true);
+        // (a list there: fine; a link: said so; none: the first-writer rule)
+        assert!(as_root(&file).is_ok());
+        let err = as_root(&link).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        let err = as_root(&dir.path().join("none.json")).unwrap_err();
+        assert!(err.to_string().contains("does not exist yet"), "{err}");
+        // (not root, or no shared directory: never refused)
+        assert!(RevocationList::root_first_in_sticky_as(&link, true, kind(&link), false).is_ok());
+        assert!(RevocationList::root_first_in_sticky_as(&link, false, kind(&link), true).is_ok());
     }
 
     #[test]

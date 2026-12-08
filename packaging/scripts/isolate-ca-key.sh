@@ -1404,9 +1404,9 @@ clear_stale_rev_files() {
     # a lock goes, made afresh by the web UI; a list is copied to one of the
     # web UI's user's own and renamed over it, as that user, which owns
     # these directories; also in an instance's directory)
-    # (the lists: those named *.json, the default, and any a config names
-    # there, e.g. by COREVPN_REVOCATION_LIST; never another file, e.g. an
-    # admin's backup. A list's lock is its name with its extension replaced
+    # (the lists: those named revoked-clients.json, the default, and any a
+    # config names there, e.g. by COREVPN_REVOCATION_LIST; never another
+    # file, e.g. an admin's backup, which is left, and said. A list's lock is its name with its extension replaced
     # by json.lock, as the server names it, and always empty: a file so
     # named, empty and no list a config names, is a lock)
     # (named lists compared as paths, by any spelling or link)
@@ -1489,7 +1489,7 @@ clear_stale_rev_files() {
         # left, and said: it may be a list named elsewhere, e.g. in a
         # systemd drop-in)
         case "${rev_file}" in
-            *.json) ;;
+            */revoked-clients.json) ;;
             *)
                 if ! rev_is_named "${rev_file}"; then
                     case "${rev_file}" in
@@ -1594,7 +1594,11 @@ pause_web() {
     web_paused=""
     WEB_STILL_RUNNING=""
     if [ -d /run/systemd/system ]; then
-        if systemctl is-active --quiet corevpn-web.service 2>/dev/null; then
+        # (stopped unless stopped already: also one activating, e.g. after a
+        # crash, waiting to restart, which no process shows yet)
+        pw_state="$(systemctl is-active corevpn-web.service 2>/dev/null)" || true
+        if [ -n "${pw_state}" ] && [ "${pw_state}" != inactive ] \
+            && [ "${pw_state}" != failed ] && [ "${pw_state}" != unknown ]; then
             if unit_do stop corevpn-web.service >/dev/null 2>&1; then
                 web_paused=systemd
             else
