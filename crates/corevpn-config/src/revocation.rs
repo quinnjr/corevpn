@@ -553,6 +553,17 @@ impl RevocationList {
                 lock_path.display()
             )));
         }
+        // (a lock is always empty: one holding data is something else, e.g.
+        // another list named as this one's lock, never re-moded or re-owned)
+        if lock.metadata()?.len() > 0 {
+            return Err(ConfigError::ValidationError(format!(
+                "{} holds data (e.g. another revocation list), so it is not the lock of \
+                 {}: name the lists so neither is the other's lock (its extension \
+                 replaced by json.lock)",
+                lock_path.display(),
+                path.display()
+            )));
+        }
         // (one name only: root chmods and chowns it below, never another
         // file a hard link planted at the lock's name leads to)
         #[cfg(unix)]
@@ -898,6 +909,24 @@ fn lock_takes_dir_owner(lock: (u32, u32), dir: (u32, u32), dir_mode: u32) -> boo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(unix)]
+    fn a_lock_holding_data_is_another_list_never_taken() {
+        use super::RevocationList;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("foo.json");
+        let other = dir.path().join("foo.json.lock");
+        std::fs::write(&other, b"{\"revoked\":[]}").unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = RevocationList::lock(&list).unwrap_err();
+        assert!(err.to_string().contains("holds data"), "{err}");
+        // (left as it was)
+        assert_eq!(std::fs::read(&other).unwrap(), b"{\"revoked\":[]}");
+        let mode = std::fs::metadata(&other).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+
     #[test]
     fn a_lists_lock_is_named_as_every_release_names_it() {
         use super::RevocationList;

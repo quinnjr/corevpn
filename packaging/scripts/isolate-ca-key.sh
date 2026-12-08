@@ -1422,9 +1422,12 @@ clear_stale_rev_files() {
     fi
     # (the locks first: one the old install made, private to the server's
     # user, cannot be opened by the web UI's user, so neither taken nor
-    # copied; it is removed as the directory's owner: taken first when it can
-    # be, else as it is, as the server, once it holds a lock, checks its name
-    # still leads to it and takes it again if not. Then each list, under its
+    # copied. Its owner, who can open it, takes it, never waiting, and holds
+    # it while the directory's owner removes it: a revocation holding it is
+    # never overtaken (one held is left, and said), and one waiting for it
+    # then finds its name gone and takes the new one (the server checks,
+    # once it holds a lock, that its name still leads to it). Nothing is
+    # opened as root: a lock root owns is left, and said. Then each list, under its
     # lock, taken without waiting: one held, e.g. by a `corevpn-server
     # revoke` running now or a web UI started otherwise, is left as it is,
     # and said. A list with no lock yet gets one, private, as the web UI
@@ -1450,20 +1453,54 @@ clear_stale_rev_files() {
                 continue
             fi
             if [ "${rev_kind}" = lock ]; then
-                as_user "${WEB_USER}" '
-                    # (taken, never waiting, when this user can open it as a
-                    # regular file: one held is left; else removed as it is)
-                    if [ ! -L "$0" ] && [ -f "$0" ] && [ -r "$0" ] && [ -w "$0" ]; then
-                        exec 8<>"$0" || exit 1
-                        if [ -L "$0" ] || [ ! -f /dev/fd/8 ] || [ ! /dev/fd/8 -ef "$0" ]; then
-                            exit 1
-                        fi
-                        flock -n 8 || exit 1
+                rev_owner="$(stat -c %U "${rev_file}" 2>/dev/null)" || rev_owner=""
+                case "${rev_owner}" in
+                    "" | root | UNKNOWN)
+                        warn "${rev_file}, a revocation list's lock, is not ${WEB_USER}'s:" \
+                             "remove it yourself once no revocation runs"
+                        continue
+                        ;;
+                esac
+                # (the owner's side says "locked" once it holds it, then
+                # holds it until its name is gone, a minute at most;
+                # "held" when another holds it, anything else when it could
+                # not be opened as a regular file)
+                rev_rc=0
+                as_user "${rev_owner}" '
+                    if [ -L "$0" ] || [ ! -f "$0" ]; then
+                        exit 1
                     fi
-                    rm -f -- "$0"' "${rev_file}" \
-                    || warn "${rev_file}, a revocation list's lock, is not ${WEB_USER}'s, and" \
-                            "could not be removed now (it is held): remove it yourself once" \
-                            "no revocation runs"
+                    exec 8<>"$0" || exit 1
+                    if [ -L "$0" ] || [ ! -f /dev/fd/8 ] || [ ! /dev/fd/8 -ef "$0" ]; then
+                        exit 1
+                    fi
+                    if ! flock -n 8; then
+                        echo held
+                        exit 1
+                    fi
+                    echo locked
+                    n=0
+                    while [ /dev/fd/8 -ef "$0" ] && [ "${n}" -lt 60 ]; do
+                        sleep 1
+                        n=$((n + 1))
+                    done' "${rev_file}" 2>/dev/null \
+                    | {
+                        IFS= read -r rev_got || rev_got=""
+                        case "${rev_got}" in
+                            locked) as_user "${WEB_USER}" 'rm -f -- "$0"' "${rev_file}" || exit 2 ;;
+                            held) exit 3 ;;
+                            *) exit 2 ;;
+                        esac
+                    } || rev_rc=$?
+                case "${rev_rc}" in
+                    0) ;;
+                    3) warn "${rev_file}, a revocation list's lock, is not ${WEB_USER}'s, and" \
+                            "is held now (or cannot be locked there): remove it yourself once" \
+                            "no revocation runs" ;;
+                    *) warn "${rev_file}, a revocation list's lock, is not ${WEB_USER}'s, and" \
+                            "could not be removed (its owner cannot open it, or it is no" \
+                            "regular file): remove it yourself once no revocation runs" ;;
+                esac
                 continue
             fi
             # (the list's lock: its name, its extension, after the last dot,
@@ -1494,11 +1531,17 @@ clear_stale_rev_files() {
                 if [ -L "$1" ] || [ ! -f /dev/fd/8 ] || [ ! /dev/fd/8 -ef "$1" ]; then
                     exit 1
                 fi
-                flock -n 8 || exit 1
+                flock -n 8 || exit 3
                 umask 022; t="$0.corevpn-tmp"; rm -f -- "$t" \
                     && cp -- "$0" "$t" && mv -f -- "$t" "$0"' "${rev_file}" "${rev_lock}" \
-                || warn "${rev_file} is not ${WEB_USER}'s, and could not be made so now" \
-                        "(its lock is held, or unreadable): give it to ${WEB_USER} yourself"
+                || case "$?" in
+                    3) warn "${rev_file} is not ${WEB_USER}'s, and its lock is held now (or" \
+                            "cannot be locked there): give it to ${WEB_USER} yourself once no" \
+                            "revocation runs" ;;
+                    *) warn "${rev_file} is not ${WEB_USER}'s, and could not be made so now" \
+                            "(it or its lock could not be opened, or copied): give it to" \
+                            "${WEB_USER} yourself" ;;
+                esac
         done
     done
 }
