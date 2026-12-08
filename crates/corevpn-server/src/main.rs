@@ -618,12 +618,31 @@ async fn run_doctor(
     if let (Ok(config), true) = (&config_result, data_dir_clear) {
         let data_dir = config.data_dir();
 
+        // (whether `path` is there: one this user cannot look at is a
+        // note, never said missing and doctor failed for it)
+        let there = |path: &std::path::Path, notes: &mut Vec<String>| match std::fs::metadata(path)
+        {
+            Ok(_) => Some(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+            Err(e) => {
+                println!("{} Cannot look at it as this user ({e})", WARN);
+                notes.push(format!(
+                    "{} cannot be looked at as this user ({e}): run doctor as root (or the \
+                     services' user) to check it",
+                    path.display()
+                ));
+                None
+            }
+        };
+
         print!("Checking data directory... ");
-        if data_dir.exists() {
-            println!("{} {:?} exists", CHECK, data_dir);
-        } else {
-            println!("{} {:?} not found", CROSS, data_dir);
-            issues.push(format!("Create data directory: mkdir -p {:?}", data_dir));
+        match there(data_dir, &mut notes) {
+            Some(true) => println!("{} {:?} exists", CHECK, data_dir),
+            Some(false) => {
+                println!("{} {:?} not found", CROSS, data_dir);
+                issues.push(format!("Create data directory: mkdir -p {:?}", data_dir));
+            }
+            None => {}
         }
 
         // Check certificates
@@ -680,12 +699,42 @@ async fn run_doctor(
             issues.push("Run 'corevpn-server setup' to initialize PKI".to_string());
         }
 
+        // (the CA key, where the services take it: issuing needs it)
+        print!("Checking CA key... ");
+        match corevpn_config::generator::open_regular_file(&config.ca_key_path()) {
+            Ok(_) => println!("{} Found", CHECK),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let problem = missing_ca_key(&config.ca_key_path(), &config.ca_cert_path());
+                println!("{} {}", CROSS, problem);
+                issues.push(problem);
+            }
+            // (the web UI's alone to read: a note for any other user)
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                println!("{} Cannot read it as this user ({e})", WARN);
+                notes.push(format!(
+                    "CA key not readable by this user ({e}): run doctor as root (or the web \
+                     UI's user) to check it"
+                ));
+            }
+            Err(e) => {
+                let problem = format!(
+                    "Cannot open the CA key {}: {e}. Client configs cannot be issued until \
+                     it is a regular file",
+                    config.ca_key_path().display()
+                );
+                println!("{} {}", CROSS, problem);
+                issues.push(problem);
+            }
+        }
+
         print!("Checking server certificate... ");
-        if config.server_cert_path().exists() {
-            println!("{} Found", CHECK);
-        } else {
-            println!("{} Not found", CROSS);
-            issues.push("Server certificate missing".to_string());
+        match there(&config.server_cert_path(), &mut notes) {
+            Some(true) => println!("{} Found", CHECK),
+            Some(false) => {
+                println!("{} Not found", CROSS);
+                issues.push("Server certificate missing".to_string());
+            }
+            None => {}
         }
 
         print!("Checking TLS auth key... ");
@@ -844,6 +893,34 @@ mod tests {
                 None,
             ))
             .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_data_directory_this_user_cannot_search_is_a_note_not_an_issue() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut config = corevpn_config::ServerConfig::default_config("");
+        config.server.data_dir = data.clone();
+        let issues = doctor_issues(config);
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn a_missing_ca_key_is_an_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = corevpn_config::ServerConfig::default_config("");
+        config.server.data_dir = dir.path().to_path_buf();
+        std::fs::write(config.ca_cert_path(), "c").unwrap();
+        let issues = doctor_issues(config);
+        assert!(issues.iter().any(|i| i.contains("No CA key")), "{issues:?}");
     }
 
     #[test]

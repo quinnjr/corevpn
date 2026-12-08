@@ -152,7 +152,7 @@ fn clear_sourced(bytes: Vec<u8>, sourced: &Path, var: &str) -> Vec<u8> {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[test]
 fn the_password_file_older_templates_sourced_sets_nothing_else() {
     let dir = tempfile::tempdir().unwrap();

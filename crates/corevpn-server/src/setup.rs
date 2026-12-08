@@ -1094,6 +1094,7 @@ pub(crate) fn follow_service_environment_warning(
         },
         &|var| std::env::var_os(var),
         vars,
+        warn,
     )
 }
 
@@ -1203,6 +1204,7 @@ fn follow_service_environment_with(
         services,
         env,
         &["COREVPN_CA_KEY", "COREVPN_REVOCATION_LIST"],
+        &mut |problem| eprintln!("Warning: {problem}"),
     )
 }
 
@@ -1215,6 +1217,7 @@ fn follow_service_environment_vars_with(
     services: &dyn Fn(&str) -> Result<ServiceValue>,
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
     vars: &[&str],
+    warn: &mut dyn FnMut(&str),
 ) -> Result<()> {
     use corevpn_config::server::joined;
     let is_key = |var: &str| var == "COREVPN_CA_KEY";
@@ -1249,13 +1252,12 @@ fn follow_service_environment_vars_with(
             ServiceValue::Unknown => continue,
             ServiceValue::Unreadable { file } => {
                 if shell.is_none() {
-                    eprintln!(
-                        "Warning: cannot read {}, which may set {var} for the services: \
-                         using {} (run this as root, or set {var} to the place the \
-                         services use)",
+                    warn(&format!(
+                        "cannot read {}, which may set {var} for the services: using {} \
+                         (run this as root, or set {var} to the place the services use)",
                         file.display(),
                         place(config, var).display()
-                    );
+                    ));
                 }
                 continue;
             }
@@ -2578,8 +2580,30 @@ mod tests {
             &unclear_key,
             &key_elsewhere,
             &["COREVPN_REVOCATION_LIST"],
+            &mut |_| {},
         )
         .unwrap();
+        // (a file the services' value may come from, unreadable here:
+        // said to the caller's `warn`, never printed past it)
+        let mut said = Vec::new();
+        follow_service_environment_vars_with(
+            &mut config,
+            &own,
+            &|_: &str| {
+                Ok(ServiceValue::Unreadable {
+                    file: PathBuf::from("/etc/corevpn/environment"),
+                })
+            },
+            &|_: &str| None,
+            &["COREVPN_REVOCATION_LIST"],
+            &mut |problem| said.push(problem.to_string()),
+        )
+        .unwrap();
+        assert!(
+            said.iter()
+                .any(|s| s.contains("cannot read /etc/corevpn/environment")),
+            "{said:?}"
+        );
         assert!(
             follow_service_environment_with(&mut config, &own, &unclear_key, &key_elsewhere)
                 .is_err()
