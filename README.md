@@ -83,19 +83,22 @@ Requirements and migration:
 ### Docker (Fastest)
 
 ```bash
-# The VPN server alone (never given the admin password, nor the CA key)
-docker run -d \
-  --name corevpn \
-  --cap-add NET_ADMIN \
-  --device /dev/net/tun \
-  -p 1194:1194/udp \
-  ghcr.io/quinnjr/corevpn:latest
+git clone https://github.com/quinnjr/corevpn.git && cd corevpn/deploy
+
+# Once: create the config and PKI (asks for the server's address), with
+# the CA key in a volume only the web UI mounts
+docker compose run --rm corevpn-setup
+
+# The VPN server, and the web UI that issues client configs: the server
+# never gets the admin password or the CA key
+export COREVPN_ADMIN_PASSWORD="$(openssl rand -base64 32)"
+echo "Web UI password: ${COREVPN_ADMIN_PASSWORD}"
+docker compose up -d
 ```
 
-The web UI, which holds the CA key and issues client configs, runs in a
-container of its own: start both with Docker Compose
-(`COREVPN_ADMIN_PASSWORD=... docker compose -f deploy/docker-compose.yaml up -d`),
-then open http://localhost:8080.
+Then open http://localhost:8080 (user `admin`). A bare `docker run` of the
+image has no config or PKI to start from: use Compose, or mount a config
+and data directory that `setup` prepared.
 
 ### One-Line Install (Linux)
 
