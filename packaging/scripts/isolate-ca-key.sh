@@ -1344,7 +1344,11 @@ start_enabled() {
                  "(held, see above): start it once that one runs"
             continue
         fi
-        unit_do start "${unit}" >/dev/null 2>&1 || true
+        if unit_do start "${unit}" >/dev/null 2>&1; then
+            warn "${unit} was stopped for the upgrade and is started again"
+        else
+            start_failed "${unit}"
+        fi
     done
 }
 
@@ -1557,7 +1561,9 @@ resume_web() {
         # reload units only after this)
         systemd)
             systemctl daemon-reload >/dev/null 2>&1 || true
-            unit_do start corevpn-web.service >/dev/null 2>&1 || true
+            if ! unit_do start corevpn-web.service >/dev/null 2>&1; then
+                start_failed corevpn-web.service
+            fi
             ;;
         # (OpenRC reads the init script as it starts it: only one that runs
         # it as its own user, never an older one still in place, e.g. on
@@ -1663,17 +1669,24 @@ note_upgrade() {
 }
 
 # unit_do ACTION UNIT: systemctl ACTION UNIT, only if the local policy
-# (Debian's policy-rc.d, asked with the unit's full name as
-# deb-systemd-invoke asks it) allows that action now: done on 0, 104 and
-# 105, as invoke-rc.d does; refused on anything else, e.g. 101 while an
-# image is built, 106 or an error
+# (Debian's policy-rc.d) allows that action now, asked with the unit's
+# full name, as deb-systemd-invoke asks it, and with its init script's
+# name, as invoke-rc.d does: done only if both allow it (0, 104 or 105),
+# so a policy written for either name is kept; refused on anything else,
+# e.g. 101 while an image is built, 106 or an error (unit_refused set)
 unit_do() {
+    unit_refused=""
     if [ -x /usr/sbin/policy-rc.d ]; then
-        /usr/sbin/policy-rc.d "$2" "$1" >/dev/null 2>&1
-        case $? in
-            0 | 104 | 105) ;;
-            *) return 1 ;;
-        esac
+        for ud_name in "$2" "${2%.service}"; do
+            /usr/sbin/policy-rc.d "${ud_name}" "$1" >/dev/null 2>&1
+            case $? in
+                0 | 104 | 105) ;;
+                *)
+                    unit_refused=1
+                    return 1
+                    ;;
+            esac
+        done
     fi
     systemctl "$1" "$2"
 }
@@ -1756,25 +1769,50 @@ restarted_since() {
     fi
 }
 
-# restart_failed UNIT: warns of UNIT, which a restart failed for, if it
-# stopped: never when it was not touched (e.g. policy-rc.d refused, or a
-# masked unit) and still runs, or never ran
+# restart_failed UNIT BEFORE: warns of UNIT, whose restart (see unit_do)
+# failed, BEFORE its `systemctl is-active` state ahead of it: only one
+# that ran then (a stopped or masked one is never restarted, nothing to
+# warn of): refused by the local policy, still running its old self;
+# stopped; or failed and being restarted by systemd
 restart_failed() {
-    case "$(systemctl is-active "$1" 2>/dev/null)" in
-        failed | inactive | activating) ;;
+    case "$2" in
+        active | reloading) ;;
         *) return 0 ;;
     esac
-    # (a unit only stopped if it ran: a masked or disabled one never did)
-    if [ "$(systemctl show -p ActiveEnterTimestampMonotonic --value "$1" 2>/dev/null)" = 0 ] \
-        || [ -z "$(systemctl show -p ActiveEnterTimestampMonotonic --value "$1" 2>/dev/null)" ]; then
+    if [ -n "${unit_refused}" ]; then
+        warn "the local policy (policy-rc.d) refused to restart $1: it runs its" \
+             "old self, watching the revocation list's old place, until it is" \
+             "restarted: restart it once allowed"
         return 0
     fi
+    case "$(systemctl is-active "$1" 2>/dev/null)" in
+        active | reloading)
+            return 0
+            ;;
+        activating)
+            warn "$1 failed as it restarted and systemd is restarting it: run" \
+                 "\`journalctl -u $1\` to see why"
+            return 0
+            ;;
+    esac
     if [ "$1" = corevpn-server.service ]; then
         warn "could not restart $1: it is stopped, and the web UI, bound to it," \
              "with it: run \`journalctl -u $1\` to see why, then start both"
     else
         warn "could not restart $1: it is stopped: run \`journalctl -u $1\` to" \
              "see why, then start it"
+    fi
+}
+
+# start_failed UNIT: warns of UNIT, whose start (see unit_do) failed:
+# refused by the local policy, or failed
+start_failed() {
+    if [ -n "${unit_refused}" ]; then
+        warn "the local policy (policy-rc.d) refused to start $1: start it once" \
+             "allowed"
+    else
+        warn "could not start $1: run \`journalctl -u $1\` to see why, then" \
+             "start it"
     fi
 }
 
@@ -1809,20 +1847,22 @@ restart_running() {
             if [ -n "${since}" ] && restarted_since "${unit}"; then
                 continue
             fi
+            rr_before="$(systemctl is-active "${unit}" 2>/dev/null)"
             if unit_do try-restart "${unit}" >/dev/null 2>&1; then
                 if [ "${unit}" = corevpn-server.service ]; then
                     main_restarted=1
                 fi
             else
-                restart_failed "${unit}"
+                restart_failed "${unit}" "${rr_before}"
             fi
         done
         # (restarting the main server restarts the web UI with it, bound to
         # it: never a second time)
         if [ -z "${main_restarted:-}" ] && [ -z "${rr_refused}" ] \
             && { [ -z "${since}" ] || ! restarted_since corevpn-web.service; }; then
+            rr_before="$(systemctl is-active corevpn-web.service 2>/dev/null)"
             if ! unit_do try-restart corevpn-web.service >/dev/null 2>&1; then
-                restart_failed corevpn-web.service
+                restart_failed corevpn-web.service "${rr_before}"
             fi
         fi
         if [ -n "${since}" ]; then

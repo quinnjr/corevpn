@@ -88,8 +88,8 @@ case "$1" in
                 rm -f /run/corevpn-stopped-for-upgrade
                 /usr/lib/corevpn/isolate-ca-key --start-enabled || true
                 echo "corevpn: the previous package stopped corevpn-server and" \
-                     "corevpn-web for this upgrade; the enabled ones were started" \
-                     "again: start any other you run" >&2
+                     "corevpn-web for this upgrade; each enabled one's start is" \
+                     "named above: start any other you run" >&2
             fi
         fi
 

@@ -140,9 +140,15 @@ impl RevocationList {
         // `timeout` for another holder, never failing fast as issuing does;
         // in short tries, each in the process-wide lock, so issuing is
         // never queued behind its wait)
+        // (the deadline from when the process-wide lock is first taken:
+        // never time spent queued behind an issue in this process)
+        let mut first = Some(in_process_lock());
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let in_process = in_process_lock();
+            let in_process = match first.take() {
+                Some(taken) => taken,
+                None => in_process_lock(),
+            };
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             match Self::lock_within(path, std::time::Duration::from_millis(50).min(left)) {
                 Ok(lock) => {
@@ -946,6 +952,35 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         RevocationList::update(&path, |list| list.revoke("alice")).unwrap();
         assert_eq!(mode(&path), 0o644);
+    }
+
+    #[test]
+    fn a_revokes_wait_starts_once_this_process_lets_it_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        // (an issue in this process holds the process-wide lock 400ms,
+        // another process the list's lock 500ms: a revoke given 300ms
+        // waits its 300ms from when it is let in, so gets it)
+        let (ready, go) = std::sync::mpsc::channel();
+        let holder = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let file = RevocationList::lock(&path).unwrap();
+                let in_process = in_process_lock();
+                ready.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                drop(in_process);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                drop(file);
+            })
+        };
+        go.recv().unwrap();
+        let revoked =
+            RevocationList::update_within(&path, std::time::Duration::from_millis(300), |list| {
+                list.revoke("alice")
+            });
+        holder.join().unwrap();
+        assert!(revoked.is_ok(), "{:?}", revoked.err());
     }
 
     #[test]
