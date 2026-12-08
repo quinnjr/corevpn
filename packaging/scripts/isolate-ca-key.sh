@@ -1756,6 +1756,28 @@ restarted_since() {
     fi
 }
 
+# restart_failed UNIT: warns of UNIT, which a restart failed for, if it
+# stopped: never when it was not touched (e.g. policy-rc.d refused, or a
+# masked unit) and still runs, or never ran
+restart_failed() {
+    case "$(systemctl is-active "$1" 2>/dev/null)" in
+        failed | inactive | activating) ;;
+        *) return 0 ;;
+    esac
+    # (a unit only stopped if it ran: a masked or disabled one never did)
+    if [ "$(systemctl show -p ActiveEnterTimestampMonotonic --value "$1" 2>/dev/null)" = 0 ] \
+        || [ -z "$(systemctl show -p ActiveEnterTimestampMonotonic --value "$1" 2>/dev/null)" ]; then
+        return 0
+    fi
+    if [ "$1" = corevpn-server.service ]; then
+        warn "could not restart $1: it is stopped, and the web UI, bound to it," \
+             "with it: run \`journalctl -u $1\` to see why, then start both"
+    else
+        warn "could not restart $1: it is stopped: run \`journalctl -u $1\` to" \
+             "see why, then start it"
+    fi
+}
+
 restart_running() {
     main_restarted="" rr_instances=""
     # (after a run that refused an environment file: nothing was checked
@@ -1791,13 +1813,8 @@ restart_running() {
                 if [ "${unit}" = corevpn-server.service ]; then
                     main_restarted=1
                 fi
-            elif [ "${unit}" = corevpn-server.service ]; then
-                warn "could not restart ${unit}: it is stopped, and the web UI, bound" \
-                     "to it, with it: run \`journalctl -u ${unit}\` to see why, then" \
-                     "start both"
             else
-                warn "could not restart ${unit}: it is stopped: run" \
-                     "\`journalctl -u ${unit}\` to see why, then start it"
+                restart_failed "${unit}"
             fi
         done
         # (restarting the main server restarts the web UI with it, bound to
@@ -1805,8 +1822,7 @@ restart_running() {
         if [ -z "${main_restarted:-}" ] && [ -z "${rr_refused}" ] \
             && { [ -z "${since}" ] || ! restarted_since corevpn-web.service; }; then
             if ! unit_do try-restart corevpn-web.service >/dev/null 2>&1; then
-                warn "could not restart corevpn-web.service: it is stopped: run" \
-                     "\`journalctl -u corevpn-web.service\` to see why, then start it"
+                restart_failed corevpn-web.service
             fi
         fi
         if [ -n "${since}" ]; then

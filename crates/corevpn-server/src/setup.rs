@@ -1310,10 +1310,19 @@ fn ca_key_environment(server: &ServiceEnvironment) -> ServiceEnvironment {
 /// the init system running (systemd, else OpenRC), else as the deployment
 /// does (e.g. a container's)
 fn start_steps(systemd: bool, openrc: bool) -> Vec<&'static str> {
+    // (the web UI refuses to start without its admin password, which setup
+    // never writes)
+    const PASSWORD: &str = "first set COREVPN_ADMIN_PASSWORD in the environment file beside \
+                            the config (/etc/corevpn/environment for the main one): the web \
+                            UI refuses to start without it";
     if systemd {
-        vec!["sudo systemctl enable --now corevpn-server corevpn-web"]
+        vec![
+            PASSWORD,
+            "sudo systemctl enable --now corevpn-server corevpn-web",
+        ]
     } else if openrc {
         vec![
+            PASSWORD,
             "sudo rc-update add corevpn-server && sudo rc-update add corevpn-web",
             "sudo rc-service corevpn-server start && sudo rc-service corevpn-web start",
         ]
@@ -3536,11 +3545,12 @@ mod tests {
 
     #[test]
     fn setups_next_steps_start_both_services_as_the_host_runs_them() {
-        assert!(
-            start_steps(true, false)[0]
-                .contains("systemctl enable --now corevpn-server corevpn-web")
-        );
-        let openrc = start_steps(false, true).concat();
+        let systemd = start_steps(true, false);
+        assert!(systemd[0].contains("COREVPN_ADMIN_PASSWORD"), "{systemd:?}");
+        assert!(systemd[1].contains("systemctl enable --now corevpn-server corevpn-web"));
+        let openrc = start_steps(false, true);
+        assert!(openrc[0].contains("COREVPN_ADMIN_PASSWORD"), "{openrc:?}");
+        let openrc = openrc.concat();
         assert!(openrc.contains("rc-update add corevpn-web"), "{openrc}");
         assert!(openrc.contains("rc-service corevpn-web start"), "{openrc}");
         let none = start_steps(false, false).concat();

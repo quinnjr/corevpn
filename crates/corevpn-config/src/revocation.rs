@@ -167,6 +167,15 @@ impl RevocationList {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .insert(path.to_path_buf());
+                        // (the whole wait named, never the last short try's)
+                        return Err(ConfigError::IoError(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            format!(
+                                "{} is locked by another process (waited {:?})",
+                                path.with_extension("json.lock").display(),
+                                timeout
+                            ),
+                        )));
                     }
                     return Err(e);
                 }
@@ -937,6 +946,20 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         RevocationList::update(&path, |list| list.revoke("alice")).unwrap();
         assert_eq!(mode(&path), 0o644);
+    }
+
+    #[test]
+    fn a_revoke_given_up_names_its_whole_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-clients.json");
+        let _held = RevocationList::lock(&path).unwrap();
+        let e =
+            RevocationList::update_within(&path, std::time::Duration::from_millis(300), |list| {
+                list.revoke("alice")
+            })
+            .unwrap_err();
+        assert!(RevocationList::held_by_another(&e));
+        assert!(e.to_string().contains("waited 300ms"), "{e}");
     }
 
     #[test]
