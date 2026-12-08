@@ -1396,6 +1396,76 @@ fn start_steps(systemd: bool, openrc: bool, container: bool) -> Vec<&'static str
     }
 }
 
+/// A line of setup's next steps
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepLine {
+    Heading,
+    Note,
+    Command,
+    Blank,
+}
+
+/// Setup's next steps: starting the services here (through `systemd` or
+/// `openrc`, from a `container` on the Docker host, or on a host with
+/// neither) and issuing a client config (as the services run: the server
+/// through its init system, never as root by hand, which could read the CA
+/// key; a client config as a user that can read the CA key, e.g. root, or
+/// from the web UI); or, making the PKI for a Kubernetes Secret
+/// (`kubernetes`, as the Helm notes and deploy/kubernetes run setup, in a
+/// throwaway container), loading it there instead
+fn next_steps(
+    systemd: bool,
+    openrc: bool,
+    container: bool,
+    kubernetes: bool,
+) -> Vec<(StepLine, &'static str)> {
+    let mut lines = Vec::new();
+    if kubernetes {
+        lines.push((
+            StepLine::Heading,
+            "1. Load the PKI into the cluster's Secret:",
+        ));
+        lines.push((
+            StepLine::Note,
+            "as the Helm notes say (kubectl create secret generic ... --from-file), or \
+             base64 into deploy/kubernetes/secret.yaml, then restart the server",
+        ));
+        lines.push((StepLine::Blank, ""));
+        lines.push((StepLine::Heading, "2. Generate a client config:"));
+        lines.push((
+            StepLine::Note,
+            "from the web UI, or in the web pod, as the Helm notes say",
+        ));
+    } else {
+        let init = systemd || openrc;
+        lines.push((StepLine::Heading, "1. Start the server and the web UI:"));
+        lines.push((StepLine::Note, start_note(init, container)));
+        for line in start_steps(systemd, openrc, container) {
+            lines.push((StepLine::Command, line));
+        }
+        lines.push((StepLine::Blank, ""));
+        // (to stdout, into a file this user owns, private, never one root
+        // owns in the current directory)
+        lines.push((
+            StepLine::Heading,
+            "2. Generate a client config (from the web UI, or):",
+        ));
+        let (place, steps) = client_steps(init, container);
+        if let Some(place) = place {
+            lines.push((StepLine::Note, place));
+        }
+        for step in steps {
+            lines.push((StepLine::Command, step));
+        }
+    }
+    lines.push((StepLine::Blank, ""));
+    lines.push((
+        StepLine::Heading,
+        "3. Import the .ovpn file into your VPN client",
+    ));
+    lines
+}
+
 /// What a config's services get for `var`: the CA key as the web UI gets
 /// it (it alone issues certificates; the server is kept from the key), the
 /// revocation list as the server reads it, which the web UI, recording
@@ -1734,7 +1804,7 @@ fn new_pki_locations_with(
 }
 
 /// Run interactive CLI setup
-pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
+pub async fn run_interactive_setup(data_dir: &Path, kubernetes: bool) -> Result<()> {
     // (absolute, as saved in the config: the services resolve a relative
     // one against their own working directory, /, never setup's)
     let data_dir =
@@ -2070,31 +2140,18 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     println!();
     println!("  {}Next steps:", ROCKET);
     println!();
-    // (as the services run: the server through its init system, never as
-    // root by hand, which could read the CA key; a client config as a user
-    // that can read the CA key, e.g. root, or from the web UI)
-    println!("  1. Start the server and the web UI:");
     let systemd = Path::new("/run/systemd/system").is_dir();
     let openrc = Path::new("/run/openrc").is_dir();
     // (in a container: Docker's mark, or Podman's)
     let container = Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
-    println!("     {}", start_note(systemd || openrc, container));
-    for line in start_steps(systemd, openrc, container) {
-        println!("     {}", style(line).cyan());
+    for (kind, text) in next_steps(systemd, openrc, container, kubernetes) {
+        match kind {
+            StepLine::Heading => println!("  {text}"),
+            StepLine::Note => println!("     {text}"),
+            StepLine::Command => println!("     {}", style(text).cyan()),
+            StepLine::Blank => println!(),
+        }
     }
-    println!();
-    println!("  2. Generate a client config (from the web UI, or):");
-    // (to stdout, into a file this user owns, private, never one root owns
-    // in the current directory)
-    let (place, steps) = client_steps(systemd || openrc, container);
-    if let Some(place) = place {
-        println!("     {place}:");
-    }
-    for step in steps {
-        println!("     {}", style(step).cyan());
-    }
-    println!();
-    println!("  3. Import the .ovpn file into your VPN client");
     println!();
 
     if config.oauth.is_some() {
@@ -3604,6 +3661,35 @@ mod tests {
         )
         .unwrap();
         assert!(!runs(&main));
+    }
+
+    #[test]
+    fn setups_next_steps_for_kubernetes_load_the_secret_never_start_here() {
+        let text = |lines: Vec<(StepLine, &str)>| {
+            lines.iter().map(|(_, t)| *t).collect::<Vec<_>>().join("\n")
+        };
+        // (in its throwaway container too: never Compose's steps)
+        for container in [false, true] {
+            let k8s = text(next_steps(false, false, container, true));
+            assert!(
+                k8s.contains("Secret") && k8s.contains("Helm notes"),
+                "{k8s}"
+            );
+            assert!(
+                !k8s.contains("docker compose") && !k8s.contains(".env"),
+                "{k8s}"
+            );
+            assert!(!k8s.contains("systemctl") && !k8s.contains("sudo"), "{k8s}");
+        }
+        // (otherwise as the host runs them: Compose's from a container)
+        let compose = text(next_steps(false, false, true, false));
+        assert!(compose.contains("docker compose up -d"), "{compose}");
+        let systemd = next_steps(true, false, false, false);
+        assert!(systemd.contains(&(
+            StepLine::Command,
+            "sudo systemctl enable --now corevpn-server corevpn-web"
+        )));
+        assert!(systemd.contains(&(StepLine::Command, CLIENT_STEP)));
     }
 
     #[test]

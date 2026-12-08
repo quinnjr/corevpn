@@ -37,6 +37,12 @@ enum Commands {
         /// Run web-based setup instead of CLI
         #[arg(long)]
         web: bool,
+
+        /// Make the PKI for a Kubernetes Secret (as the Helm notes and
+        /// deploy/kubernetes run setup): the next steps say how to load it
+        /// there, never how to start services here
+        #[arg(long)]
+        kubernetes: bool,
     },
 
     /// Start the VPN server
@@ -126,11 +132,15 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Setup { data_dir, web } => {
+        Commands::Setup {
+            data_dir,
+            web,
+            kubernetes,
+        } => {
             if web {
                 setup::run_web_setup(&data_dir).await?;
             } else {
-                setup::run_interactive_setup(&data_dir).await?;
+                setup::run_interactive_setup(&data_dir, kubernetes).await?;
             }
         }
         Commands::Run { config, ghost } => {

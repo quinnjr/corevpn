@@ -102,8 +102,15 @@ pub async fn require_auth(request: Request<Body>, next: Next) -> Response<Body> 
         (_, problem) => {
             // (why, in the log only: a client, signed in or not, is never
             // told how the password is misconfigured)
+            // (once: `run_web_ui` refuses to start with such a password, so
+            // this answers only a router served some other way, never a log
+            // line for each request)
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
             let problem = problem.unwrap_or("is not set");
-            tracing::warn!("{}", refusal(problem));
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!("{}", refusal(problem));
+            }
             return unavailable_response();
         }
     };

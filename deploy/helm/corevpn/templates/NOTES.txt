@@ -46,7 +46,7 @@ Login credentials:
   Password: <from secret {{ include "corevpn.secretName" . }}>
 
 Get password:
-  kubectl get secret {{ include "corevpn.secretName" . }} -n {{ .Release.Namespace }} -o jsonpath='{.data.admin-password}' | base64 -d
+  kubectl get secret {{ include "corevpn.secretName" . }} -n {{ .Release.Namespace }} -o jsonpath='{.data.{{ .Values.secrets.existingSecretKey | default "admin-password" }}}' | base64 -d
 {{- end }}
 
 === Generate Client Config ===
@@ -102,7 +102,7 @@ Generate certificates:
      docker run --rm -it -v /tmp/pki:/tmp/pki -v /tmp/pki-etc:/etc/corevpn \
        -e COREVPN_CA_KEY=/tmp/pki/ca.key \
        {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }} \
-       setup --data-dir /tmp/pki
+       setup --data-dir /tmp/pki --kubernetes
      sudo chown -R "$(id -u):$(id -g)" /tmp/pki /tmp/pki-etc   # (written as the container's root)
   2. Create the secret:
      kubectl create secret generic {{ include "corevpn.fullname" . }}-pki \
