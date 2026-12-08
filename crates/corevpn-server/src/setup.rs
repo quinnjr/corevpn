@@ -1325,18 +1325,27 @@ const CONTAINER_CLIENT_STEP: &str = "(umask 077; set -C; { [ ! -e user.ovpn ] ||
                                      client -u user@example.com --output /dev/stdout)\" && \
                                      printf '%s\\n' \"$cfg\" > user.ovpn)";
 
-/// Setup's client step, and where it runs if not here: here through an init
-/// system (`init`), else on the Docker host
-fn client_step(init: bool) -> (Option<&'static str>, &'static str) {
-    if init {
-        (None, CLIENT_STEP)
+/// [`CONTAINER_CLIENT_STEP`] for the ghost Compose file, whose only
+/// service with the CA key is the one-shot corevpn-admin
+const GHOST_CLIENT_STEP: &str = "(umask 077; set -C; { [ ! -e user.ovpn ] || { echo \
+                                 'user.ovpn exists: choose another name' >&2; false; }; } && \
+                                 cfg=\"$(docker compose -f docker-compose.ghost.yaml run --rm -T \
+                                 corevpn-admin client -u user@example.com --output /dev/stdout)\" \
+                                 && printf '%s\\n' \"$cfg\" > user.ovpn)";
+
+/// Setup's client steps, and where they run if not here: here, unless
+/// setup runs in a container (`container`) with no init system (`init`):
+/// then on the Docker host, for either Compose file
+fn client_steps(init: bool, container: bool) -> (Option<&'static str>, Vec<&'static str>) {
+    if init || !container {
+        (None, vec![CLIENT_STEP])
     } else {
         (
             Some(
-                "on the Docker host, in deploy/ (Compose; the ghost Compose file and \
-                 Helm: their notes)",
+                "on the Docker host, in deploy/: with docker-compose.yaml, or with \
+                 docker-compose.ghost.yaml (Helm: its notes)",
             ),
-            CONTAINER_CLIENT_STEP,
+            vec![CONTAINER_CLIENT_STEP, GHOST_CLIENT_STEP],
         )
     }
 }
@@ -2061,11 +2070,15 @@ pub async fn run_interactive_setup(data_dir: &Path) -> Result<()> {
     println!("  2. Generate a client config (from the web UI, or):");
     // (to stdout, into a file this user owns, private, never one root owns
     // in the current directory)
-    let (place, step) = client_step(systemd || openrc);
+    // (in a container: Docker's mark, or Podman's)
+    let container = Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
+    let (place, steps) = client_steps(systemd || openrc, container);
     if let Some(place) = place {
         println!("     {place}:");
     }
-    println!("     {}", style(step).cyan());
+    for step in steps {
+        println!("     {}", style(step).cyan());
+    }
     println!();
     println!("  3. Import the .ovpn file into your VPN client");
     println!();
@@ -3600,6 +3613,10 @@ mod tests {
                 CONTAINER_CLIENT_STEP,
                 "docker compose exec -T corevpn-web corevpn-server client",
             ),
+            (
+                GHOST_CLIENT_STEP,
+                "docker compose -f docker-compose.ghost.yaml run --rm -T corevpn-admin client",
+            ),
         ] {
             let refuse = step.find("[ ! -e user.ovpn ]").unwrap();
             // (said, never a silent failure)
@@ -3611,13 +3628,17 @@ mod tests {
             // (one subshell: the config never left in the admin's shell)
             assert!(step.starts_with('(') && step.ends_with(')'));
         }
-        assert_eq!(client_step(true), (None, CLIENT_STEP));
-        let (place, step) = client_step(false);
+        // (here, through an init system or with none outside a container,
+        // e.g. runit; on the Docker host only from a container)
+        for (init, container) in [(true, false), (true, true), (false, false)] {
+            assert_eq!(client_steps(init, container), (None, vec![CLIENT_STEP]));
+        }
+        let (place, steps) = client_steps(false, true);
         assert!(
             place.is_some_and(|p| p.contains("Docker host")),
             "{place:?}"
         );
-        assert_eq!(step, CONTAINER_CLIENT_STEP);
+        assert_eq!(steps, vec![CONTAINER_CLIENT_STEP, GHOST_CLIENT_STEP]);
         let openrc = start_steps(false, true).concat();
         assert!(openrc.contains("rc-update add corevpn-web"), "{openrc}");
         assert!(openrc.contains("rc-service corevpn-web start"), "{openrc}");

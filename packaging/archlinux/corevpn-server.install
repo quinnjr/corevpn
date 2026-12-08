@@ -67,13 +67,27 @@ post_upgrade() {
 }
 
 pre_remove() {
-    # Stop services
-    systemctl stop corevpn-server 2>/dev/null || true
-    systemctl stop corevpn-web 2>/dev/null || true
+    # (the instances too, corevpn-server@NAME, running or enabled, whose
+    # template goes with the package)
+    local instances unit
+    instances="$( {
+        systemctl list-units --all --plain --no-legend 'corevpn-server@*' 2>/dev/null \
+            | awk '{ print $1 }'
+        find /etc/systemd/system -name 'corevpn-server@?*.service' 2>/dev/null \
+            | sed 's|.*/||'
+    } | sort -u)"
 
-    # Disable services
-    systemctl disable corevpn-server 2>/dev/null || true
-    systemctl disable corevpn-web 2>/dev/null || true
+    # Stop services (the web UI first, as it needs its servers)
+    systemctl stop corevpn-web 2>/dev/null || true
+    for unit in corevpn-server ${instances}; do
+        systemctl stop "${unit}" 2>/dev/null || true
+    done
+
+    # Disable services (one at a time: one with no unit file would fail a
+    # single call for all)
+    for unit in corevpn-web corevpn-server ${instances}; do
+        systemctl disable "${unit}" 2>/dev/null || true
+    done
 }
 
 post_remove() {

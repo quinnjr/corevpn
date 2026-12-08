@@ -1,16 +1,30 @@
 #!/bin/sh
 
-# Stop services if running
-if rc-service corevpn-server status >/dev/null 2>&1; then
-    rc-service corevpn-server stop
-fi
+# Stop services: the web UIs first, as they need their servers, and the
+# copies too (corevpn-web.NAME, corevpn-server.NAME, links to the scripts
+# this removes), each taken out of every runlevel, not only default; the
+# ones taken out are told, as a reinstall adds none back
+readd=""
+for service in /etc/init.d/corevpn-web.* /etc/init.d/corevpn-web \
+    /etc/init.d/corevpn-server.* /etc/init.d/corevpn-server; do
+    if [ -e "$service" ] || [ -L "$service" ]; then
+        name="${service##*/}"
+        rc-service "$name" stop >/dev/null 2>&1 || true
+        for level in /etc/runlevels/*/; do
+            if [ -e "$level$name" ] || [ -L "$level$name" ]; then
+                level="${level%/}"
+                # (servers first, as listed backwards)
+                readd="rc-update add $name ${level##*/}
+$readd"
+            fi
+        done
+        rc-update -a del "$name" >/dev/null 2>&1 || true
+    fi
+done
 
-if rc-service corevpn-web status >/dev/null 2>&1; then
-    rc-service corevpn-web stop
+if [ -n "$readd" ]; then
+    echo "OpenRC services taken out of their runlevels; after reinstalling, add them back:"
+    printf '%s' "$readd" | sed 's/^/  /'
 fi
-
-# Remove from default runlevel
-rc-update del corevpn-server default 2>/dev/null || true
-rc-update del corevpn-web default 2>/dev/null || true
 
 exit 0
