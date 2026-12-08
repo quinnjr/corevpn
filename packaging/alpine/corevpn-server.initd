@@ -50,6 +50,19 @@ depend() {
     use logger
 }
 
+# openrc_new_enough: whether this OpenRC (0.45 or later) gives a service
+# its `capabilities`, which the server needs, running as its own user; true
+# where its version cannot be read
+openrc_new_enough() {
+    _v="$(openrc --version 2>/dev/null \
+        | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+/) { print $i; exit } }')"
+    [ -n "${_v}" ] || return 0
+    _major="${_v%%.*}"
+    _rest="${_v#*.}"
+    _minor="${_rest%%[!0-9]*}"
+    [ "${_major}" -gt 0 ] || [ "${_minor:-0}" -ge 45 ]
+}
+
 # env_read FILE VAR: VAR's value in FILE, as the shell would set it by
 # reading the file's NAME=value lines (the last assignment, quotes and
 # escapes resolved), but never run, and only as setup and the upgrade read
@@ -264,6 +277,14 @@ dir_safe() {
 }
 
 start_pre() {
+    # (capabilities= is read from OpenRC 0.45 on: an older one would start
+    # the server as its user without them, failing to make its TUN device
+    # with nothing said)
+    if ! openrc_new_enough; then
+        eerror "${RC_SVCNAME}: this OpenRC is older than 0.45, which first gives the" \
+            "server its network capabilities: upgrade OpenRC"
+        return 1
+    fi
     # (the web UI's admin password, which an exported conf.d or rc.conf
     # setting may pass on, never reaches the server, as systemd's units
     # unset it: with it, a compromised server could sign in to the web UI

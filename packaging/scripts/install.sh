@@ -136,6 +136,19 @@ if [[ "${INSTALL_OPENRC}" == "true" ]]; then
     install -d -m 0755 /etc/init.d
     install -d -m 0755 /etc/conf.d
 
+    # (OpenRC 0.45 or later gives the server its network capabilities;
+    # the server script refuses to start under an older one)
+    openrc_version="$(openrc --version 2>/dev/null \
+        | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+\.[0-9]+/) { print $i; exit } }')"
+    if [[ -n "${openrc_version}" ]]; then
+        openrc_major="${openrc_version%%.*}"
+        openrc_minor="${openrc_version#*.}"
+        openrc_minor="${openrc_minor%%[!0-9]*}"
+        if [[ "${openrc_major}" -eq 0 && "${openrc_minor:-0}" -lt 45 ]]; then
+            echo "  Warning: OpenRC ${openrc_version} is older than 0.45, which first gives" \
+                "the server its network capabilities: upgrade OpenRC before starting it"
+        fi
+    fi
     install -m 0755 "${PROJECT_ROOT}/packaging/openrc/corevpn-server" /etc/init.d/
     install -m 0755 "${PROJECT_ROOT}/packaging/openrc/corevpn-web" /etc/init.d/
     # (an existing one is the admin's, and isolate-ca-key may have renamed
@@ -199,19 +212,23 @@ echo "  2. Initialize PKI:"
 echo "     ${PREFIX}/bin/corevpn-server setup --data-dir ${DATA_DIR}"
 echo ""
 echo "  3. Set admin password:"
-# (the password made now, never the command's text, and shown once)
-echo "     echo \"COREVPN_ADMIN_PASSWORD=\$(openssl rand -base64 32)\" | sudo tee -a ${CONFIG_DIR}/environment"
+# (the password made now, never the command's text, and kept off the
+# terminal, as the packages' hints do)
+echo "     echo \"COREVPN_ADMIN_PASSWORD=\$(openssl rand -base64 32)\" | tee -a ${CONFIG_DIR}/environment >/dev/null"
 echo ""
 if [[ "${INSTALL_SYSTEMD}" == "true" ]]; then
-    echo "  4. Start the server:"
-    echo "     systemctl enable --now corevpn-server"
+    echo "  4. Start the server and the web UI:"
+    echo "     systemctl enable --now corevpn-server corevpn-web"
 elif [[ "${INSTALL_OPENRC}" == "true" ]]; then
-    echo "  4. Start the server:"
-    echo "     rc-update add corevpn-server default"
-    echo "     rc-service corevpn-server start"
+    echo "  4. Start the server and the web UI:"
+    echo "     rc-update add corevpn-server default && rc-update add corevpn-web default"
+    echo "     rc-service corevpn-server start && rc-service corevpn-web start"
 else
-    echo "  4. Start the server manually:"
+    echo "  4. Start the server and the web UI through your init system, the server"
+    echo "     as root (it drops to the data directory's owner), the web UI as a user"
+    echo "     of its own that can read the CA key, with COREVPN_ADMIN_PASSWORD set:"
     echo "     ${PREFIX}/bin/corevpn-server run --config ${CONFIG_DIR}/config.toml"
+    echo "     ${PREFIX}/bin/corevpn-server web --config ${CONFIG_DIR}/config.toml"
 fi
 echo ""
 echo "For ghost mode (no logging):"
