@@ -10,8 +10,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # Rust 2024 edition requires 1.85+
-  MSRV: "1.85"
+  MSRV: "1.100"
 
 jobs:
   check:
@@ -61,13 +60,13 @@ jobs:
         run: cargo clippy --workspace --exclude corevpn-ui -- -D warnings
 
   msrv:
-    name: MSRV Check (Rust 1.85)
+    name: MSRV Check (Rust 1.100)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.85.0
+        uses: dtolnay/rust-toolchain@1.100.0
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2

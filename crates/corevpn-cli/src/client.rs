@@ -224,10 +224,10 @@ impl VpnClient {
 
             // ACK every control packet right away: the server's handshake
             // flight spans several send windows and waits for these ACKs.
-            if session.should_send_ack() {
-                if let Some(ack) = session.create_ack_packet() {
-                    send_lossy(&socket, &ack).await?;
-                }
+            if session.should_send_ack()
+                && let Some(ack) = session.create_ack_packet()
+            {
+                send_lossy(&socket, &ack).await?;
             }
 
             match result {
@@ -542,12 +542,12 @@ impl VpnClient {
         info!("TUN device created");
 
         // Configure routes
-        if push_reply.redirect_gateway {
-            if let Some(ref gw) = push_reply.route_gateway {
-                info!("Setting up full tunnel (redirect-gateway) via {}", gw);
-                // Note: Full gateway redirect requires careful route manipulation
-                // to avoid routing loops. For now, just add the VPN subnet route.
-            }
+        if push_reply.redirect_gateway
+            && let Some(ref gw) = push_reply.route_gateway
+        {
+            info!("Setting up full tunnel (redirect-gateway) via {}", gw);
+            // Note: Full gateway redirect requires careful route manipulation
+            // to avoid routing loops. For now, just add the VPN subnet route.
         }
 
         for route in &push_reply.routes {
@@ -768,19 +768,17 @@ impl VpnClient {
                                 }
                                 Ok(ProcessedPacket::None) => {
                                     // ACK or keepalive - send ACK if needed
-                                    if session.should_send_ack() {
-                                        if let Some(ack) = session.create_ack_packet() {
+                                    if session.should_send_ack()
+                                        && let Some(ack) = session.create_ack_packet() {
                                             let _ = socket.send(&ack).await;
                                         }
-                                    }
                                 }
                                 Ok(ProcessedPacket::TlsData(_)) => {
                                     debug!("Received post-handshake TLS data (ignored)");
-                                    if session.should_send_ack() {
-                                        if let Some(ack) = session.create_ack_packet() {
+                                    if session.should_send_ack()
+                                        && let Some(ack) = session.create_ack_packet() {
                                             let _ = socket.send(&ack).await;
                                         }
-                                    }
                                 }
                                 Ok(other) => {
                                     debug!("Unexpected packet in data plane: {:?}", other);
@@ -805,12 +803,11 @@ impl VpnClient {
                 // Send OpenVPN ping (keepalive)
                 _ = ping_timer.tick() => {
                     // Check if we've timed out
-                    if let Some(ping_restart) = keepalive.restart {
-                        if last_recv.elapsed() > ping_restart {
+                    if let Some(ping_restart) = keepalive.restart
+                        && last_recv.elapsed() > ping_restart {
                             error!("Connection timed out (no data for {}s)", ping_restart.as_secs());
                             break;
                         }
-                    }
                     if !keepalive.send_pings {
                         continue;
                     }

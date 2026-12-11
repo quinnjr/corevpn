@@ -2374,14 +2374,14 @@ impl ServerConfig {
         }
 
         // Validate OAuth if enabled
-        if let Some(oauth) = &self.oauth {
-            if oauth.enabled {
-                if oauth.client_id.is_empty() {
-                    return Err(ConfigError::MissingField("oauth.client_id".into()));
-                }
-                if oauth.client_secret.expose_secret().is_empty() {
-                    return Err(ConfigError::MissingField("oauth.client_secret".into()));
-                }
+        if let Some(oauth) = &self.oauth
+            && oauth.enabled
+        {
+            if oauth.client_id.is_empty() {
+                return Err(ConfigError::MissingField("oauth.client_id".into()));
+            }
+            if oauth.client_secret.expose_secret().is_empty() {
+                return Err(ConfigError::MissingField("oauth.client_secret".into()));
             }
         }
 
@@ -2391,12 +2391,12 @@ impl ServerConfig {
                 "Server listen port cannot be 0".into(),
             ));
         }
-        if let Some(tcp_addr) = &self.server.tcp_listen_addr {
-            if tcp_addr.port() == 0 {
-                return Err(ConfigError::ValidationError(
-                    "TCP listen port cannot be 0".into(),
-                ));
-            }
+        if let Some(tcp_addr) = &self.server.tcp_listen_addr
+            && tcp_addr.port() == 0
+        {
+            return Err(ConfigError::ValidationError(
+                "TCP listen port cannot be 0".into(),
+            ));
         }
         if self.admin.listen_addr.port() == 0 {
             return Err(ConfigError::ValidationError(

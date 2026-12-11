@@ -12,9 +12,17 @@ use x25519_dalek::{
     PublicKey as X25519PublicKey, SharedSecret as X25519SharedSecret,
     StaticSecret as X25519StaticSecret,
 };
-use zeroize::ZeroizeOnDrop;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{CryptoError, Result};
+
+/// 32 bytes from the OS random number generator, wiped when dropped: a
+/// secret key's whole input, as each `generate` takes it
+fn random_secret() -> Zeroizing<[u8; 32]> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, bytes.as_mut());
+    bytes
+}
 
 /// X25519 static secret key for key exchange
 ///
@@ -29,7 +37,7 @@ impl StaticSecret {
     /// Generate a new random static secret
     pub fn generate() -> Self {
         Self {
-            inner: X25519StaticSecret::random_from_rng(rand::rngs::OsRng),
+            inner: X25519StaticSecret::from(*random_secret()),
         }
     }
 
@@ -132,7 +140,7 @@ impl SigningKey {
     /// Generate a new random signing key
     pub fn generate() -> Self {
         Self {
-            inner: Ed25519SigningKey::generate(&mut rand::rngs::OsRng),
+            inner: Ed25519SigningKey::from_bytes(&random_secret()),
         }
     }
 
@@ -281,6 +289,17 @@ impl EphemeralKeyPair {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_keys_are_random() {
+        // (each from fresh OS randomness: never all zeros, never repeated)
+        let (a, b) = (StaticSecret::generate(), StaticSecret::generate());
+        assert_ne!(a.to_bytes(), [0u8; 32]);
+        assert_ne!(a.to_bytes(), b.to_bytes());
+        let (c, d) = (SigningKey::generate(), SigningKey::generate());
+        assert_ne!(c.to_bytes(), [0u8; 32]);
+        assert_ne!(c.to_bytes(), d.to_bytes());
+    }
 
     #[test]
     fn test_key_exchange() {

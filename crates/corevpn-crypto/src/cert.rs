@@ -848,13 +848,10 @@ fn same_name(a: &x509_cert::name::Name, b: &x509_cert::name::Name) -> bool {
             // (BMPString, UTF-16)
             0x1e => {
                 let units = any.value();
-                if units.len() % 2 != 0 {
+                let (pairs, []) = units.as_chunks::<2>() else {
                     return None;
-                }
-                let units: Vec<u16> = units
-                    .chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                    .collect();
+                };
+                let units: Vec<u16> = pairs.iter().map(|&c| u16::from_be_bytes(c)).collect();
                 String::from_utf16(&units).ok()
             }
             _ => None,

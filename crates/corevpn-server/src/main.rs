@@ -268,29 +268,29 @@ async fn main() -> Result<()> {
             // away from `/`, is refused by doctor itself, never followed
             // from here)
             let mut environment_problem = None;
-            if let Ok(server_config) = &mut config_result {
-                if setup::check_data_dir_is_clear(server_config).is_ok() {
-                    // (its warning said with doctor's own findings, never
-                    // above them)
-                    // (an issue where `client` would refuse, e.g. a value
-                    // read otherwise than the services read it; a note
-                    // where only this user cannot read a file)
-                    let mut warning: Option<(String, bool)> = None;
-                    let followed = setup::follow_service_environment_warning(
-                        &config,
-                        server_config,
-                        &["COREVPN_CA_KEY"],
-                        &mut |problem, access| warning = Some((problem.to_string(), access)),
-                    );
-                    environment_problem = match (warning, followed) {
-                        (Some((warning, access)), Err(e)) => {
-                            Some((format!("{warning} ({e:#})"), !access))
-                        }
-                        (None, Err(e)) => Some((format!("{e:#}"), true)),
-                        (Some((warning, _)), Ok(())) => Some((warning, false)),
-                        (None, Ok(())) => None,
-                    };
-                }
+            if let Ok(server_config) = &mut config_result
+                && setup::check_data_dir_is_clear(server_config).is_ok()
+            {
+                // (its warning said with doctor's own findings, never
+                // above them)
+                // (an issue where `client` would refuse, e.g. a value
+                // read otherwise than the services read it; a note
+                // where only this user cannot read a file)
+                let mut warning: Option<(String, bool)> = None;
+                let followed = setup::follow_service_environment_warning(
+                    &config,
+                    server_config,
+                    &["COREVPN_CA_KEY"],
+                    &mut |problem, access| warning = Some((problem.to_string(), access)),
+                );
+                environment_problem = match (warning, followed) {
+                    (Some((warning, access)), Err(e)) => {
+                        Some((format!("{warning} ({e:#})"), !access))
+                    }
+                    (None, Err(e)) => Some((format!("{e:#}"), true)),
+                    (Some((warning, _)), Ok(())) => Some((warning, false)),
+                    (None, Ok(())) => None,
+                };
             }
             let web_here = setup::web_ui_runs(&config);
             let issues = run_doctor(&config, config_result, environment_problem, web_here).await?;

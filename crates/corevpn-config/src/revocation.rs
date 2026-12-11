@@ -862,14 +862,14 @@ impl RevocationList {
             use std::os::unix::fs::MetadataExt as _;
             // (not in a sticky directory, where only the lock's owner could
             // open it again: there it keeps its owner, as the list does)
-            if let (Ok(now), Ok(owner)) = (lock.metadata(), std::fs::metadata(dir)) {
-                if lock_takes_dir_owner(
+            if let (Ok(now), Ok(owner)) = (lock.metadata(), std::fs::metadata(dir))
+                && lock_takes_dir_owner(
                     (now.uid(), now.gid()),
                     (owner.uid(), owner.gid()),
                     owner.mode(),
-                ) {
-                    let _ = std::os::unix::fs::fchown(&lock, Some(owner.uid()), Some(owner.gid()));
-                }
+                )
+            {
+                let _ = std::os::unix::fs::fchown(&lock, Some(owner.uid()), Some(owner.gid()));
             }
         }
         // Bounded wait: a stuck holder (e.g. a stale NFS lock) must not hang
@@ -928,13 +928,13 @@ impl RevocationList {
         // list is already updated at this point, and some network
         // filesystems reject directory fsync, so a failure is only logged.
         #[cfg(unix)]
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
-                tracing::warn!(
-                    "{} updated, but syncing its directory failed: {e}",
-                    path.display()
-                );
-            }
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
+            && let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all())
+        {
+            tracing::warn!(
+                "{} updated, but syncing its directory failed: {e}",
+                path.display()
+            );
         }
         Ok(())
     }
@@ -1267,10 +1267,10 @@ impl TurnState {
     /// Wakes the waiter now first, if any and the lock is free (the one
     /// whose turn it may be; no other could take it)
     fn wake_front(&self) {
-        if !self.held {
-            if let Some((_, turn)) = self.queue.front() {
-                turn.notify_one();
-            }
+        if !self.held
+            && let Some((_, turn)) = self.queue.front()
+        {
+            turn.notify_one();
         }
     }
 }

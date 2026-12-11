@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Post-quantum only.** TLS (VPN control channel and OAuth callback) is TLS 1.3 with ML-KEM key exchange only (`X25519MLKEM768`, `SecP256r1MLKEM768`, `MLKEM1024`, `MLKEM768`) and 256-bit cipher suites only.
 - New CAs, server and client certificates use ML-DSA-65. Ed25519 certificates are still accepted during migration.
 - The data channel negotiates only AES-256-GCM or CHACHA20-POLY1305. `security.cipher` and client configs reject anything else.
-- The hash and MAC crates move to their current releases: `sha2` 0.11, `sha1` 0.11, `md-5` 0.11, `hmac` 0.13 and `hkdf` 0.13 (the `digest` 0.11 line; `sha2` held at 0.11.0, the last on Rust 1.85).
+- Building from source needs Rust 1.100 or later (was 1.85).
+- The hash and MAC crates move to their current releases: `sha2` 0.11, `sha1` 0.11, `md-5` 0.11, `hmac` 0.13 and `hkdf` 0.13 (the `digest` 0.11 line), along with `ed25519-dalek` 3, `x25519-dalek` 3, `sqlx` 0.9 and `rcgen` 0.14.12.
 - Generated `.ovpn` files set `tls-groups`, `tls-ciphersuites` and `data-ciphers`. Clients need OpenSSL 3.5+.
 - The server now requires a client certificate that chains to its CA. Unexpired client certificates issued before this release still connect, including those whose issuer name was wrong (see Fixed). **Expired client certificates, which the server used to accept, must be reissued.**
 - The connection's username comes from the verified client certificate's Common Name, not from the name the client claims.
@@ -77,6 +78,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Control-channel reliability: hard resets were retransmitted as empty P_CONTROL_V1 packets; a packet dropped for a full reorder buffer was still acknowledged; a session whose packets ran out of retransmits hung instead of being dropped.
 - Control-channel ACKs that do not echo the server's session ID are ignored (forged ACKs could cancel retransmits). Until a client proves it receives the server's packets, the server sends it no TLS data and no timer retransmits, so spoofed source addresses cannot be used for reflection.
 - A client refused during the TLS handshake (e.g. revoked) now receives the TLS alert instead of timing out; a client offering no 256-bit cipher gets its key-method message followed by `AUTH_FAILED`, so OpenVPN stops instead of reconnecting. The refused session is kept until the refusal is acknowledged (at most 10 s). Refused and unresponsive sessions are logged as disconnections.
+
+### Security
+- Dependencies move past every open RustSec advisory: `ctutils` (non-constant-time masks and comparisons, under the HMAC checks), `curve25519-dalek` (AVX-512 scalar multiplication), the SQLite bundled by `libsqlite3-sys`, `time` (RFC 2822 parsing), `h2`, `quinn-proto`, `quinn-udp`, `quick-xml`, `serde_json`, `url`, `crossbeam-epoch`, `webpki-roots` and `webbrowser`, plus the unsound or yanked releases of `tokio`, `rustix`, `anyhow`, `event-listener` and others. `cargo audit` now runs with no ignored advisories.
 
 ## [0.1.0] - 2026-01-02
 

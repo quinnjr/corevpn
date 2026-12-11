@@ -268,34 +268,34 @@ impl ProtocolSession {
         self.last_activity = Instant::now();
 
         // Verify HMAC if tls-auth enabled for control packets
-        if self.use_tls_auth {
-            if let Some(key) = &self.tls_auth_key {
-                if !data.is_empty() && OpCode::from_byte(data[0])?.is_control() {
-                    // OpenVPN tls-auth wire format:
-                    // [opcode(1)] [session_id(8)] [HMAC(32)] [pid(4)] [time(4)] [rest...]
-                    //
-                    // HMAC covers (via swap_hmac rearrangement):
-                    // [pid(4)] [time(4)] [opcode(1)] [session_id(8)] [rest...]
-                    // = data[41..49] ++ data[0..9] ++ data[49..]
-                    if data.len() < 49 {
-                        return Err(ProtocolError::PacketTooShort {
-                            expected: 49,
-                            got: data.len(),
-                        });
-                    }
-
-                    let mut hmac = [0u8; 32];
-                    hmac.copy_from_slice(&data[9..41]); // HMAC at offset 9
-
-                    // Build HMAC input: pid + time + opcode + session_id + rest
-                    let mut hmac_input = Vec::with_capacity(8 + 9 + data.len() - 49);
-                    hmac_input.extend_from_slice(&data[41..49]); // pid(4) + time(4)
-                    hmac_input.extend_from_slice(&data[0..9]); // opcode(1) + session_id(8)
-                    hmac_input.extend_from_slice(&data[49..]); // rest
-
-                    key.verify(&hmac_input, &hmac)?;
-                }
+        if self.use_tls_auth
+            && let Some(key) = &self.tls_auth_key
+            && !data.is_empty()
+            && OpCode::from_byte(data[0])?.is_control()
+        {
+            // OpenVPN tls-auth wire format:
+            // [opcode(1)] [session_id(8)] [HMAC(32)] [pid(4)] [time(4)] [rest...]
+            //
+            // HMAC covers (via swap_hmac rearrangement):
+            // [pid(4)] [time(4)] [opcode(1)] [session_id(8)] [rest...]
+            // = data[41..49] ++ data[0..9] ++ data[49..]
+            if data.len() < 49 {
+                return Err(ProtocolError::PacketTooShort {
+                    expected: 49,
+                    got: data.len(),
+                });
             }
+
+            let mut hmac = [0u8; 32];
+            hmac.copy_from_slice(&data[9..41]); // HMAC at offset 9
+
+            // Build HMAC input: pid + time + opcode + session_id + rest
+            let mut hmac_input = Vec::with_capacity(8 + 9 + data.len() - 49);
+            hmac_input.extend_from_slice(&data[41..49]); // pid(4) + time(4)
+            hmac_input.extend_from_slice(&data[0..9]); // opcode(1) + session_id(8)
+            hmac_input.extend_from_slice(&data[49..]); // rest
+
+            key.verify(&hmac_input, &hmac)?;
         }
 
         let packet = Packet::parse(data, self.use_tls_auth)?;
@@ -331,12 +331,11 @@ impl ProtocolSession {
         }
 
         // Check replay protection for tls-auth packets
-        if self.use_tls_auth {
-            if let Some(packet_id) = ctrl.header.packet_id {
-                if !self.replay_window.check_and_update(packet_id) {
-                    return Err(ProtocolError::ReplayDetected);
-                }
-            }
+        if self.use_tls_auth
+            && let Some(packet_id) = ctrl.header.packet_id
+            && !self.replay_window.check_and_update(packet_id)
+        {
+            return Err(ProtocolError::ReplayDetected);
         }
 
         // Process ACKs. They must echo our session ID: otherwise anyone
@@ -368,10 +367,10 @@ impl ProtocolSession {
                 // response may have carried the only ACK. Only an ID already
                 // received: any other would take the place of the control
                 // packet due there.
-                if let Some(packet_id) = ctrl.message_packet_id {
-                    if packet_id < self.reliable.next_expected() {
-                        let _ = self.reliable.receive(packet_id, Bytes::new())?;
-                    }
+                if let Some(packet_id) = ctrl.message_packet_id
+                    && packet_id < self.reliable.next_expected()
+                {
+                    let _ = self.reliable.receive(packet_id, Bytes::new())?;
                 }
                 Ok(ProcessedPacket::RepeatedHardReset)
             }
@@ -404,12 +403,11 @@ impl ProtocolSession {
                 // ACK the server's hard reset via reliable transport (again,
                 // for a resent one: our ACK was lost; only an ID already
                 // received, so it cannot take a control packet's place)
-                if let Some(packet_id) = ctrl.message_packet_id {
-                    if self.state == ProtocolState::Initial
-                        || packet_id < self.reliable.next_expected()
-                    {
-                        let _ = self.reliable.receive(packet_id, Bytes::new())?;
-                    }
+                if let Some(packet_id) = ctrl.message_packet_id
+                    && (self.state == ProtocolState::Initial
+                        || packet_id < self.reliable.next_expected())
+                {
+                    let _ = self.reliable.receive(packet_id, Bytes::new())?;
                 }
                 if self.state != ProtocolState::Initial {
                     // A resent response: the session is already past it
@@ -485,10 +483,10 @@ impl ProtocolSession {
                 // A retry of the soft reset being handled (already received,
                 // so below the next expected ID): re-ACK it. Any other ID
                 // would take the place of the control packet due there.
-                if let Some(packet_id) = ctrl.message_packet_id {
-                    if packet_id < self.reliable.next_expected() {
-                        let _ = self.reliable.receive(packet_id, Bytes::new())?;
-                    }
+                if let Some(packet_id) = ctrl.message_packet_id
+                    && packet_id < self.reliable.next_expected()
+                {
+                    let _ = self.reliable.receive(packet_id, Bytes::new())?;
                 }
                 Ok(ProcessedPacket::None)
             }
@@ -561,11 +559,11 @@ impl ProtocolSession {
         };
 
         // Retire a replaced key once its window has passed
-        if let Some((old, since)) = self.lame_duck {
-            if since.elapsed() > LAME_DUCK_WINDOW {
-                self.data_channels[old.0 as usize] = None;
-                self.lame_duck = None;
-            }
+        if let Some((old, since)) = self.lame_duck
+            && since.elapsed() > LAME_DUCK_WINDOW
+        {
+            self.data_channels[old.0 as usize] = None;
+            self.lame_duck = None;
         }
         let key_id = packet.key_id.0 as usize;
         if let Some(channel) = &mut self.data_channels[key_id] {
@@ -847,10 +845,10 @@ impl ProtocolSession {
         let Some(key_id) = self.pending_data_key else {
             return;
         };
-        if let Some((older, _)) = self.lame_duck.take() {
-            if older != key_id {
-                self.data_channels[older.0 as usize] = None;
-            }
+        if let Some((older, _)) = self.lame_duck.take()
+            && older != key_id
+        {
+            self.data_channels[older.0 as usize] = None;
         }
         self.lame_duck = Some((self.data_key_id, Instant::now()));
         self.data_key_id = key_id;
@@ -994,55 +992,55 @@ impl ProtocolSession {
     }
 
     fn maybe_wrap_tls_auth(&mut self, data: Bytes) -> Bytes {
-        if self.use_tls_auth {
-            if let Some(key) = &self.tls_auth_key {
-                // OpenVPN tls-auth wire format:
-                // [opcode(1)] [session_id(8)] [HMAC(32)] [pid(4)] [time(4)] [rest...]
-                //
-                // Input `data` is a serialized packet: [opcode(1)] [session_id(8)] [rest...]
-                //
-                // HMAC is computed over (internal/swap format):
-                //   [pid(4)] [time(4)] [opcode(1)] [session_id(8)] [rest...]
-                // Which equals: pid_bytes + time_bytes + entire_input_data
-                //
-                // Wire output: data[0..9] + HMAC + pid_bytes + time_bytes + data[9..]
+        if self.use_tls_auth
+            && let Some(key) = &self.tls_auth_key
+        {
+            // OpenVPN tls-auth wire format:
+            // [opcode(1)] [session_id(8)] [HMAC(32)] [pid(4)] [time(4)] [rest...]
+            //
+            // Input `data` is a serialized packet: [opcode(1)] [session_id(8)] [rest...]
+            //
+            // HMAC is computed over (internal/swap format):
+            //   [pid(4)] [time(4)] [opcode(1)] [session_id(8)] [rest...]
+            // Which equals: pid_bytes + time_bytes + entire_input_data
+            //
+            // Wire output: data[0..9] + HMAC + pid_bytes + time_bytes + data[9..]
 
-                if data.len() < 9 {
-                    return data;
-                }
-
-                // Allocate outgoing packet ID
-                let packet_id = self.tls_auth_packet_id;
-                self.tls_auth_packet_id += 1;
-
-                // Current timestamp
-                let timestamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as u32;
-
-                let pid_bytes = packet_id.to_be_bytes();
-                let time_bytes = timestamp.to_be_bytes();
-
-                // Build HMAC input: pid + time + entire original packet
-                // (This matches OpenVPN's swap_hmac internal format)
-                let mut hmac_input = Vec::with_capacity(8 + data.len());
-                hmac_input.extend_from_slice(&pid_bytes);
-                hmac_input.extend_from_slice(&time_bytes);
-                hmac_input.extend_from_slice(&data); // opcode + session_id + rest
-
-                let hmac = key.authenticate(&hmac_input);
-
-                // Build wire format: [opcode+session_id] [HMAC] [pid] [time] [rest]
-                let mut output = Vec::with_capacity(data.len() + 32 + 8);
-                output.extend_from_slice(&data[0..9]); // opcode(1) + session_id(8)
-                output.extend_from_slice(&hmac); // HMAC(32)
-                output.extend_from_slice(&pid_bytes); // pid(4)
-                output.extend_from_slice(&time_bytes); // time(4)
-                output.extend_from_slice(&data[9..]); // rest (ack_stuff, msg_pid, payload)
-
-                return Bytes::from(output);
+            if data.len() < 9 {
+                return data;
             }
+
+            // Allocate outgoing packet ID
+            let packet_id = self.tls_auth_packet_id;
+            self.tls_auth_packet_id += 1;
+
+            // Current timestamp
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as u32;
+
+            let pid_bytes = packet_id.to_be_bytes();
+            let time_bytes = timestamp.to_be_bytes();
+
+            // Build HMAC input: pid + time + entire original packet
+            // (This matches OpenVPN's swap_hmac internal format)
+            let mut hmac_input = Vec::with_capacity(8 + data.len());
+            hmac_input.extend_from_slice(&pid_bytes);
+            hmac_input.extend_from_slice(&time_bytes);
+            hmac_input.extend_from_slice(&data); // opcode + session_id + rest
+
+            let hmac = key.authenticate(&hmac_input);
+
+            // Build wire format: [opcode+session_id] [HMAC] [pid] [time] [rest]
+            let mut output = Vec::with_capacity(data.len() + 32 + 8);
+            output.extend_from_slice(&data[0..9]); // opcode(1) + session_id(8)
+            output.extend_from_slice(&hmac); // HMAC(32)
+            output.extend_from_slice(&pid_bytes); // pid(4)
+            output.extend_from_slice(&time_bytes); // time(4)
+            output.extend_from_slice(&data[9..]); // rest (ack_stuff, msg_pid, payload)
+
+            return Bytes::from(output);
         }
         data
     }
