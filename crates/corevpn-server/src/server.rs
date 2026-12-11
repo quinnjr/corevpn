@@ -418,10 +418,10 @@ impl VpnServer {
     /// Return a removed connection's VPN address to the pool. Call for
     /// every connection taken out of (or replaced in) `connections`.
     fn release_connection(&self, conn: &Connection) {
-        if let Some(addr) = &conn.vpn_address {
-            if !conn.shares_predecessor_address {
-                self.address_pool.release(addr);
-            }
+        if let Some(addr) = &conn.vpn_address
+            && !conn.shares_predecessor_address
+        {
+            self.address_pool.release(addr);
         }
         // Lock order: `connections` (held by callers) before `pending_oauths`
         if let Some(state) = &conn.oauth_state {
@@ -1118,11 +1118,11 @@ async fn send_control_timers(server: &VpnServer, socket: &UdpSocket) {
                 .successor
                 .as_deref()
                 .and_then(|successor| finished_reason(addr, successor));
-            if let Some(reason) = reason {
-                if let Some(successor) = conn.successor.take() {
-                    server.release_connection(&successor);
-                    dropped.push((*successor, reason));
-                }
+            if let Some(reason) = reason
+                && let Some(successor) = conn.successor.take()
+            {
+                server.release_connection(&successor);
+                dropped.push((*successor, reason));
             }
         }
         let finished: Vec<_> = map
@@ -1189,11 +1189,11 @@ fn remove_connections_where(
     // successor that is itself selected
     let mut removed = Vec::new();
     for conn in map.values_mut() {
-        if conn.successor.as_deref().is_some_and(&selected) {
-            if let Some(successor) = conn.successor.take() {
-                server.release_connection(&successor);
-                removed.push(*successor);
-            }
+        if conn.successor.as_deref().is_some_and(&selected)
+            && let Some(successor) = conn.successor.take()
+        {
+            server.release_connection(&successor);
+            removed.push(*successor);
         }
     }
     let addrs: Vec<_> = map
@@ -1637,11 +1637,12 @@ async fn handle_hard_reset(
         if let Some(id) = session_id {
             let now = Instant::now();
             let mut recent = server.recent_hard_resets.lock();
-            if let Some(&(addr, at)) = recent.get(&id) {
-                if addr != peer_addr && now.duration_since(at) < HARD_RESET_MEMORY {
-                    debug!("Ignoring replayed hard reset from {}", peer_addr);
-                    return Ok(());
-                }
+            if let Some(&(addr, at)) = recent.get(&id)
+                && addr != peer_addr
+                && now.duration_since(at) < HARD_RESET_MEMORY
+            {
+                debug!("Ignoring replayed hard reset from {}", peer_addr);
+                return Ok(());
             }
             if recent.len() >= MAX_REMEMBERED_HARD_RESETS {
                 recent.retain(|_, (_, at)| now.duration_since(*at) < HARD_RESET_MEMORY);
@@ -1846,25 +1847,25 @@ async fn handle_control_packet(
     // cannot finish what it was doing: rather than leave it half set up
     // (keys or an address but no PUSH_REPLY) until its setup deadline, it is
     // closed, and the control timer removes it and releases its address
-    if let Err(e) = &result {
-        if matches!(
+    if let Err(e) = &result
+        && matches!(
             e.downcast_ref::<corevpn_protocol::ProtocolError>(),
             Some(corevpn_protocol::ProtocolError::ControlChannelFull(_))
-        ) {
-            let ack = {
-                let mut connections = server.connections.write();
-                connections.get_mut(&peer_addr).and_then(|c| {
-                    let conn = c.route(control_session_id(data).as_ref());
-                    if conn.closing.is_none() {
-                        conn.closing = Some((Instant::now(), DisconnectReason::ProtocolError));
-                    }
-                    // The ACKs this packet earned still go out
-                    conn.protocol.create_ack_packet()
-                })
-            };
-            if let Some(ack) = ack {
-                let _ = socket.send_to(&ack, peer_addr).await;
-            }
+        )
+    {
+        let ack = {
+            let mut connections = server.connections.write();
+            connections.get_mut(&peer_addr).and_then(|c| {
+                let conn = c.route(control_session_id(data).as_ref());
+                if conn.closing.is_none() {
+                    conn.closing = Some((Instant::now(), DisconnectReason::ProtocolError));
+                }
+                // The ACKs this packet earned still go out
+                conn.protocol.create_ack_packet()
+            })
+        };
+        if let Some(ack) = ack {
+            let _ = socket.send_to(&ack, peer_addr).await;
         }
     }
     result
@@ -2296,13 +2297,13 @@ async fn handle_control_packet_locked(
                                                 summary.join(", ")
                                             );
                                         }
-                                        if let Some(ref user) = client_km.username {
-                                            if conn.username.as_deref() != Some(user.as_str()) {
-                                                debug!(
-                                                    "Ignoring username {:?} claimed by {}; certificate identity is {:?}",
-                                                    user, peer_addr, conn.username
-                                                );
-                                            }
+                                        if let Some(ref user) = client_km.username
+                                            && conn.username.as_deref() != Some(user.as_str())
+                                        {
+                                            debug!(
+                                                "Ignoring username {:?} claimed by {}; certificate identity is {:?}",
+                                                user, peer_addr, conn.username
+                                            );
                                         }
 
                                         // Negotiate cipher via NCP (Negotiable Crypto Parameters)
@@ -2995,10 +2996,10 @@ async fn handle_control_packet_locked(
         pending_packets.extend(conn.protocol.take_queued_control_packets()?);
 
         // Collect ACKs
-        if conn.protocol.should_send_ack() {
-            if let Some(ack) = conn.protocol.create_ack_packet() {
-                pending_packets.push(ack);
-            }
+        if conn.protocol.should_send_ack()
+            && let Some(ack) = conn.protocol.create_ack_packet()
+        {
+            pending_packets.push(ack);
         }
 
         // Collect retransmits
@@ -3149,10 +3150,10 @@ async fn handle_data_packet(
     }
 
     // Write decrypted IP data to TUN device - no lock held
-    if let Some(ip_data) = tun_data {
-        if let Err(e) = tun_write_tx.try_send(ip_data) {
-            warn!("Failed to send to TUN (channel full or closed): {}", e);
-        }
+    if let Some(ip_data) = tun_data
+        && let Err(e) = tun_write_tx.try_send(ip_data)
+    {
+        warn!("Failed to send to TUN (channel full or closed): {}", e);
     }
 
     Ok(())

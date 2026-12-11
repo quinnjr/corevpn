@@ -688,13 +688,12 @@ fn forget_issue(key: &str, outcome: &tokio::sync::watch::Receiver<IssueOutcome>)
     let mut issues = ISSUES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(issues) = issues.as_mut() {
-        if issues
+    if let Some(issues) = issues.as_mut()
+        && issues
             .get(key)
             .is_some_and(|issue| issue.same_channel(outcome))
-        {
-            issues.remove(key);
-        }
+    {
+        issues.remove(key);
     }
 }
 
@@ -989,24 +988,23 @@ async fn issue_once_as(
         .and_then(|done| done.clone());
     // (its client revoked since: never told to use that config; the
     // checks below say so, or issue it again)
-    if let Some((StatusCode::OK, _, Some(issued))) = &answer {
-        if issued
+    if let Some((StatusCode::OK, _, Some(issued))) = &answer
+        && issued
             .shared
             .variant
             .load(std::sync::atomic::Ordering::SeqCst)
             != variant
-            && revoked_since(issued, false).await != Some(true)
-        {
-            return (
-                StatusCode::CONFLICT,
-                Html(templates::error_page_to(
-                    409,
-                    QUICK_OTHER_VARIANT,
-                    form_of(&key),
-                )),
-            )
-                .into_response();
-        }
+        && revoked_since(issued, false).await != Some(true)
+    {
+        return (
+            StatusCode::CONFLICT,
+            Html(templates::error_page_to(
+                409,
+                QUICK_OTHER_VARIANT,
+                form_of(&key),
+            )),
+        )
+            .into_response();
     }
     // (its client revoked since, e.g. while it issued, or from the CLI:
     // told spent. The list unreadable: the first answer served, as issued
@@ -1087,11 +1085,9 @@ async fn issue_once_as(
         }
         answer => answer,
     };
-    if again {
-        if let Some(work) = work.take() {
-            forget_issue(&key, &outcome);
-            return Box::pin(issue_once_as(key, variant, work, kept, spent_for, expires)).await;
-        }
+    if again && let Some(work) = work.take() {
+        forget_issue(&key, &outcome);
+        return Box::pin(issue_once_as(key, variant, work, kept, spent_for, expires)).await;
     }
     match answer {
         Some((status, page, _)) => {

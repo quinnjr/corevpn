@@ -198,12 +198,12 @@ impl Drop for Unturned<'_> {
             .unturned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(unturned) = unturned.as_mut() {
-            if let Some(count) = unturned.get_mut(&self.1) {
-                *count -= 1;
-                if *count == 0 {
-                    unturned.remove(&self.1);
-                }
+        if let Some(unturned) = unturned.as_mut()
+            && let Some(count) = unturned.get_mut(&self.1)
+        {
+            *count -= 1;
+            if *count == 0 {
+                unturned.remove(&self.1);
             }
         }
     }
@@ -449,10 +449,10 @@ impl Pacer {
                 .map(|(id, _)| id.clone())
         };
         // (its own oldest first: no client pushes another's out)
-        if offered.values().filter(|(_, of)| *of == client).count() >= MOST_OFFERED_EACH {
-            if let Some(oldest) = oldest_of(offered, Some(client)) {
-                offered.remove(&oldest);
-            }
+        if offered.values().filter(|(_, of)| *of == client).count() >= MOST_OFFERED_EACH
+            && let Some(oldest) = oldest_of(offered, Some(client))
+        {
+            offered.remove(&oldest);
         }
         while offered.len() >= MOST_SIGNED_IN {
             let Some(oldest) = oldest_of(offered, None) else {

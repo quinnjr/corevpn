@@ -362,13 +362,13 @@ impl AddressPool {
     pub fn allocate_specific(&self, addr: VpnAddress) -> Result<VpnAddress> {
         if let Some(v4) = addr.ipv4 {
             let mut allocated = self.allocated_v4.write();
-            if let Some(net) = &self.ipv4_net {
-                if !net.contains(&v4) {
-                    return Err(CoreError::InvalidAddress(format!(
-                        "{} not in pool {}",
-                        v4, net
-                    )));
-                }
+            if let Some(net) = &self.ipv4_net
+                && !net.contains(&v4)
+            {
+                return Err(CoreError::InvalidAddress(format!(
+                    "{} not in pool {}",
+                    v4, net
+                )));
             }
             if self.reserved_v4.contains(&v4) || allocated.contains(&v4) {
                 return Err(CoreError::InvalidAddress(format!(
@@ -381,13 +381,13 @@ impl AddressPool {
 
         if let Some(v6) = addr.ipv6 {
             let mut allocated = self.allocated_v6.write();
-            if let Some(net) = &self.ipv6_net {
-                if !net.contains(&v6) {
-                    return Err(CoreError::InvalidAddress(format!(
-                        "{} not in pool {}",
-                        v6, net
-                    )));
-                }
+            if let Some(net) = &self.ipv6_net
+                && !net.contains(&v6)
+            {
+                return Err(CoreError::InvalidAddress(format!(
+                    "{} not in pool {}",
+                    v6, net
+                )));
             }
             if self.reserved_v6.contains(&v6) || allocated.contains(&v6) {
                 return Err(CoreError::InvalidAddress(format!(

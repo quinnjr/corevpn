@@ -213,7 +213,7 @@ fn parse_static_key(pem_block: &str) -> Result<Vec<u8>> {
 
 /// Simple hex decoder
 fn hex_decode(hex: &str) -> Result<Vec<u8>> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         bail!("Hex string has odd length");
     }
 

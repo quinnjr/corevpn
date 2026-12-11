@@ -127,24 +127,22 @@ impl DatabaseConnectionLogger {
         let row = sqlx::query("SELECT MIN(timestamp) as ts FROM connection_events")
             .fetch_optional(&self.pool)
             .await?;
-        if let Some(row) = row {
-            if let Ok(ts) = row.try_get::<String, _>("ts") {
-                if let Ok(dt) = DateTime::parse_from_rfc3339(&ts) {
-                    *self.first_event.write() = Some(dt.with_timezone(&Utc));
-                }
-            }
+        if let Some(row) = row
+            && let Ok(ts) = row.try_get::<String, _>("ts")
+            && let Ok(dt) = DateTime::parse_from_rfc3339(&ts)
+        {
+            *self.first_event.write() = Some(dt.with_timezone(&Utc));
         }
 
         // Get last event
         let row = sqlx::query("SELECT MAX(timestamp) as ts FROM connection_events")
             .fetch_optional(&self.pool)
             .await?;
-        if let Some(row) = row {
-            if let Ok(ts) = row.try_get::<String, _>("ts") {
-                if let Ok(dt) = DateTime::parse_from_rfc3339(&ts) {
-                    *self.last_event.write() = Some(dt.with_timezone(&Utc));
-                }
-            }
+        if let Some(row) = row
+            && let Ok(ts) = row.try_get::<String, _>("ts")
+            && let Ok(dt) = DateTime::parse_from_rfc3339(&ts)
+        {
+            *self.last_event.write() = Some(dt.with_timezone(&Utc));
         }
 
         Ok(())
@@ -523,7 +521,12 @@ impl ConnectionLogger for DatabaseConnectionLogger {
         self.total_logged.fetch_add(1, Ordering::Relaxed);
 
         // Auto-purge occasionally
-        if self.auto_purge && self.total_logged.load(Ordering::Relaxed) % 1000 == 0 {
+        if self.auto_purge
+            && self
+                .total_logged
+                .load(Ordering::Relaxed)
+                .is_multiple_of(1000)
+        {
             self.purge_old_events().await?;
         }
 
