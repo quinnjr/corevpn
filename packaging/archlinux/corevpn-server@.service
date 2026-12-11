@@ -43,6 +43,8 @@ EnvironmentFile=-/etc/corevpn/%i/environment
 # the server: with it, a compromised server could sign in to the web UI and
 # have it issue the certificates its missing CA key cannot)
 UnsetEnvironment=COREVPN_ADMIN_PASSWORD
+# (nor the web UI's CSRF key secret, with which it could sign forms' tokens)
+UnsetEnvironment=COREVPN_WEB_CSRF_KEY
 
 # Runtime directory
 RuntimeDirectory=corevpn/%i

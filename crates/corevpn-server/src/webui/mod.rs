@@ -1,6 +1,8 @@
 //! CoreVPN Web UI
 //!
-//! A beautiful, modern HTML-only web interface with Tailwind CSS via CDN.
+//! A modern HTML web interface, styled with Tailwind CSS built into the
+//! stylesheet it serves itself (`webui/assets`): nothing is fetched from a
+//! CDN, and its Content-Security-Policy allows nothing from elsewhere.
 //!
 //! ## Authentication
 //!

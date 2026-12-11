@@ -208,7 +208,7 @@ impl CertificateAuthority {
         }
         self.issue(
             common_name,
-            email_san(email),
+            email_san(email)?,
             ExtendedKeyUsagePurpose::ClientAuth,
             validity_days,
             Some(generation_serial(generation)),
@@ -387,11 +387,18 @@ fn pem_der(pem_str: &str, what: &str) -> Result<rustls_pki_types::CertificateDer
     ))
 }
 
-fn email_san(email: Option<&str>) -> Vec<SanType> {
-    email
-        .and_then(|e| e.to_string().try_into().ok())
-        .map(|ia5| vec![SanType::Rfc822Name(ia5)])
-        .unwrap_or_default()
+/// The certificate's email entry for `email`: none without one, and an
+/// error for one an IA5String cannot hold (e.g. non-ASCII), never dropped
+fn email_san(email: Option<&str>) -> Result<Vec<SanType>> {
+    let Some(email) = email else {
+        return Ok(Vec::new());
+    };
+    let ia5 = email.to_string().try_into().map_err(|_| {
+        CryptoError::CertificateError(format!(
+            "Email {email:?} cannot be put in a certificate (ASCII only)"
+        ))
+    })?;
+    Ok(vec![SanType::Rfc822Name(ia5)])
 }
 
 /// Issued certificate with private key
@@ -414,6 +421,17 @@ impl Certificate {
             self.cert_pem.trim(),
             self.key_pem.trim()
         )
+    }
+
+    /// When the certificate stops being valid
+    pub fn not_after(&self) -> Result<SystemTime> {
+        let pem_data = pem::parse(self.cert_pem.as_str()).map_err(|e| {
+            CryptoError::InvalidPem(format!("Failed to parse certificate PEM: {}", e))
+        })?;
+        let cert = X509Certificate::from_der(pem_data.contents()).map_err(|e| {
+            CryptoError::CertificateError(format!("Failed to parse certificate: {}", e))
+        })?;
+        Ok(SystemTime::UNIX_EPOCH + cert.tbs_certificate.validity.not_after.to_unix_duration())
     }
 
     /// Validate that the certificate is not expired
@@ -524,7 +542,7 @@ impl CertificateRequest {
     /// Create a new CSR for a client
     pub fn new_client(common_name: &str, email: Option<&str>) -> Result<Self> {
         let key_pair = KeyPair::generate_for(ISSUANCE_ALGORITHM).map_err(cert_err)?;
-        let sans = email_san(email);
+        let sans = email_san(email)?;
 
         let mut params = CertificateParams::new(vec![])
             .map_err(|e| CryptoError::CertificateError(e.to_string()))?;
@@ -880,6 +898,16 @@ fn same_name(a: &x509_cert::name::Name, b: &x509_cert::name::Name) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_email_a_certificate_cannot_hold_is_refused_never_dropped() {
+        assert!(super::email_san(None).unwrap().is_empty());
+        assert_eq!(
+            super::email_san(Some("alice@example.com")).unwrap().len(),
+            1
+        );
+        assert!(super::email_san(Some("josé@example.com")).is_err());
+    }
     use super::*;
 
     #[test]

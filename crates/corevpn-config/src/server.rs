@@ -55,6 +55,12 @@ pub struct ServerSettings {
     /// Idle timeout in seconds before a connection is dropped (0 = no idle timeout)
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout_sec: u64,
+    /// A random value setup writes, unique to this install: with the public
+    /// host, the salt of the web UI's CSRF key where no
+    /// `COREVPN_WEB_CSRF_KEY` is set, so installs sharing a host name never
+    /// share one (none, e.g. a config written before it: the host alone)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_ui_salt: Option<String>,
 }
 
 fn default_idle_timeout() -> u64 {
@@ -1861,6 +1867,7 @@ impl ServerConfig {
                 max_clients: default_max_clients(),
                 data_dir: default_data_dir(),
                 idle_timeout_sec: default_idle_timeout(),
+                web_ui_salt: None,
             },
             network: NetworkSettings {
                 subnet: default_subnet(),

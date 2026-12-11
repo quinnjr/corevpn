@@ -1368,7 +1368,7 @@ fn ca_key_environment(server: &ServiceEnvironment) -> ServiceEnvironment {
 /// admin's shell (all in one subshell)
 const CLIENT_STEP: &str = "(umask 077; set -C; { [ ! -e user.ovpn ] || { echo 'user.ovpn exists: \
                            choose another name' >&2; false; }; } && cfg=\"$(sudo corevpn-server \
-                           client -u user@example.com --output /dev/stdout)\" && printf '%s\\n' \
+                           client --user user --output /dev/stdout)\" && printf '%s\\n' \
                            \"$cfg\" > user.ovpn)";
 
 /// Setup's client step where no init system runs (e.g. a container): on
@@ -1377,7 +1377,7 @@ const CLIENT_STEP: &str = "(umask 077; set -C; { [ ! -e user.ovpn ] || { echo 'u
 const CONTAINER_CLIENT_STEP: &str = "(umask 077; set -C; { [ ! -e user.ovpn ] || { echo \
                                      'user.ovpn exists: choose another name' >&2; false; }; } \
                                      && cfg=\"$(docker compose exec -T corevpn-web corevpn-server \
-                                     client -u user@example.com --output /dev/stdout)\" && \
+                                     client --user user --output /dev/stdout)\" && \
                                      printf '%s\\n' \"$cfg\" > user.ovpn)";
 
 /// [`CONTAINER_CLIENT_STEP`] for the ghost Compose file, whose only
@@ -1385,8 +1385,17 @@ const CONTAINER_CLIENT_STEP: &str = "(umask 077; set -C; { [ ! -e user.ovpn ] ||
 const GHOST_CLIENT_STEP: &str = "(umask 077; set -C; { [ ! -e user.ovpn ] || { echo \
                                  'user.ovpn exists: choose another name' >&2; false; }; } && \
                                  cfg=\"$(docker compose -f docker-compose.ghost.yaml run --rm -T \
-                                 corevpn-admin client -u user@example.com --output /dev/stdout)\" \
+                                 corevpn-admin client --user user --output /dev/stdout)\" \
                                  && printf '%s\\n' \"$cfg\" > user.ovpn)";
+
+/// A new install's config for `public_host`: the defaults, and this
+/// install's own random `web_ui_salt` (the web UI's CSRF key salt, with the
+/// host and CA certificate: see `webui::csrf::deployment_of`)
+fn install_config(public_host: &str) -> ServerConfig {
+    let mut config = ServerConfig::default_config(public_host);
+    config.server.web_ui_salt = Some(format!("{:032x}", rand::random::<u128>()));
+    config
+}
 
 /// Setup's client steps, and where they run if not here: here, unless
 /// setup runs in a container (`container`) with no init system (`init`):
@@ -1412,14 +1421,17 @@ fn client_steps(init: bool, container: bool) -> (Option<&'static str>, Vec<&'sta
 fn start_note(init: bool, container: bool) -> &'static str {
     if init {
         "First set COREVPN_ADMIN_PASSWORD in the environment file beside the config \
-         (/etc/corevpn/environment for the main one): the web UI refuses to start without it. \
+         (/etc/corevpn/environment for the main one): the web UI refuses to start without it; \
+         set COREVPN_WEB_CSRF_KEY there too, a random secret its form key is made from. \
          Then:"
     } else if !container {
         "Give the web UI COREVPN_ADMIN_PASSWORD in its environment: it refuses to start \
-         without it. Then:"
+         without it. Give it COREVPN_WEB_CSRF_KEY too, a random secret its form key is made \
+         from (optional: unset, the key comes from the password). Then:"
     } else {
         "On the Docker host, in deploy/: with docker-compose.yaml, first write \
-         COREVPN_ADMIN_PASSWORD to .env (the web UI refuses to start without it), then run the \
+         COREVPN_ADMIN_PASSWORD (and COREVPN_WEB_CSRF_KEY) to .env (the web UI refuses to start \
+         without the password), then run the \
          first line; with docker-compose.ghost.yaml (no web UI), the second (Helm: its notes):"
     }
 }
@@ -2038,7 +2050,7 @@ pub async fn run_interactive_setup(data_dir: &Path, kubernetes: bool) -> Result<
 
     // Build config, with the PKI locations decided above
     let config_path = config_dir.join("config.toml");
-    let mut config = ServerConfig::default_config(&public_host);
+    let mut config = install_config(&public_host);
     config.server.data_dir = data_dir.to_path_buf();
     config.security.revocation_list = locations.revocation_list;
     config.security.ca_key = locations.ca_key;
@@ -2482,6 +2494,23 @@ fn setup_okta_oauth(theme: &ColorfulTheme) -> Result<corevpn_config::server::OAu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_install_gets_its_own_web_ui_salt() {
+        let (one, other) = (
+            install_config("vpn.example.com"),
+            install_config("vpn.example.com"),
+        );
+        let salt = one.server.web_ui_salt.clone().unwrap();
+        assert_eq!(salt.len(), 32);
+        assert_ne!(one.server.web_ui_salt, other.server.web_ui_salt);
+        // (kept as the config is written and read again)
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        one.save(&path).unwrap();
+        let read = ServerConfig::load(&path).unwrap();
+        assert_eq!(read.server.web_ui_salt.as_deref(), Some(salt.as_str()));
+    }
+
     #[test]
     fn revoke_minds_the_data_directory_only_for_a_list_in_it() {
         let mut config = corevpn_config::ServerConfig::default_config("vpn.example.com");
@@ -3814,7 +3843,7 @@ mod tests {
         for (init, container) in [(true, false), (true, true), (false, false), (false, true)] {
             let note = start_note(init, container);
             assert!(
-                note.contains("COREVPN_ADMIN_PASSWORD"),
+                note.contains("COREVPN_ADMIN_PASSWORD") && note.contains("COREVPN_WEB_CSRF_KEY"),
                 "{init} {container}"
             );
         }

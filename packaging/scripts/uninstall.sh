@@ -75,7 +75,13 @@ if command -v rc-service &> /dev/null; then
             for level in /etc/runlevels/*/; do
                 if [[ -e "${level}${service##*/}" || -L "${level}${service##*/}" ]]; then
                     level="${level%/}"
-                    readd+=("rc-update add ${service##*/} ${level##*/}")
+                    # (a copy, which --purge removes, comes back only
+                    # once made again: said so)
+                    if [[ "${PURGE}" == "true" && "${service##*/}" == *.* ]]; then
+                        readd+=("rc-update add ${service##*/} ${level##*/}  # once the copy is made again")
+                    else
+                        readd+=("rc-update add ${service##*/} ${level##*/}")
+                    fi
                 fi
             done
             # (from every runlevel, e.g. boot too, not only the current one)
@@ -128,17 +134,16 @@ if [[ "${PURGE}" == "true" ]]; then
     rm -rf /var/log/corevpn /var/log/corevpn-web /run/corevpn-web
     rm -rf /etc/corevpn
 
-    # Remove user and group
-    for user in corevpn-web corevpn; do
-        if getent passwd "${user}" >/dev/null; then
-            userdel "${user}" 2>/dev/null || true
-        fi
-    done
-    if getent group corevpn >/dev/null; then
-        groupdel corevpn 2>/dev/null || true
-    fi
-
-    echo "All data purged."
+    # The users and group are kept: a CA key moved elsewhere (e.g. by
+    # COREVPN_CA_KEY or security.ca_key) outlives the directories removed
+    # above, and an id freed while it is theirs could go to another
+    # package's user, which would then own it
+    echo "All data in the default places purged."
+    echo ""
+    echo "The corevpn and corevpn-web users and the corevpn group are kept."
+    echo "Remove anything else of theirs first (e.g. a CA key kept outside"
+    echo "/var/lib/corevpn-ca), then:"
+    echo "  userdel corevpn-web; userdel corevpn; groupdel corevpn"
 else
     echo ""
     echo "Data directories preserved:"
@@ -150,14 +155,15 @@ else
     echo "  /etc/conf.d/corevpn-* (OpenRC settings), where there"
     echo ""
     echo "To completely remove, run: $0 --purge"
-    if [[ ${#readd[@]} -gt 0 ]]; then
-        echo ""
-        echo "OpenRC services taken out of their runlevels; after reinstalling,"
-        echo "add them back (servers first):"
-        for ((i = ${#readd[@]} - 1; i >= 0; i--)); do
-            echo "  ${readd[i]}"
-        done
-    fi
+fi
+# (with --purge too: a reinstall otherwise starts nothing at boot)
+if [[ ${#readd[@]} -gt 0 ]]; then
+    echo ""
+    echo "OpenRC services taken out of their runlevels; after reinstalling,"
+    echo "add them back (servers first):"
+    for ((i = ${#readd[@]} - 1; i >= 0; i--)); do
+        echo "  ${readd[i]}"
+    done
 fi
 
 echo ""

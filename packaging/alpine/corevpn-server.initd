@@ -290,6 +290,9 @@ start_pre() {
     # unset it: with it, a compromised server could sign in to the web UI
     # and have it issue the certificates its missing CA key cannot)
     unset COREVPN_ADMIN_PASSWORD
+    # (nor the web UI's CSRF key secret, with which it could sign forms'
+    # tokens)
+    unset COREVPN_WEB_CSRF_KEY
     # The CA key's and revocation list's places, as systemd's units take
     # them: from the environment file beside the config this service runs
     # (/etc/corevpn/environment for the main one, an instance's own for

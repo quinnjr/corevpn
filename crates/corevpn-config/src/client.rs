@@ -251,7 +251,13 @@ impl ClientConfig {
             lines.push("</tls-auth>".to_string());
         }
 
-        lines.join("\n")
+        // (made at its final size; each line, the key's too, wiped once
+        // joined)
+        let ovpn = lines.join("\n");
+        for line in &mut lines {
+            zeroize::Zeroize::zeroize(line);
+        }
+        ovpn
     }
 
     /// Generate a minimal .ovpn for mobile devices
@@ -370,23 +376,45 @@ impl ClientConfigBuilder {
     }
 
     /// Build the configuration
-    pub fn build(self) -> ClientConfig {
+    pub fn build(mut self) -> ClientConfig {
+        use std::mem::take;
         ClientConfig {
-            name: self.name,
-            remote_host: self.remote_host,
+            name: take(&mut self.name),
+            remote_host: take(&mut self.remote_host),
             remote_port: self.remote_port,
-            protocol: self.protocol,
-            ca_cert: self.ca_cert,
-            client_cert: self.client_cert,
-            client_key: self.client_key,
-            tls_auth_key: self.tls_auth_key,
-            tls_crypt_key: self.tls_crypt_key,
-            cipher: self.cipher,
-            auth: self.auth,
+            protocol: take(&mut self.protocol),
+            ca_cert: take(&mut self.ca_cert),
+            client_cert: take(&mut self.client_cert),
+            client_key: take(&mut self.client_key),
+            tls_auth_key: self.tls_auth_key.take(),
+            tls_crypt_key: self.tls_crypt_key.take(),
+            cipher: take(&mut self.cipher),
+            auth: take(&mut self.auth),
             key_direction: self.key_direction,
             reneg_sec: self.reneg_sec,
-            extra_options: self.extra_options,
+            extra_options: take(&mut self.extra_options),
         }
+    }
+}
+
+/// (the private key and the tls-auth or tls-crypt key wiped once dropped)
+impl Drop for ClientConfigBuilder {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.client_key.zeroize();
+        self.tls_auth_key.zeroize();
+        self.tls_crypt_key.zeroize();
+    }
+}
+
+/// (the private key and the tls-auth or tls-crypt key wiped once dropped,
+/// a clone's too)
+impl Drop for ClientConfig {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.client_key.zeroize();
+        self.tls_auth_key.zeroize();
+        self.tls_crypt_key.zeroize();
     }
 }
 

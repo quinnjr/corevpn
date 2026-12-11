@@ -58,7 +58,7 @@ Get password:
    holds the client's private key, is saved private, never over a file:
    (umask 077; set -C; { [ ! -e user.ovpn ] || { echo 'user.ovpn exists: choose another name' >&2; false; }; } \
      && cfg="$(kubectl exec deploy/{{ include "corevpn.fullname" . }}-web -n {{ .Release.Namespace }} -- \
-       corevpn-server client --user user@example.com --output /dev/stdout)" \
+       corevpn-server client --user user --email user@example.com --output /dev/stdout)" \
      && printf '%s\n' "$cfg" > user.ovpn)
 {{- else }}
 
@@ -83,14 +83,14 @@ private key, is saved private, never over a file:
      && cfg="$(docker run --rm -v /tmp/pki:/tmp/pki -v /tmp/pki-etc:/etc/corevpn \
        -e COREVPN_CA_KEY=/tmp/pki/ca.key -e COREVPN_REVOCATION_LIST=/tmp/pki/revoked-clients.json \
        {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }} \
-       client --user user@example.com --output /dev/stdout)" \
+       client --user user --email user@example.com --output /dev/stdout)" \
      && printf '%s\n' "$cfg" > user.ovpn)
 {{- else }}
    (umask 077; set -C; { [ ! -e user.ovpn ] || { echo 'user.ovpn exists: choose another name' >&2; false; }; } \
      && cfg="$(docker run --rm -v /tmp/pki:/tmp/pki -v /tmp/pki-etc:/etc/corevpn \
        -e COREVPN_CA_KEY=/tmp/pki/ca.key \
        {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }} \
-       client --user user@example.com --output /dev/stdout)" \
+       client --user user --email user@example.com --output /dev/stdout)" \
      && printf '%s\n' "$cfg" > user.ovpn)
 {{- end }}
 {{- end }}
@@ -133,14 +133,14 @@ which has no CA key).
 
 Revoke a client from the web UI (Clients page) or the web pod (it has the writable list):
    kubectl exec -it deploy/{{ include "corevpn.fullname" . }}-web -n {{ .Release.Namespace }} -- \
-     corevpn-server revoke --user user@example.com
+     corevpn-server revoke --user user
 {{- else }}
 
 Revoke a client from a one-off pod with the list's claim mounted read-write
 (the server pods mount it read-only):
    kubectl run corevpn-revoke -n {{ .Release.Namespace }} --rm -it --restart=Never \
      --image={{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }} \
-     --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":1000,"runAsGroup":1000,"fsGroup":1000},"volumes":[{"name":"config","configMap":{"name":"{{ include "corevpn.fullname" . }}-config"}},{"name":"revocation","persistentVolumeClaim":{"claimName":"{{ include "corevpn.revocationClaimName" . }}"}}],"containers":[{"name":"corevpn-revoke","image":"{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}","args":["revoke","--user","user@example.com"],"volumeMounts":[{"name":"config","mountPath":"/etc/corevpn"},{"name":"revocation","mountPath":"/var/lib/corevpn-revocation"}]}]}}'
+     --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":1000,"runAsGroup":1000,"fsGroup":1000},"volumes":[{"name":"config","configMap":{"name":"{{ include "corevpn.fullname" . }}-config"}},{"name":"revocation","persistentVolumeClaim":{"claimName":"{{ include "corevpn.revocationClaimName" . }}"}}],"containers":[{"name":"corevpn-revoke","image":"{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}","args":["revoke","--user","user"],"volumeMounts":[{"name":"config","mountPath":"/etc/corevpn"},{"name":"revocation","mountPath":"/var/lib/corevpn-revocation"}]}]}}'
 {{- end }}
 Servers drop the client's sessions within a few seconds.
 {{- else }}
@@ -148,6 +148,41 @@ Servers drop the client's sessions within a few seconds.
 ⚠️  Client revocation is disabled: the PKI volume is read-only, so revoking a
    client fails. Set revocation.persistence.enabled=true (ReadWriteMany
    storage if web and server pods can run on different nodes).
+{{- end }}
+
+{{- if and .Values.web.enabled .Values.ingress.enabled (not .Values.web.trustedProxies) }}
+
+ℹ️  The web UI sees every sign-in through the ingress as from its controller:
+   past ten failed sign-ins a minute, all clients not yet signed in are
+   slowed together. Set web.trustedProxies to the ingress controller's own
+   pod addresses (never the whole pod network: any address trusted can name
+   any client) so only the failing client is: fixed ones (e.g. hostNetwork
+   on nodes of its own), as pod addresses change and are reused.
+{{- end }}
+
+{{- if and .Values.web.enabled .Values.ingress.enabled (gt (int .Values.web.replicaCount) 1) (not (has (.Values.ingress.className | default "") (list "nginx" "traefik"))) }}
+
+⚠️  {{ .Values.web.replicaCount }} web pods behind ingress class "{{ .Values.ingress.className | default "(the cluster's default)" }}":
+   set that controller's session affinity (a sticky cookie) in
+   ingress.annotations, so a New Client form posted again (e.g. its result
+   page refreshed) reaches the pod that issued it, never another that
+   issues a second certificate, and a browser is never given a new session
+   (its open forms expired) by each pod it reaches.
+{{- end }}
+{{- if and .Values.web.enabled (gt (int .Values.web.replicaCount) 1) }}
+
+ℹ️  {{ .Values.web.replicaCount }} web pods: sign-in pacing is per pod, so {{ mul 11 (int .Values.web.replicaCount) }} failed sign-ins a
+   minute from one client go through unslowed, not 11.
+{{- end }}
+
+{{- if and .Values.web.enabled .Values.ingress.enabled (gt (int .Values.web.replicaCount) 1) (eq (.Values.ingress.className | default "") "nginx") }}
+
+ℹ️  {{ .Values.web.replicaCount }} web pods behind ingress class "nginx": the ingress carries the
+   community ingress-nginx controller's (kubernetes/ingress-nginx) cookie
+   affinity annotations. If that class is served by another controller,
+   e.g. F5's NGINX Ingress Controller, which ignores them, set its own
+   session affinity in ingress.annotations, so a New Client form posted
+   again reaches the pod that issued it.
 {{- end }}
 
 === Documentation ===

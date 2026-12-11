@@ -48,8 +48,24 @@ metadata:
   labels:
     {{- include "corevpn.labels" . | nindent 4 }}
     app.kubernetes.io/component: web
+  {{- /* (more than one web pod behind Traefik, which routes to pods: its
+       sticky cookie, as ingress-nginx's on the ingress) */}}
+  {{- if and .Values.ingress.enabled (gt (int .Values.web.replicaCount) 1) (eq (.Values.ingress.className | default "") "traefik") }}
+  annotations:
+    traefik.ingress.kubernetes.io/service.sticky.cookie: "true"
+    traefik.ingress.kubernetes.io/service.sticky.cookie.name: corevpn-web-pod
+  {{- end }}
 spec:
   type: ClusterIP
+  {{- /* (each client to one web UI pod: a New Client form posted again,
+       e.g. a refreshed result page, reaches the pod that issued it, which
+       gives the same config, never a second certificate. Not behind an
+       ingress, where the Service sees the ingress's few addresses, never
+       each browser's, and would pin all to one pod: the ingress's own
+       cookie affinity does it there) */}}
+  {{- if not .Values.ingress.enabled }}
+  sessionAffinity: ClientIP
+  {{- end }}
   ports:
     - name: http
       port: 80

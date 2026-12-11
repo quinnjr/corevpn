@@ -64,9 +64,14 @@ enum Commands {
         #[arg(short, long, default_value = "/etc/corevpn/config.toml")]
         config: PathBuf,
 
-        /// Username/email for the client
+        /// Client name: the certificate's Common Name, which `revoke --user`
+        /// names
         #[arg(short, long)]
         user: String,
+
+        /// Email to put in the certificate (none by default)
+        #[arg(long)]
+        email: Option<String>,
 
         /// Output file (default: `<user>.ovpn`)
         #[arg(short, long)]
@@ -130,9 +135,26 @@ enum Commands {
         /// When the session cookie is Secure: auto (when a TLS proxy in
         /// front says the request came over HTTPS), always, or never (e.g.
         /// behind a proxy that passes on a client's own X-Forwarded-Proto).
+        /// auto reads the header's first value, the outermost proxy's: it
+        /// must set it itself (nginx: `proxy_set_header X-Forwarded-Proto
+        /// $scheme;`), never append to one the client sent
+        /// (Forwarded's proto is read only where no X-Forwarded-Proto is sent).
         /// Default: COREVPN_WEB_SECURE_COOKIE, else auto
         #[arg(long, value_enum, ignore_case = true)]
         secure_cookie: Option<webui::csrf::SecureCookie>,
+
+        /// A proxy (address or CIDR) trusted to name a request's client in
+        /// X-Forwarded-For, for sign-in pacing, which counts each client's
+        /// failures on its own (e.g. the ingress controller's own pods;
+        /// never a whole network others share: any address trusted can
+        /// name any client). It must add the client to X-Forwarded-For
+        /// itself (nginx: `$proxy_add_x_forwarded_for`), never only pass
+        /// on the client's own; a Forwarded header is not read.
+        /// Repeat or separate with commas. Default:
+        /// COREVPN_WEB_TRUSTED_PROXIES, else none (each connection's own
+        /// address)
+        #[arg(long = "trusted-proxy", value_delimiter = ',')]
+        trusted_proxies: Vec<String>,
     },
 }
 
@@ -182,8 +204,10 @@ async fn main() -> Result<()> {
         Commands::Client {
             config,
             user,
+            email,
             output,
         } => {
+            let email = cli_email(email)?;
             let mut server_config = ServerConfig::load(&config)
                 .with_context(|| format!("Failed to load config from {:?}", config))?;
             setup::check_data_dir_is_clear(&server_config)?;
@@ -195,7 +219,7 @@ async fn main() -> Result<()> {
             )?;
 
             setup_cli_logging();
-            generate_client_config(&server_config, &user, output.as_deref())?;
+            generate_client_config(&server_config, &user, email.as_deref(), output.as_deref())?;
         }
         Commands::Revoke { config, user } => {
             let mut server_config = ServerConfig::load(&config)
@@ -280,25 +304,20 @@ async fn main() -> Result<()> {
             config,
             listen,
             secure_cookie,
+            trusted_proxies,
         } => {
             webui::csrf::set_secure_cookie(secure_cookie_mode(
                 secure_cookie,
-                std::env::var("COREVPN_WEB_SECURE_COOKIE").ok(),
+                std::env::var("COREVPN_WEB_SECURE_COOKIE"),
+            )?);
+            webui::auth::set_trusted_proxies(trusted_proxy_list(
+                &trusted_proxies,
+                std::env::var("COREVPN_WEB_TRUSTED_PROXIES"),
             )?);
             let server_config = ServerConfig::load(&config)
                 .with_context(|| format!("Failed to load config from {:?}", config))?;
 
             setup_logging(&server_config);
-            // (the CA certificate, every replica's alike, salts the CSRF
-            // token key; none readable: the web UI says so as it starts)
-            webui::csrf::prepare_token_key(
-                corevpn_config::generator::read_regular_file(
-                    &server_config.ca_cert_path(),
-                    1024 * 1024,
-                )
-                .unwrap_or_default()
-                .as_bytes(),
-            );
             run_web_ui(server_config, listen).await?;
         }
     }
@@ -429,9 +448,48 @@ fn setup_logging(config: &ServerConfig) {
     }
 }
 
+/// The CA certificate at `ca_path`, to salt the web UI's form key with (see
+/// `webui::csrf::deployment_of`): not read with `secret_set`
+/// (COREVPN_WEB_CSRF_KEY makes the key, no salt used); unreadable, none,
+/// saying that this replica's forms then match only replicas that could
+/// not read it either
+fn ca_cert_for_salt(ca_path: &std::path::Path, secret_set: bool) -> Option<String> {
+    if secret_set {
+        return None;
+    }
+    match corevpn_config::generator::read_regular_file(ca_path, 1 << 20) {
+        Ok(ca_cert) => Some(ca_cert),
+        Err(e) => {
+            warn!(
+                "Cannot read the CA certificate {} ({e}): the web UI's form key is salted \
+                 without it until it restarts with one, so other replicas, which read it, \
+                 refuse this one's forms (set {} to a random secret, the same on every \
+                 replica, to need no CA here)",
+                ca_path.display(),
+                webui::csrf::TOKEN_SECRET_ENV
+            );
+            None
+        }
+    }
+}
+
+/// `client --email`, checked as the web UI's New Client form checks one
+/// (empty: none)
+fn cli_email(email: Option<String>) -> Result<Option<String>> {
+    match email.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(email) if webui::routes::valid_email(email) => Ok(Some(email.to_string())),
+        Some(email) => anyhow::bail!(
+            "Invalid --email {email:?}: an address such as alice@example.com, ASCII \
+             only, at most 64 characters before the @ and 254 in all"
+        ),
+    }
+}
+
 fn generate_client_config(
     config: &ServerConfig,
     username: &str,
+    email: Option<&str>,
     output: Option<&std::path::Path>,
 ) -> Result<()> {
     use corevpn_config::generator::ConfigGenerator;
@@ -470,7 +528,7 @@ fn generate_client_config(
     // Generate config
     let generator = ConfigGenerator::new(config.clone(), ca, ta_key);
     let generated = generator
-        .generate_client_config(username, Some(username))
+        .generate_client_config(username, email)
         .context("Failed to generate client config")?;
 
     // Write output
@@ -549,6 +607,35 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
             webui::ADMIN_PASSWORD_ENV
         );
     }
+    // (the CSRF token key: from COREVPN_WEB_CSRF_KEY where set, else from
+    // the password now known good, salted by the deployment every
+    // replica's config names alike, its host and web_ui_salt, and its CA
+    // certificate: see csrf::TOKEN_KEY and csrf::deployment_of)
+    if let Some(problem) = webui::csrf::token_secret_problem() {
+        error!("{problem}");
+        anyhow::bail!("{problem}");
+    }
+    if !webui::csrf::token_secret_set() {
+        tracing::warn!(
+            "{} is not set: the web UI's form key comes from the admin password, so a \
+             captured page and its cookie (e.g. in a proxy's log) can test guesses at it. \
+             Set it to a random secret, e.g. from `openssl rand -base64 32`, the same on \
+             every web UI replica",
+            webui::csrf::TOKEN_SECRET_ENV
+        );
+    }
+    // (Argon2id's moment of work, and the CA certificate's read, off the
+    // async runtime: a regular file only, of at most 1 MiB, as issuing
+    // reads it, never a FIFO or a device that could hang the start)
+    let salted = config.clone();
+    let secret_set = webui::csrf::token_secret_set();
+    tokio::task::spawn_blocking(move || {
+        let ca_cert = ca_cert_for_salt(&salted.ca_cert_path(), secret_set);
+        let deployment = webui::csrf::deployment_of(&salted, ca_cert.as_deref().map(str::as_bytes));
+        webui::csrf::prepare_token_key(&deployment);
+    })
+    .await
+    .context("Deriving the CSRF token key")?;
 
     // Issuing needs the CA key: say at once if this user cannot read it
     // (e.g. a key an upgrade could not move to where the web UI's user
@@ -639,7 +726,12 @@ async fn run_web_ui(config: ServerConfig, listen: SocketAddr) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
     info!("Web UI listening on {}", listen);
 
-    axum::serve(listener, app).await?;
+    // (each connection's address, which sign-in pacing counts by)
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }
@@ -1101,17 +1193,73 @@ fn revoke_failure(e: corevpn_config::ConfigError, path: &Path, user: &str) -> an
     }
 }
 
+/// The proxies trusted to name a request's client: `flags` if any, else
+/// `env` (COREVPN_WEB_TRUSTED_PROXIES), each an address or a CIDR,
+/// separated by commas or spaces
+fn trusted_proxy_list(
+    flags: &[String],
+    env: Result<String, std::env::VarError>,
+) -> Result<Vec<ipnet::IpNet>> {
+    let env = match env {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("COREVPN_WEB_TRUSTED_PROXIES is not valid UTF-8")
+        }
+    };
+    let listed: Vec<&str> = if flags.is_empty() {
+        env.split([',', ' ', '\t', '\n']).collect()
+    } else {
+        flags.iter().map(String::as_str).collect()
+    };
+    listed
+        .into_iter()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            p.parse::<ipnet::IpNet>()
+                .or_else(|_| p.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+                .map(ipv4_as_such)
+                .map_err(|_| {
+                    anyhow::anyhow!("Trusted proxy {p:?} is neither an address nor a CIDR")
+                })
+        })
+        .collect()
+}
+
+/// `net` as IPv4 if it is IPv4-mapped IPv6 (`::ffff:a.b.c.d/96+n`, as a
+/// dual-stack listener logs an IPv4 peer): the web UI compares IPv4 peers
+/// as such
+fn ipv4_as_such(net: ipnet::IpNet) -> ipnet::IpNet {
+    match net {
+        ipnet::IpNet::V6(v6) if v6.prefix_len() >= 96 => v6
+            .addr()
+            .to_ipv4_mapped()
+            .and_then(|v4| ipnet::Ipv4Net::new(v4, v6.prefix_len() - 96).ok())
+            .map_or(net, ipnet::IpNet::V4),
+        other => other,
+    }
+}
+
 /// The web UI's session cookie mode: `flag` if given, else `env`
 /// (COREVPN_WEB_SECURE_COOKIE, in any case; empty, as an environment file
 /// may leave it, or unset: auto)
 fn secure_cookie_mode(
     flag: Option<webui::csrf::SecureCookie>,
-    env: Option<String>,
+    env: Result<String, std::env::VarError>,
 ) -> Result<webui::csrf::SecureCookie> {
     use clap::ValueEnum as _;
     if let Some(mode) = flag {
         return Ok(mode);
     }
+    // (one not UTF-8 refused, never quietly taken as unset: auto)
+    let env = match env {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("COREVPN_WEB_SECURE_COOKIE is not valid UTF-8: auto, always or never")
+        }
+    };
     match env.as_deref().map(str::trim) {
         None | Some("") => Ok(webui::csrf::SecureCookie::Auto),
         Some(value) => webui::csrf::SecureCookie::from_str(value, true).map_err(|_| {
@@ -1148,9 +1296,69 @@ fn stale_lock_status(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn trusted_proxies_come_from_the_flag_then_the_environment() {
+        let net = |s: &str| s.parse::<ipnet::IpNet>().unwrap();
+        assert_eq!(
+            super::trusted_proxy_list(&["10.0.0.0/8".into()], Ok("192.0.2.1".into())).unwrap(),
+            [net("10.0.0.0/8")]
+        );
+        assert_eq!(
+            super::trusted_proxy_list(&[], Ok(" 192.0.2.1, fd00::/8 ".into())).unwrap(),
+            [net("192.0.2.1/32"), net("fd00::/8")]
+        );
+        assert!(
+            super::trusted_proxy_list(&[], Err(std::env::VarError::NotPresent))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(super::trusted_proxy_list(&["proxy.local".into()], Ok(String::new())).is_err());
+        // (IPv4-mapped, as a dual-stack listener logs one: taken as IPv4)
+        assert_eq!(
+            super::trusted_proxy_list(
+                &["::ffff:127.0.0.1".into(), "::ffff:10.0.0.0/104".into()],
+                Ok(String::new())
+            )
+            .unwrap(),
+            [net("127.0.0.1/32"), net("10.0.0.0/8")]
+        );
+    }
+
+    #[test]
+    fn the_ca_is_read_for_the_salt_only_without_a_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.crt");
+        std::fs::write(&ca, "certificate").unwrap();
+        assert_eq!(
+            super::ca_cert_for_salt(&ca, false).as_deref(),
+            Some("certificate")
+        );
+        // (the secret set: no salt used, nothing read)
+        assert_eq!(super::ca_cert_for_salt(&ca, true), None);
+        assert_eq!(
+            super::ca_cert_for_salt(&dir.path().join("none"), false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cli_email_is_checked_as_the_web_ui_checks_one() {
+        assert_eq!(super::cli_email(None).unwrap(), None);
+        assert_eq!(super::cli_email(Some(" ".into())).unwrap(), None);
+        assert_eq!(
+            super::cli_email(Some("alice@example.com".into()))
+                .unwrap()
+                .as_deref(),
+            Some("alice@example.com")
+        );
+        assert!(super::cli_email(Some("josé@example.com".into())).is_err());
+    }
+
+    #[test]
     fn the_cookie_mode_comes_from_the_flag_then_the_environment() {
         use super::webui::csrf::SecureCookie;
-        let mode = super::secure_cookie_mode;
+        let mode = |flag, env: Option<String>| {
+            super::secure_cookie_mode(flag, env.ok_or(std::env::VarError::NotPresent))
+        };
         assert_eq!(
             mode(Some(SecureCookie::Never), Some("always".into())).unwrap(),
             SecureCookie::Never
@@ -1166,6 +1374,15 @@ mod tests {
         assert_eq!(mode(None, Some(String::new())).unwrap(), SecureCookie::Auto);
         assert_eq!(mode(None, None).unwrap(), SecureCookie::Auto);
         assert!(mode(None, Some("bogus".into())).is_err());
+        assert!(
+            super::secure_cookie_mode(
+                None,
+                Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
+                    "x"
+                )))
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -76,8 +76,78 @@ Create the name of the service account to use
 {{- end }}
 
 {{/*
+A PKI value as a Secret's data holds it: base64 as given; the file's own text
+(e.g. given with --set-file) encoded: PEM or a ta.key's armor (a "-----BEGIN"
+or "-----END" line), a ta.key's "#" comments (a character base64, even
+base64url's "-" and "_", never has), or one in bare hex (hex digits and blanks
+alone, which base64 of a key never is)
+*/}}
+{{- define "corevpn.pkiData" -}}
+{{- if or (regexMatch "#|-----(BEGIN|END) " .) (regexMatch "^[0-9a-fA-F\\s]+$" .) }}
+{{- b64enc . }}
+{{- else }}
+{{- /* (base64 wrapped over lines, e.g. `base64` without -w0, unwrapped;
+     base64url, e.g. `basenc --base64url`, made standard base64 and padded:
+     the only kind a Secret's data takes) */}}
+{{- $b64 := regexReplaceAll "\\s" . "" | replace "-" "+" | replace "_" "/" }}
+{{- $b64 }}{{ repeat (mod (sub 4 (mod (len $b64) 4)) 4 | int) "=" }}
+{{- end }}
+{{- end }}
+
+{{/*
+Refuses an existing Secret whose csrf-key, where the cluster can be read, is
+too short for the web UI (which would refuse to start, every pod in a crash
+loop), or secrets.csrfKey set beside it, which would not be used
+*/}}
+{{- define "corevpn.checkExistingSecret" -}}
+{{- if .Values.secrets.existingSecret }}
+{{- if .Values.secrets.csrfKey }}
+{{- fail "secrets.csrfKey is not used with secrets.existingSecret: put it in that Secret, under csrf-key" }}
+{{- end }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace .Values.secrets.existingSecret }}
+{{- $stored := dig "data" "csrf-key" "" $existing }}
+{{- if $stored }}
+{{- $storedPassword := dig "data" (include "corevpn.adminPasswordKey" .) "" $existing }}
+{{- $problem := include "corevpn.csrfKeyProblem" (dict "key" (b64dec $stored) "password" (b64dec $storedPassword)) }}
+{{- if $problem }}
+{{- fail (printf "Secret %s's csrf-key %s: the web UI would refuse to start" .Values.secrets.existingSecret $problem) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+What the web UI would refuse in a CSRF key secret (see csrf::secret_problem),
+as text, or nothing: from a dict of "key" and "password" (the admin password,
+where the chart knows it)
+*/}}
+{{- define "corevpn.csrfKeyProblem" -}}
+{{- $key := .key }}
+{{- $notUtf8 := false }}
+{{- /* (bytes not UTF-8: split into UTF-8 sequences, each such byte comes
+     alone, at 0x80 or above, as no character does) */}}
+{{- range splitList "" $key }}
+{{- if and (eq (len .) 1) (ge . "\x80") }}
+{{- $notUtf8 = true }}
+{{- end }}
+{{- end }}
+{{- if lt (len $key) 32 }}
+{{- print "is shorter than 32 bytes" }}
+{{- else if $notUtf8 }}
+{{- print "is not valid UTF-8 text" }}
+{{- else if not (trim $key) }}
+{{- print "is blank" }}
+{{- else if and .password (eq $key .password) }}
+{{- print "is the admin password" }}
+{{- else if lt (len (uniq (splitList "" $key))) 8 }}
+{{- print "holds under 8 different characters" }}
+{{- end }}
+{{- end }}
+
+{{/*
 Create the name of the secret for admin credentials
 */}}
+
 {{- define "corevpn.secretName" -}}
 {{- if .Values.secrets.existingSecret }}
 {{- .Values.secrets.existingSecret }}
@@ -105,6 +175,18 @@ Name of the revoked-clients PersistentVolumeClaim
 {{- end }}
 
 {{/*
+This release's own web UI salt (see web_ui_salt): with the public host, the
+salt of the CSRF token key where no csrf-key is set (e.g. an existingSecret
+without one), so releases sharing a host and password never share a key.
+server.webUiSalt, else one made from the release's namespace and name: the same
+on every render, never random, so a render without a cluster (helm template,
+--dry-run, Argo CD) never changes the config, nor rolls the pods.
+*/}}
+{{- define "corevpn.webUiSalt" -}}
+{{- .Values.server.webUiSalt | default (printf "corevpn-web-ui\x00%s\x00%s" .Release.Namespace .Release.Name | sha256sum | trunc 32) }}
+{{- end }}
+
+{{/*
 Generate config.toml content
 */}}
 {{- define "corevpn.configToml" -}}
@@ -114,6 +196,7 @@ listen_addr = "0.0.0.0:{{ .Values.server.port }}"
 tcp_listen_addr = "0.0.0.0:{{ .Values.server.tcpPort }}"
 {{- end }}
 public_host = {{ .Values.server.publicHost | quote }}
+web_ui_salt = {{ include "corevpn.webUiSalt" . | quote }}
 protocol = "udp"
 max_clients = {{ .Values.server.maxClients }}
 data_dir = "/var/lib/corevpn"
@@ -206,6 +289,35 @@ the web pod's checksum of it always agree.
 {{- $_ := set .Values "_corevpnAdminPassword" $password }}
 {{- end }}
 {{- index .Values "_corevpnAdminPassword" }}
+{{- end }}
+
+{{/*
+The random secret the web UI replicas derive their CSRF token key from (see
+COREVPN_WEB_CSRF_KEY): secrets.csrfKey, else the one the chart's Secret
+already holds (helm upgrade), else a new random one; made once per render,
+as the password
+*/}}
+{{- define "corevpn.csrfKey" -}}
+{{- if not (hasKey .Values "_corevpnCsrfKey") }}
+{{- $key := .Values.secrets.csrfKey | default "" | toString }}
+{{- $password := include "corevpn.adminPassword" . }}
+{{- if $key }}
+{{- $problem := include "corevpn.csrfKeyProblem" (dict "key" $key "password" $password) }}
+{{- if $problem }}
+{{- fail (printf "secrets.csrfKey %s (set a random one, e.g. from `openssl rand -base64 32`)" $problem) }}
+{{- end }}
+{{- else }}
+{{- $name := printf "%s-secrets" (include "corevpn.fullname" .) }}
+{{- $stored := dig "data" "csrf-key" "" (lookup "v1" "Secret" .Release.Namespace $name) }}
+{{- $key = ternary (b64dec $stored) (randAlphaNum 48) (ne $stored "") }}
+{{- $problem := include "corevpn.csrfKeyProblem" (dict "key" $key "password" $password) }}
+{{- if $problem }}
+{{- fail (printf "Secret %s's csrf-key %s: the web UI would refuse to start (remove it, and a new one is made, or set secrets.csrfKey)" $name $problem) }}
+{{- end }}
+{{- end }}
+{{- $_ := set .Values "_corevpnCsrfKey" $key }}
+{{- end }}
+{{- index .Values "_corevpnCsrfKey" }}
 {{- end }}
 
 {{/*

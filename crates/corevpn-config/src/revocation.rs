@@ -487,11 +487,7 @@ impl RevocationList {
         path: &Path,
         wait: std::time::Duration,
         queue_limit: std::time::Duration,
-    ) -> (
-        Option<std::sync::MutexGuard<'static, ()>>,
-        Result<std::fs::File>,
-        bool,
-    ) {
+    ) -> (Option<TurnGuard<'static>>, Result<std::fs::File>, bool) {
         let mut left = wait;
         let started = std::time::Instant::now();
         let overall = started + wait * 3;
@@ -499,6 +495,10 @@ impl RevocationList {
         let mut capped = false;
         // (a holder an earlier try met, and whether its lock kept changing)
         let mut met_holder: Option<bool> = None;
+        // (this use's place in the process's queue, kept across its tries:
+        // one waiting out another process's lock never falls behind uses
+        // that came since)
+        let mut ticket = None;
         // (a holder told: the whole wait named; or, past the cap, the time
         // given up after)
         let holder_error = |changing: bool, capped: bool| {
@@ -528,7 +528,9 @@ impl RevocationList {
             ConfigError::IoError(e)
         };
         loop {
-            let Some(in_process) = in_process_lock_until(queue_deadline) else {
+            let (in_process, taken_in) = in_process_lock_in_turn(queue_deadline, ticket);
+            ticket = Some(taken_in);
+            let Some(in_process) = in_process else {
                 // (a holder met before: told as one, never as this queue)
                 if let Some(changing) = met_holder {
                     return (None, Err(holder_error(changing, true)), true);
@@ -1238,39 +1240,139 @@ fn held_since() -> &'static std::sync::Mutex<std::collections::HashSet<std::path
 /// not: on NFS, Linux emulates flock() with fcntl locks, which belong to the
 /// whole process, so two threads (e.g. two web UI requests) would both get
 /// it. One lock for every list is enough: its uses are short, and one that
-/// stalls (see [`in_process_lock_until`]) never holds the others for good.
-static IN_PROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// stalls (see [`in_process_lock_in_turn`]) never holds the others for good.
+static IN_PROCESS: TurnLock = TurnLock::new();
 
-/// The process-wide lock (see [`IN_PROCESS`]), waited for as long as it takes
-#[cfg(test)]
-fn in_process_lock() -> std::sync::MutexGuard<'static, ()> {
-    // A panic while holding it leaves no state behind to protect
-    IN_PROCESS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+/// A lock taken in the order its waiters came, each release waking only
+/// the waiter now first (each waits on its own condition, so a release
+/// never wakes the whole queue): no use is starved by others taking it as
+/// it comes free. (A use that lets
+/// it go between tries, e.g. waiting out another process's file lock,
+/// keeps its ticket, see [`TurnLock::lock_in_turn`]: it comes back to its
+/// own place, ahead of those that came since)
+struct TurnLock {
+    state: std::sync::Mutex<TurnState>,
 }
 
-/// The process-wide lock (see [`IN_PROCESS`]), or none if it is still held
-/// at `deadline`
-fn in_process_lock_until(
-    deadline: std::time::Instant,
-) -> Option<std::sync::MutexGuard<'static, ()>> {
-    loop {
-        match IN_PROCESS.try_lock() {
-            Ok(guard) => return Some(guard),
-            // A panic while holding it leaves no state behind to protect
-            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if std::time::Instant::now() >= deadline {
-                    return None;
-                }
-                std::thread::sleep(
-                    std::time::Duration::from_millis(5)
-                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
-                );
+/// A [`TurnLock`]'s waiters (by ticket, in order: the first next, each
+/// with the condition it waits on), its next ticket, and whether it is
+/// held
+struct TurnState {
+    queue: std::collections::VecDeque<(u64, std::sync::Arc<std::sync::Condvar>)>,
+    next: u64,
+    held: bool,
+}
+
+impl TurnState {
+    /// Wakes the waiter now first, if any and the lock is free (the one
+    /// whose turn it may be; no other could take it)
+    fn wake_front(&self) {
+        if !self.held {
+            if let Some((_, turn)) = self.queue.front() {
+                turn.notify_one();
             }
         }
     }
+}
+
+/// A held [`TurnLock`], released when dropped (a panic too)
+#[must_use]
+struct TurnGuard<'a> {
+    lock: &'a TurnLock,
+}
+
+impl TurnLock {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(TurnState {
+                queue: std::collections::VecDeque::new(),
+                next: 0,
+                held: false,
+            }),
+        }
+    }
+
+    /// Its state, whatever a panic left it as (each waiter changes only its
+    /// own place, and the guard's drop the held flag)
+    fn state(&self) -> std::sync::MutexGuard<'_, TurnState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The lock, in this caller's turn, or none if its turn has not come,
+    /// or the lock is still held, at `deadline` (its place then given up)
+    #[cfg(test)]
+    fn lock_until(&self, deadline: std::time::Instant) -> Option<TurnGuard<'_>> {
+        self.lock_in_turn(deadline, None).0
+    }
+
+    /// [`TurnLock::lock_until`], in the turn of `ticket`, one this caller
+    /// took before (e.g. a try that let the lock go): its place, ahead of
+    /// every ticket taken since; none, a new one, at the back. The ticket
+    /// it waited with is returned, to come back with.
+    fn lock_in_turn(
+        &self,
+        deadline: std::time::Instant,
+        ticket: Option<u64>,
+    ) -> (Option<TurnGuard<'_>>, u64) {
+        let mut state = self.state();
+        let ticket = ticket.unwrap_or_else(|| {
+            let ticket = state.next;
+            state.next += 1;
+            ticket
+        });
+        let turn = std::sync::Arc::new(std::sync::Condvar::new());
+        let place = state.queue.partition_point(|(t, _)| *t < ticket);
+        state.queue.insert(place, (ticket, turn.clone()));
+        // (no one else woken: a waiter it went ahead of could not take the
+        // lock anyway; this one looks for itself below)
+        loop {
+            if !state.held && state.queue.front().is_some_and(|(t, _)| *t == ticket) {
+                state.queue.pop_front();
+                state.held = true;
+                return (Some(TurnGuard { lock: self }), ticket);
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                state.queue.retain(|(t, _)| *t != ticket);
+                // (the one now first may take it, never held up by this one)
+                state.wake_front();
+                return (None, ticket);
+            }
+            state = turn
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.lock.state();
+        state.held = false;
+        state.wake_front();
+    }
+}
+
+/// The process-wide lock (see [`IN_PROCESS`]), waited for in turn as long
+/// as it takes
+#[cfg(test)]
+fn in_process_lock() -> TurnGuard<'static> {
+    IN_PROCESS
+        .lock_until(std::time::Instant::now() + std::time::Duration::from_secs(3600))
+        .expect("the process-wide lock within an hour")
+}
+
+/// The process-wide lock (see [`IN_PROCESS`]), taken in the turn of
+/// `ticket` (see [`TurnLock::lock_in_turn`]), or none if that turn has not
+/// come, or the lock is still held, at `deadline`
+fn in_process_lock_in_turn(
+    deadline: std::time::Instant,
+    ticket: Option<u64>,
+) -> (Option<TurnGuard<'static>>, u64) {
+    IN_PROCESS.lock_in_turn(deadline, ticket)
 }
 
 /// Whether a directory with `mode`, owned by `uid`, is one others share,
@@ -1502,6 +1604,151 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains(&list_key(&path))
         );
+    }
+
+    #[test]
+    fn a_waiter_coming_back_keeps_its_place() {
+        use std::time::{Duration, Instant};
+        let lock: &'static TurnLock = Box::leak(Box::new(TurnLock::new()));
+        let queued = |ticket: u64| lock.state().queue.iter().any(|(t, _)| *t == ticket);
+        let held = lock
+            .lock_until(Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        // (one queued, its turn not come, gives up its place for now, e.g.
+        // to wait out another process's file lock)
+        let (none, early) = lock.lock_in_turn(Instant::now() + Duration::from_millis(50), None);
+        assert!(none.is_none());
+        let (order_tx, order) = std::sync::mpsc::channel();
+        // (one that came since)
+        let later = {
+            let order_tx = order_tx.clone();
+            std::thread::spawn(move || {
+                let (guard, ticket) =
+                    lock.lock_in_turn(Instant::now() + Duration::from_secs(10), None);
+                order_tx.send(ticket).unwrap();
+                drop(guard);
+            })
+        };
+        // (waited for within a bound: a lock that never queues one fails
+        // the test, never hangs it)
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let give_up = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < give_up, "{what} never queued");
+                std::thread::yield_now();
+            }
+        };
+        until("the later one", &|| !lock.state().queue.is_empty());
+        // (the first, back with its ticket: ahead of the one that came since)
+        let back = std::thread::spawn(move || {
+            let (guard, ticket) =
+                lock.lock_in_turn(Instant::now() + Duration::from_secs(10), Some(early));
+            order_tx.send(ticket).unwrap();
+            drop(guard);
+        });
+        until("the first, back with its ticket", &|| queued(early));
+        drop(held);
+        back.join().unwrap();
+        later.join().unwrap();
+        let first = order.recv().unwrap();
+        let second = order.recv().unwrap();
+        assert_eq!(first, early);
+        assert!(second > early);
+    }
+
+    #[test]
+    fn this_processs_waiters_take_the_lock_in_turn() {
+        use std::time::{Duration, Instant};
+        let lock = TurnLock::new();
+        let soon = || Instant::now() + Duration::from_millis(50);
+        // (a waiter ahead in the queue, the lock itself free: one that came
+        // later waits its turn, never taking it first)
+        let ahead = {
+            let mut state = lock.state();
+            let ticket = state.next;
+            state.next += 1;
+            state.queue.push_back((ticket, std::sync::Arc::default()));
+            ticket
+        };
+        assert!(
+            lock.lock_until(soon()).is_none(),
+            "a later waiter took the lock before its turn"
+        );
+        // (its place given up as it timed out: only the one ahead is left)
+        assert_eq!(
+            lock.state()
+                .queue
+                .iter()
+                .map(|(t, _)| *t)
+                .collect::<Vec<_>>(),
+            [ahead]
+        );
+        // (the one ahead gone: the next is served, and leaves the queue)
+        lock.state().queue.clear();
+        let held = lock.lock_until(soon()).unwrap();
+        assert!(lock.state().queue.is_empty());
+        // (the lock held: a waiter at the front still waits for it)
+        assert!(lock.lock_until(soon()).is_none());
+        assert!(lock.state().queue.is_empty());
+        // (released: the next waiter woken at once, never polling)
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let asked = Instant::now();
+                let guard = lock.lock_until(Instant::now() + Duration::from_secs(10));
+                (guard.is_some(), asked.elapsed())
+            });
+            while lock.state().queue.is_empty() {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+            let (taken, waited) = waiter.join().unwrap();
+            assert!(taken);
+            assert!(waited < Duration::from_secs(5), "{waited:?}");
+        });
+        // (a panic while holding it releases it)
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = lock.lock_until(soon()).unwrap();
+            panic!("while holding it");
+        }));
+        assert!(lock.lock_until(soon()).is_some());
+    }
+
+    #[test]
+    fn a_release_wakes_the_waiter_first_in_the_queue() {
+        use std::time::{Duration, Instant};
+        let lock = TurnLock::new();
+        let held = lock
+            .lock_until(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let queued = || lock.state().queue.len();
+        std::thread::scope(|scope| {
+            // (two waiters, the first in the queue and one behind it)
+            let wait = || {
+                let asked = Instant::now();
+                let guard = lock.lock_until(Instant::now() + Duration::from_secs(10));
+                let waited = asked.elapsed();
+                // (held a moment, so the one behind waits on it in turn)
+                std::thread::sleep(Duration::from_millis(50));
+                drop(guard);
+                waited
+            };
+            let first = scope.spawn(wait);
+            while queued() < 1 {
+                std::thread::yield_now();
+            }
+            let second = scope.spawn(wait);
+            while queued() < 2 {
+                std::thread::yield_now();
+            }
+            // (released: the first woken at once, never left to its
+            // deadline while the one behind it is woken instead)
+            drop(held);
+            let first = first.join().unwrap();
+            let second = second.join().unwrap();
+            assert!(first < Duration::from_secs(5), "first waited {first:?}");
+            assert!(second < Duration::from_secs(5), "second waited {second:?}");
+        });
     }
 
     #[test]

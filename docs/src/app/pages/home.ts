@@ -297,7 +297,7 @@ export class HomeComponent implements OnInit {
     {
       icon: ['fas', 'sliders'],
       title: 'Admin Dashboard',
-      description: 'Web-based management interface for client configuration and monitoring.',
+      description: 'Web-based management interface for issuing, downloading and revoking client configurations.',
     },
   ];
 

@@ -20,8 +20,10 @@ spec:
       labels:
         app.kubernetes.io/name: corevpn
         app.kubernetes.io/component: server
-      annotations:
-        checksum/config: "{{ include (print $.Template.BasePath \"/configmap.yaml\") . | sha256sum }}"
+      # (a changed ConfigMap or Secret rolls no pods here, kustomize being
+      # no template engine, and each pod reads them once: after applying
+      # one, run `kubectl rollout restart deploy/corevpn-server
+      # deploy/corevpn-web -n corevpn`, so no web replica keeps an old key)
     spec:
       serviceAccountName: corevpn
       # CoreVPN never calls the Kubernetes API: no token for a compromised
@@ -182,6 +184,9 @@ metadata:
     app.kubernetes.io/name: corevpn
     app.kubernetes.io/component: web
 spec:
+  # (more than one: sign-in pacing is per pod, so N pods let N times as
+  # many failed sign-ins through unslowed; keep each browser on one pod,
+  # as ingress.yaml's affinity does, or each pod renews its session)
   replicas: 1
   selector:
     matchLabels:
@@ -223,6 +228,23 @@ spec:
                 secretKeyRef:
                   name: corevpn-secrets
                   key: admin-password
+            # (optional: the random secret every web UI replica makes its
+            # CSRF key from; see secret.yaml)
+            - name: COREVPN_WEB_CSRF_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: corevpn-secrets
+                  key: csrf-key
+                  optional: true
+            # (optional: proxies trusted to name a sign-in's client in
+            # X-Forwarded-For, so failed sign-ins slow only that client:
+            # the ingress controller's own pod addresses only, never the
+            # whole pod network, as any address trusted can name any client;
+            # fixed ones, e.g. hostNetwork on nodes of its own, as pod
+            # addresses change and are reused; each must add the client to
+            # X-Forwarded-For itself, never only pass on the client's own)
+            # - name: COREVPN_WEB_TRUSTED_PROXIES
+            #   value: "10.244.1.17,10.244.2.31"
 
           ports:
             - name: http

@@ -362,10 +362,24 @@ start_pre() {
             || return 1
         if [ -n "${own_password}" ]; then
             COREVPN_ADMIN_PASSWORD="${own_password}"
+            own_env_password=yes
         fi
         unset own_password
     fi
-    unset own_confd
+    # (a copy that sets no password of its own, in its conf.d or its
+    # environment file, keeping the one the main web UI's conf.d set: that
+    # file's CSRF key secret too, below, which guards the same password)
+    # (only if that file sets the very password it kept, never one from
+    # elsewhere, e.g. the service's environment)
+    if [ "${RC_SVCNAME}" != corevpn-web ] && [ -z "${own_confd}" ] \
+        && [ -z "${own_env_password:-}" ] && [ -n "${COREVPN_ADMIN_PASSWORD}" ] \
+        && [ -f /etc/conf.d/corevpn-web ] \
+        && [ "$(unset COREVPN_ADMIN_PASSWORD
+                . /etc/conf.d/corevpn-web
+                printf '%s' "${COREVPN_ADMIN_PASSWORD:-}")" = "${COREVPN_ADMIN_PASSWORD}" ]; then
+        password_from_main_confd=yes
+    fi
+    unset own_confd own_env_password
     if [ -z "${COREVPN_ADMIN_PASSWORD}" ]; then
         # (its password alone, read in a subshell: never its other
         # settings, e.g. an `export` line, or a variable of this script)
@@ -385,6 +399,9 @@ start_pre() {
         if [ -z "${COREVPN_ADMIN_PASSWORD}" ] && [ -f /etc/corevpn/environment ]; then
             COREVPN_ADMIN_PASSWORD="$(env_read /etc/corevpn/environment COREVPN_ADMIN_PASSWORD)" \
             || return 1
+            # (the CSRF key secret below then from there too, as the
+            # password it guards)
+            password_from_main=yes
         fi
         # (the CA key's and revocation list's places chosen above, which
         # reading the files may have changed, e.g. to an empty value)
@@ -409,8 +426,84 @@ start_pre() {
     # (the session cookie's mode, read by the web UI from its environment:
     # never on its command line, by which a web UI an older script started
     # is found)
+    # (a copy: its own conf.d's alone, never the main web UI's, which
+    # OpenRC loads from /etc/conf.d/corevpn-web for every copy too, e.g.
+    # "always" behind its HTTPS proxy, for a copy reached over plain HTTP)
+    if [ "${RC_SVCNAME}" != corevpn-web ]; then
+        COREVPN_WEB_SECURE_COOKIE=""
+        if [ -f "/etc/conf.d/${RC_SVCNAME}" ]; then
+            COREVPN_WEB_SECURE_COOKIE="$(unset COREVPN_WEB_SECURE_COOKIE
+                . "/etc/conf.d/${RC_SVCNAME}"
+                printf '%s' "${COREVPN_WEB_SECURE_COOKIE:-}")"
+        fi
+    fi
     if [ -n "${COREVPN_WEB_SECURE_COOKIE}" ]; then
         export COREVPN_WEB_SECURE_COOKIE
+    else
+        unset COREVPN_WEB_SECURE_COOKIE
+    fi
+    # (the proxies trusted to name a sign-in's client, for its pacing; a
+    # copy: its own conf.d's alone, as the cookie mode)
+    if [ "${RC_SVCNAME}" != corevpn-web ]; then
+        COREVPN_WEB_TRUSTED_PROXIES=""
+        if [ -f "/etc/conf.d/${RC_SVCNAME}" ]; then
+            COREVPN_WEB_TRUSTED_PROXIES="$(unset COREVPN_WEB_TRUSTED_PROXIES
+                . "/etc/conf.d/${RC_SVCNAME}"
+                printf '%s' "${COREVPN_WEB_TRUSTED_PROXIES:-}")"
+        fi
+    fi
+    if [ -n "${COREVPN_WEB_TRUSTED_PROXIES}" ]; then
+        export COREVPN_WEB_TRUSTED_PROXIES
+    else
+        unset COREVPN_WEB_TRUSTED_PROXIES
+    fi
+    # (the replicas' shared CSRF key secret, optional: from conf.d, else
+    # this service's environment file, its value alone; unset, the web UI
+    # makes the key from the password)
+    # (a copy: its own conf.d's, else its own environment file's, never the
+    # main web UI's, which OpenRC loads from /etc/conf.d/corevpn-web for
+    # every copy too: another deployment's)
+    if [ "${RC_SVCNAME}" != corevpn-web ]; then
+        own_key=""
+        if [ -f "/etc/conf.d/${RC_SVCNAME}" ]; then
+            own_key="$(unset COREVPN_WEB_CSRF_KEY
+                . "/etc/conf.d/${RC_SVCNAME}"
+                printf '%s' "${COREVPN_WEB_CSRF_KEY:-}")"
+        fi
+        if [ -z "${own_key}" ] && [ -f "${env_file}" ]; then
+            own_key="$(env_read "${env_file}" COREVPN_WEB_CSRF_KEY)" || return 1
+        fi
+        # (its password the main file's: that file's secret too, which
+        # guards the same password)
+        if [ -z "${own_key}" ] && [ "${password_from_main:-}" = yes ]; then
+            own_key="$(env_read /etc/corevpn/environment COREVPN_WEB_CSRF_KEY)" || return 1
+        fi
+        # (its password the main web UI's conf.d's: that file's secret)
+        if [ -z "${own_key}" ] && [ "${password_from_main_confd:-}" = yes ] \
+            && [ -f /etc/conf.d/corevpn-web ]; then
+            own_key="$(unset COREVPN_WEB_CSRF_KEY
+                . /etc/conf.d/corevpn-web
+                printf '%s' "${COREVPN_WEB_CSRF_KEY:-}")"
+        fi
+        COREVPN_WEB_CSRF_KEY="${own_key}"
+        unset own_key password_from_main password_from_main_confd
+    else
+        if [ -z "${COREVPN_WEB_CSRF_KEY:-}" ] && [ -f "${env_file}" ]; then
+            COREVPN_WEB_CSRF_KEY="$(env_read "${env_file}" COREVPN_WEB_CSRF_KEY)" \
+                || return 1
+        fi
+        # (its password the main file's, e.g. its config elsewhere: that
+        # file's secret too, as systemd's unit reads it)
+        if [ -z "${COREVPN_WEB_CSRF_KEY:-}" ] && [ "${password_from_main:-}" = yes ]; then
+            COREVPN_WEB_CSRF_KEY="$(env_read /etc/corevpn/environment COREVPN_WEB_CSRF_KEY)" \
+                || return 1
+        fi
+        unset password_from_main password_from_main_confd
+    fi
+    if [ -n "${COREVPN_WEB_CSRF_KEY:-}" ]; then
+        export COREVPN_WEB_CSRF_KEY
+    else
+        unset COREVPN_WEB_CSRF_KEY
     fi
 
     return 0

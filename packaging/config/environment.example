@@ -5,24 +5,50 @@
 # NAME=value lines, never running it: quote a value holding blanks or
 # quotes (e.g. VAR='a b'), which systemd would take as written; one the
 # shell would expand or run (`$`, backquotes) is refused. Keep it owned by
-# root, mode 0600. They
-# take only COREVPN_CA_KEY, COREVPN_REVOCATION_LIST and (the web UI)
-# COREVPN_ADMIN_PASSWORD from it; other settings for the services, e.g.
-# RUST_LOG, go in /etc/conf.d/corevpn-server or corevpn-web there. Write
-# only plain NAME=value lines (and comments) there and here: setup and the
-# upgrade cannot tell what a command (e.g. `. file` or `if`) sets, and
-# refuse to go on.
+# root, mode 0600. They take only COREVPN_CA_KEY, COREVPN_REVOCATION_LIST
+# and (the web UI) COREVPN_ADMIN_PASSWORD and COREVPN_WEB_CSRF_KEY from it;
+# other settings for the services, e.g. RUST_LOG, go in
+# /etc/conf.d/corevpn-server or corevpn-web there. Write only plain
+# NAME=value lines (and comments) there and here: setup and the upgrade
+# cannot tell what a command (e.g. `. file` or `if`) sets, and refuse to go
+# on.
 
 # REQUIRED: Admin password for web UI
 # Generate a strong password and set it here
 # Example: openssl rand -base64 32
 COREVPN_ADMIN_PASSWORD=
 
+# A random secret the web UI's form (CSRF) key is made from (optional; 32
+# bytes or more, e.g. from `openssl rand -base64 32`). Unset, the key
+# comes from the admin password, and a captured page and its cookie (e.g.
+# in a proxy's response log) can test guesses at that password. Give every
+# web UI replica the same one.
+# COREVPN_WEB_CSRF_KEY=
+
 # When the web UI's session cookie is Secure (optional, systemd): auto
 # (when a TLS proxy in front says the request came over HTTPS), always, or
 # never (e.g. behind a proxy that passes on a client's own
-# X-Forwarded-Proto). Under OpenRC, set it in /etc/conf.d/corevpn-web.
+# X-Forwarded-Proto). auto reads the header's first value, the outermost
+# proxy's: it must set it itself (nginx: `proxy_set_header
+# X-Forwarded-Proto $scheme;`), never append to one the client sent
+# (Forwarded's proto is read only where no X-Forwarded-Proto is sent).
+# Under OpenRC, set it in /etc/conf.d/corevpn-web.
 # COREVPN_WEB_SECURE_COOKIE=auto
+
+# Proxies (addresses or CIDRs, separated by commas) trusted to name a
+# sign-in's client in X-Forwarded-For (optional, systemd), so failed
+# sign-ins slow only the client that made them: set this to the reverse
+# proxy in front of the web UI, if any (unset: each connection's own
+# address, so every client behind the proxy shares one count). The proxy
+# must add the client to X-Forwarded-For itself (nginx: `proxy_set_header
+# X-Forwarded-For $proxy_add_x_forwarded_for;`), never only pass on the
+# client's own, which names any address; a Forwarded header is not read.
+# Under OpenRC, set it in /etc/conf.d/corevpn-web.
+# Trusting 127.0.0.1 trusts every local process and SSH-tunnel user too
+# (each could name any client): only where nothing but the proxy reaches
+# the web UI from it, else have the proxy connect from an address of its
+# own (e.g. 127.0.0.2) and trust that.
+# COREVPN_WEB_TRUSTED_PROXIES=127.0.0.2
 
 # Log level override (optional)
 # RUST_LOG=info

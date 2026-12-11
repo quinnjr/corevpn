@@ -203,8 +203,11 @@ no longer live in the data directory.
 ## Security Notes
 
 1. The `environment` file should be mode 0600 (owner-only read)
-2. Set `COREVPN_ADMIN_PASSWORD` for web admin access
+2. Set `COREVPN_ADMIN_PASSWORD` for web admin access, and
+   `COREVPN_WEB_CSRF_KEY` (a random secret, 32 bytes or more, e.g. from
+   `openssl rand -base64 32`) for the web UI's form key: unset, the key comes
+   from the password, and a captured page can test guesses at it
 3. TLS certificates are stored in `/var/lib/corevpn/`; the CA private key in
    `/var/lib/corevpn-ca/`, out of the VPN server's reach: the web UI runs as
    its own user, `corevpn-web`, the only one that can issue certificates
-4. By default, the web interface listens on 127.0.0.1:8080 (use a reverse proxy for external access)
+4. By default, the web interface listens on 127.0.0.1:8080 (use a reverse proxy for external access, and set `COREVPN_WEB_TRUSTED_PROXIES` to it, so failed sign-ins slow only the client that made them; the proxy must add the client to `X-Forwarded-For` itself, e.g. nginx `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, never only pass on the client's own; a `Forwarded` header is not read; trust `127.0.0.1` only where nothing but the proxy reaches the web UI from it, as every local process and SSH-tunnel user would be trusted too, else have the proxy connect from an address of its own, e.g. nginx `proxy_bind 127.0.0.2;`)

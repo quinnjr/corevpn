@@ -6,7 +6,16 @@ metadata:
   labels:
     {{- include "corevpn.labels" . | nindent 4 }}
     app.kubernetes.io/component: web
-  {{- with .Values.ingress.annotations }}
+  {{- /* (more than one web pod: each browser kept on one, by ingress-nginx's
+       cookie affinity, as the Service's own affinity is bypassed by a
+       controller that routes to pods; a New Client form posted again then
+       reaches the pod that issued it. Annotations set in values win; another
+       class: see the web Service, and the notes) */}}
+  {{- $annotations := deepCopy (.Values.ingress.annotations | default dict) }}
+  {{- if and (gt (int .Values.web.replicaCount) 1) (eq (.Values.ingress.className | default "") "nginx") }}
+  {{- $annotations = merge $annotations (dict "nginx.ingress.kubernetes.io/affinity" "cookie" "nginx.ingress.kubernetes.io/affinity-mode" "persistent" "nginx.ingress.kubernetes.io/session-cookie-name" "corevpn-web-pod") }}
+  {{- end }}
+  {{- with $annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}

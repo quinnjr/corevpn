@@ -16,7 +16,9 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        # (web_ui_salt left out: the web UI's alone, so setting it never
+        # restarts the server, dropping every VPN session)
+        checksum/config: {{ regexReplaceAll "(?m)^\\s*web_ui_salt = .*$" (include (print $.Template.BasePath "/configmap.yaml") .) "" | sha256sum }}
         # (the PKI alone: the server never reads the admin password, so a new
         # one never restarts it, dropping every VPN session)
         checksum/pki: {{ include (print $.Template.BasePath "/secret-pki.yaml") . | sha256sum }}

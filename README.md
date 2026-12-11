@@ -51,7 +51,7 @@
 - 🔑 **Modern Authentication** — OAuth2, OIDC, SAML with Google, Microsoft, Okta support
 - 👻 **Ghost Mode** — Zero connection logging for privacy-focused deployments
 - 🔒 **Post-Quantum Security** — TLS 1.3 with ML-KEM key exchange only, ML-DSA certificates, AES-256-GCM / ChaCha20-Poly1305
-- 🌐 **Web Admin Interface** — Manage clients, monitor connections, generate configs
+- 🌐 **Web Admin Interface** — Issue client configs and revoke clients by name
 - 🖥️ **Desktop Client** — Native GUI built with OpenKit
 - 🐳 **Container Ready** — Docker, Kubernetes, Helm charts included
 - 📦 **Easy Deployment** — DEB, RPM, systemd, OpenRC packages
@@ -278,7 +278,7 @@ Standard OpenVPN certificate authentication works out of the box:
 
 ```bash
 # Generate client config
-corevpn-server client --user alice@example.com --output alice.ovpn
+corevpn-server client --user alice --email alice@example.com --output alice.ovpn
 ```
 
 ## Architecture

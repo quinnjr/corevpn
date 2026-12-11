@@ -338,7 +338,7 @@ export class GhostModeComponent implements OnInit {
     },
     {
       question: 'Does Ghost Mode affect the admin dashboard?',
-      answer: 'The admin dashboard will show limited real-time information about active connections, but historical data and analytics will not be available in Ghost Mode.',
+      answer: 'The admin dashboard does not yet show connections in any mode: the web UI runs apart from the VPN server and cannot see its sessions. Ghost Mode changes what the server logs, not what the web UI shows.',
     },
   ];
 

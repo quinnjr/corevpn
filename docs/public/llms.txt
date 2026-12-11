@@ -24,9 +24,9 @@ CoreVPN is a memory-safe VPN server that implements the OpenVPN protocol, workin
 ## Installation
 
 ```bash
-# Docker (fastest)
-docker run -d --name corevpn --cap-add NET_ADMIN --device /dev/net/tun \
-  -p 1194:1194/udp -p 8080:8080 ghcr.io/quinnjr/corevpn:latest
+# Docker Compose (a bare `docker run` of the image has no config or PKI
+# to start from: use Compose, or mount what `setup` prepared)
+git clone https://github.com/quinnjr/corevpn.git && cd corevpn/deploy
 
 # From source
 git clone https://github.com/quinnjr/corevpn.git
@@ -37,12 +37,16 @@ cargo build --release
 ## Quick Start
 
 ```bash
-# Run with Docker
-docker run -d --name corevpn --cap-add NET_ADMIN --device /dev/net/tun \
-  -p 1194:1194/udp -p 8080:8080 ghcr.io/quinnjr/corevpn:latest
+# Docker Compose, from corevpn/deploy: the admin password in .env
+(umask 077; printf 'COREVPN_ADMIN_PASSWORD=%s\n' "$(openssl rand -base64 32)" > .env)
+# Once: create the config and PKI (asks for the server's address)
+docker compose run --rm corevpn-setup
+# The VPN server and the web UI
+docker compose up -d
 
-# Access web UI at http://localhost:8080
+# Web UI at http://localhost:8080 (user admin, the password in .env), on
+# that host only: from elsewhere, an SSH tunnel or a TLS proxy
 
 # Generate a client config
-corevpn-server client --user alice@example.com --output alice.ovpn
+corevpn-server client --user alice --email alice@example.com --output alice.ovpn
 ```

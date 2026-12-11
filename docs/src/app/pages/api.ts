@@ -24,7 +24,9 @@ import { SeoService } from '../services/seo.service';
             </p>
 
             <app-callout type="warning" title="Not yet available">
-              The web UI serves only its HTML pages and <code>/health</code> today: the JSON
+              The web UI serves only its HTML pages, their stylesheet and script
+              (<code>/static/app.css</code> and <code>/static/app.js</code>) and
+              <code>/health</code> today, the last three without a login: the JSON
               <code>/api/v1</code> endpoints below describe a planned API that the current
               release does not serve.
             </app-callout>
@@ -36,8 +38,8 @@ import { SeoService } from '../services/seo.service';
 
             <h2 id="overview">API Overview</h2>
             <p>
-              The API is available at <code>http://localhost:8080/api/v1/</code> (the web UI's address).
-              All responses are JSON formatted.
+              Once served, the API will be at <code>http://localhost:8080/api/v1/</code> (the web UI's
+              address), every response JSON. Until then that address answers with the web UI's 404 page.
             </p>
 
             <div class="card my-6">

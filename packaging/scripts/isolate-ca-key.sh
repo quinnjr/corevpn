@@ -1665,21 +1665,9 @@ pause_web() {
     # (and one its service did not start, e.g. by hand, or under neither
     # init system: still running, as one not paused; only on this host,
     # never one in a container, in a PID namespace of its own)
-    # (read from /proc, never pgrep, which a minimal system may lack: a
-    # process whose program is corevpn-server and whose first argument,
-    # the subcommand, is web, never one merely naming them)
     pw_here=""
-    if [ -z "${WEB_STILL_RUNNING}" ]; then
-        pw_ns="$(readlink /proc/self/ns/pid 2>/dev/null)"
-        for pw_dir in /proc/[0-9]*; do
-            if [ -r "${pw_dir}/cmdline" ] \
-                && tr '\000' '\n' < "${pw_dir}/cmdline" 2>/dev/null \
-                    | (IFS= read -r a0 && IFS= read -r a1 \
-                        && [ "${a0##*/}" = corevpn-server ] && [ "${a1}" = web ]) \
-                && [ "$(readlink "${pw_dir}/ns/pid" 2>/dev/null)" = "${pw_ns}" ]; then
-                pw_here=1
-            fi
-        done
+    if [ -z "${WEB_STILL_RUNNING}" ] && subcommand_running web; then
+        pw_here=1
     fi
     if [ -n "${pw_here}" ]; then
         warn "a web UI (corevpn-server web) runs outside its service, so it keeps" \
@@ -1864,6 +1852,25 @@ unhold() {
     fi
 }
 
+# subcommand_running SUB: whether corevpn-server SUB (e.g. `web`, `run`)
+# runs on this host, in this PID namespace (never one in a container's
+# own): read from /proc, never pgrep, which a minimal system may lack; a
+# process whose program is corevpn-server and whose first argument, the
+# subcommand, is SUB, never one merely naming them
+subcommand_running() {
+    sr_ns="$(readlink /proc/self/ns/pid 2>/dev/null)"
+    for sr_dir in /proc/[0-9]*; do
+        if [ -r "${sr_dir}/cmdline" ] \
+            && tr '\000' '\n' < "${sr_dir}/cmdline" 2>/dev/null \
+                | (IFS= read -r a0 && IFS= read -r a1 \
+                    && [ "${a0##*/}" = corevpn-server ] && [ "${a1}" = "$1" ]) \
+            && [ "$(readlink "${sr_dir}/ns/pid" 2>/dev/null)" = "${sr_ns}" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # note_upgrade: under OpenRC, notes in root's /run, for each program run
 # by older scripts, that their processes may run: the new scripts then
 # tell those (see old_processes there). Only when older scripts ran it: no
@@ -1887,7 +1894,7 @@ note_upgrade() {
         done
         # (the program wherever installed, e.g. install.sh's /usr/local)
         if [ -z "${nu_own}" ] && [ ! -e "/run/corevpn-old-${nu_prog}" ] \
-            && pgrep -f "(^|/)corevpn-server ${nu_sub}( |$)" >/dev/null 2>&1; then
+            && subcommand_running "${nu_sub}"; then
             # (when, in seconds since boot to the hundredth, as the new
             # scripts compare a process's start)
             cut -d' ' -f1 /proc/uptime > "/run/corevpn-old-${nu_prog}"

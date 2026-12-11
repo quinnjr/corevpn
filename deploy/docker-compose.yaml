@@ -174,6 +174,22 @@ services:
       # deploy/.env, which Compose reads. Empty, never required here, so
       # other commands, e.g. setup or down, run without it)
       - COREVPN_ADMIN_PASSWORD=${COREVPN_ADMIN_PASSWORD:-}
+      # (optional: a random secret of 32 bytes or more the CSRF key is made
+      # from, e.g. from `openssl rand -base64 32` in deploy/.env; empty, the
+      # key comes from the password)
+      - COREVPN_WEB_CSRF_KEY=${COREVPN_WEB_CSRF_KEY:-}
+      # (optional: proxies, addresses or CIDRs separated by commas, trusted
+      # to name a sign-in's client in X-Forwarded-For, e.g. the Docker
+      # gateway when a TLS proxy on the host fronts the web UI; empty, each
+      # connection's own address, so every client behind such a proxy
+      # shares one count of failed sign-ins. The proxy must add the client
+      # to X-Forwarded-For itself (nginx: $proxy_add_x_forwarded_for), never
+      # only pass on the client's own; a Forwarded header is not read. The
+      # gateway is shared by everything that reaches the container through
+      # it, e.g. an SSH tunnel's or another container's connections, each
+      # then able to name any client: trust it only where nothing but the
+      # proxy does)
+      - COREVPN_WEB_TRUSTED_PROXIES=${COREVPN_WEB_TRUSTED_PROXIES:-}
       - COREVPN_REVOCATION_LIST=/var/lib/corevpn-revocation/revoked-clients.json
       # The CA private key, in a volume only this container mounts, so the
       # VPN server cannot issue certificates (it warns if it can read one)

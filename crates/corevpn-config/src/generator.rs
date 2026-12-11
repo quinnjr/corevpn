@@ -34,12 +34,35 @@ impl ConfigGenerator {
         }
     }
 
-    /// Generate client configuration
+    /// Generate client configuration, its certificate lasting the
+    /// configured `client_cert_lifetime_days`
     pub fn generate_client_config(
         &self,
         username: &str,
         email: Option<&str>,
     ) -> Result<GeneratedConfig> {
+        self.generate_client_config_lasting(
+            username,
+            email,
+            self.server_config.security.client_cert_lifetime_days,
+        )
+    }
+
+    /// Generate client configuration, its certificate lasting `days`: at
+    /// least one, at most the configured `client_cert_lifetime_days`
+    pub fn generate_client_config_lasting(
+        &self,
+        username: &str,
+        email: Option<&str>,
+        days: u32,
+    ) -> Result<GeneratedConfig> {
+        let most = self.server_config.security.client_cert_lifetime_days;
+        if days == 0 || days > most {
+            return Err(ConfigError::ValidationError(format!(
+                "A client certificate lasts 1 to {most} days \
+                 (security.client_cert_lifetime_days), not {days}"
+            )));
+        }
         // Only names that can later be revoked exactly
         if !crate::revocation::is_valid_client_name(username) {
             return Err(ConfigError::ValidationError(format!(
@@ -52,16 +75,13 @@ impl ConfigGenerator {
         // Issue the client certificate in the name's current revocation
         // generation, under the list's lock so a concurrent revocation
         // cannot slip in between reading the generation and issuing.
-        let cert = crate::RevocationList::with_lock(
+        let (cert, revocation_generation) = crate::RevocationList::with_lock(
             &self.server_config.revocation_list_path(),
             |revocations| {
+                let generation = revocations.current_generation(username);
                 self.ca
-                    .issue_client_certificate_for_generation(
-                        username,
-                        email,
-                        self.server_config.security.client_cert_lifetime_days,
-                        revocations.current_generation(username),
-                    )
+                    .issue_client_certificate_for_generation(username, email, days, generation)
+                    .map(|cert| (cert, generation))
                     .map_err(|e| ConfigError::ValidationError(e.to_string()))
             },
         )?;
@@ -96,6 +116,7 @@ impl ConfigGenerator {
             username: username.to_string(),
             ovpn_content,
             certificate: cert,
+            revocation_generation,
         })
     }
 
@@ -131,7 +152,9 @@ impl ConfigGenerator {
         config
             .validate()
             .map_err(|e| ConfigError::ValidationError(format!("Invalid mobile config: {}", e)))?;
-        generated.ovpn_content = config.to_ovpn();
+        // (the first config, holding the same private key, wiped)
+        let mut first = std::mem::replace(&mut generated.ovpn_content, config.to_ovpn());
+        zeroize::Zeroize::zeroize(&mut first);
 
         Ok(generated)
     }
@@ -160,6 +183,18 @@ pub struct GeneratedConfig {
     pub ovpn_content: String,
     /// Certificate and keys
     pub certificate: Certificate,
+    /// The name's revocation generation it was issued in (see
+    /// [`crate::RevocationList::is_revoked`])
+    pub revocation_generation: u64,
+}
+
+/// (the config and its private key wiped once dropped)
+impl Drop for GeneratedConfig {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.ovpn_content.zeroize();
+        self.certificate.key_pem.zeroize();
+    }
 }
 
 impl GeneratedConfig {
@@ -2682,6 +2717,48 @@ mod tests {
         let ta = corevpn_crypto::cert::format_static_key(&[7u8; 256]);
         std::fs::write(config.ta_key_path(), format!("# comment\n{ta}")).unwrap();
         assert_eq!(config.client_ta_key().unwrap(), Some(ta));
+    }
+
+    #[test]
+    fn a_config_lasts_as_long_as_asked() {
+        let dir = tempdir().unwrap();
+        let (ca, ta_key) = initialize_pki(dir.path(), "vpn.example.com", "Test Org").unwrap();
+        let mut config = ServerConfig::default_config("vpn.example.com");
+        config.server.data_dir = dir.path().to_path_buf();
+        let generator = ConfigGenerator::new(config, ca, Some(ta_key));
+        let days_left = |generated: GeneratedConfig| {
+            generated
+                .certificate
+                .not_after()
+                .unwrap()
+                .duration_since(std::time::SystemTime::now())
+                .unwrap()
+                .as_secs()
+                / 86_400
+        };
+        let week = generator
+            .generate_client_config_lasting("alice", None, 7)
+            .unwrap();
+        assert!((6..=7).contains(&days_left(week)));
+        let default = generator.generate_client_config("bob", None).unwrap();
+        assert!(days_left(default) > 7);
+        // (none, or past the configured lifetime: refused)
+        let most = generator.server_config.security.client_cert_lifetime_days;
+        assert!(
+            generator
+                .generate_client_config_lasting("carol", None, 0)
+                .is_err()
+        );
+        assert!(
+            generator
+                .generate_client_config_lasting("carol", None, most + 1)
+                .is_err()
+        );
+        assert!(
+            generator
+                .generate_client_config_lasting("carol", None, most)
+                .is_ok()
+        );
     }
 
     #[test]

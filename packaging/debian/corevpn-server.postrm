@@ -12,6 +12,8 @@ case "$1" in
         echo ""
         echo "CoreVPN data directories NOT removed automatically:"
         echo "  /var/lib/corevpn (certificates, state)"
+        echo "  /var/lib/corevpn-ca (the CA private key)"
+        echo "  /var/lib/corevpn-revocation (the revoked clients list)"
         echo "  /var/log/corevpn (logs)"
         echo "  /etc/corevpn (configuration)"
         echo ""

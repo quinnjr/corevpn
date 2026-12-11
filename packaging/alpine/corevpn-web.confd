@@ -9,8 +9,30 @@
 
 # When the session cookie is Secure: auto (when a TLS proxy in front says
 # the request came over HTTPS), always, or never (e.g. behind a proxy
-# that passes on a client's own X-Forwarded-Proto)
+# that passes on a client's own X-Forwarded-Proto). auto reads the
+# header's first value, the outermost proxy's: it must set it itself
+# (nginx: `proxy_set_header X-Forwarded-Proto $scheme;`), never append to
+# one the client sent (Forwarded's proto is read only where no
+# X-Forwarded-Proto is sent)
 #COREVPN_WEB_SECURE_COOKIE="auto"
+
+# Proxies (addresses or CIDRs, separated by commas) trusted to name a
+# sign-in's client in X-Forwarded-For, so failed sign-ins slow only the
+# client that made them: set this to the reverse proxy in front of the web
+# UI, if any (unset: each connection's own address). The proxy must add
+# the client to X-Forwarded-For itself (nginx: `proxy_set_header
+# X-Forwarded-For $proxy_add_x_forwarded_for;`), never only pass on the
+# client's own, which names any address; a Forwarded header is not read.
+# Trusting 127.0.0.1 trusts every local process and SSH-tunnel user too
+# (each could name any client): only where nothing but the proxy reaches
+# the web UI from it, else have the proxy connect from an address of its
+# own (e.g. 127.0.0.2) and trust that.
+#COREVPN_WEB_TRUSTED_PROXIES="127.0.0.2"
+
+# A random secret (32 bytes or more) the web UI's form (CSRF) key is
+# made from, optional: unset, the key comes from the admin password (see
+# /etc/corevpn/environment, where it is better kept, out of this file)
+#COREVPN_WEB_CSRF_KEY=""
 
 # Admin password - REQUIRED
 # Set this to a strong password
