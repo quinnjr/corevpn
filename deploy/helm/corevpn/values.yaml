@@ -52,6 +52,11 @@ server:
   # -- Public hostname for client configs
   # IMPORTANT: Change this to your server's public address
   publicHost: "vpn.example.com"
+  # -- This release's own salt for the web UI's CSRF token key where no
+  # secrets.csrfKey / csrf-key is set (empty: one made from the release's
+  # namespace and name, the same on every render, with or without a
+  # cluster). Changing it expires open forms.
+  webUiSalt: ""
 
   # -- Listen port (UDP)
   port: 1194
@@ -87,7 +92,7 @@ security:
   cipher: "chacha20-poly1305"
   # -- Minimum TLS version
   tlsMinVersion: "1.3"
-  # -- Enable TLS auth
+  # -- Enable TLS auth (the PKI Secret then needs ta.key)
   tlsAuth: true
   # -- Enable TLS crypt (stronger than tlsAuth)
   tlsCrypt: false
@@ -97,6 +102,27 @@ security:
   clientCertLifetimeDays: 90
   # -- Key renegotiation interval in seconds
   renegSec: 3600
+
+# Client revocation. The web UI (and `corevpn-server revoke`) writes the
+# revoked-clients list; every server pod re-reads it every few seconds and
+# drops revoked sessions. The
+# PKI volume is a read-only Secret, so revocation needs its own shared,
+# writable volume. Without it, revoking a client fails with an error.
+revocation:
+  persistence:
+    # -- Create/mount a volume for the revoked-clients list. A claim the
+    # chart creates is kept on `helm uninstall` (delete it by hand once the
+    # CA's certificates are gone too)
+    enabled: false
+    # -- Use an existing PersistentVolumeClaim instead of creating one
+    existingClaim: ""
+    # -- Storage class ("" = cluster default)
+    storageClass: ""
+    # -- ReadWriteMany is needed when web and server pods can run on
+    # different nodes
+    accessMode: ReadWriteMany
+    # -- Volume size (the list is a few hundred bytes per revoked client)
+    size: 16Mi
 
 # Logging configuration
 logging:
@@ -159,8 +185,30 @@ web:
   enabled: true
   # -- Listen port
   port: 8080
-  # -- Number of replicas
+  # -- Number of replicas. A New Client form posted again (e.g. its result
+  # page refreshed) gives the same config only on the pod that issued it.
+  # Without an ingress, the web Service keeps each client on one pod
+  # (ClientIP); with one, the chart adds cookie affinity for ingress classes
+  # nginx and traefik, and any other class needs its own. Sign-in pacing
+  # is per pod: N pods let N times as many failed sign-ins through unslowed
+  # (eleven a minute each: pacing starts past ten) and check N times as many a second; and a browser
+  # that reaches a pod not knowing it (no affinity) is given a new session
+  # there, expiring its open forms
   replicaCount: 1
+  # -- Proxies (addresses or CIDRs) trusted to name a sign-in's client in
+  # X-Forwarded-For, so failed sign-ins slow only the client that made them:
+  # behind an ingress, its controller's own pod addresses only. Never the
+  # whole pod network: any address trusted can name any client, so a pod
+  # in it (e.g. a compromised one) would guess at the password unslowed.
+  # Pod addresses change as pods are rescheduled, and are handed to other
+  # pods: give the controller fixed ones (e.g. hostNetwork on nodes of its
+  # own, listing those nodes' addresses), or update this whenever its pods
+  # move. Each must add the client to X-Forwarded-For itself (ingress-nginx
+  # does), never only pass on the client's own; a Forwarded header is not
+  # read.
+  # Empty: each connection's address, which behind an ingress is the
+  # controller's, so every client's failed sign-ins slow the others'
+  trustedProxies: []
 
   # Resources for web container
   resources:
@@ -177,7 +225,9 @@ pki:
   create: false
   # -- Existing secret name containing PKI certificates
   existingSecret: ""
-  # -- CA certificate (base64 encoded)
+  # -- CA certificate (base64 encoded, e.g. `--set pki.caCert=$(base64 -w0
+  # ca.crt)`, or the PEM file itself, `--set-file pki.caCert=ca.crt`; each
+  # of these alike)
   caCert: ""
   # -- CA key (base64 encoded)
   caKey: ""
@@ -190,11 +240,28 @@ pki:
 
 # Secrets
 secrets:
-  # -- Admin password for web UI
+  # -- Admin password for web UI. Unset: a random one, kept across
+  # `helm upgrade` (read back from the cluster). Set it, or existingSecret,
+  # where the chart is rendered without a cluster (`helm template`,
+  # --dry-run, Argo CD), which would otherwise make a new one each render
   adminPassword: ""
-  # -- Existing secret name for admin password
+  # -- Random secret (32 bytes or more, e.g. from `openssl rand
+  # -base64 32`) the web UI replicas make their CSRF key from. Unset: a
+  # random one, kept across `helm upgrade` as the password is; set it where
+  # the chart is rendered without a cluster (`helm template`, --dry-run,
+  # Argo CD), which would otherwise make a new one each render, restarting
+  # the web pods and expiring open forms
+  csrfKey: ""
+  # -- Existing secret name for admin password (and, optionally, under
+  # csrf-key, a random secret of 32 bytes or more the web UI's CSRF key is
+  # made from, else the web UI refuses to start; without it, the key comes
+  # from the password; csrfKey above is then not used, and setting both is
+  # refused). Changing it rolls the web pods where the chart can read the
+  # cluster; elsewhere (`helm template`, Argo CD) run `kubectl rollout
+  # restart` on the web Deployment after, so no two pods hold different keys
   existingSecret: ""
-  # -- Key in existing secret for admin password
+  # -- Key in existing secret for admin password (with existingSecret only:
+  # the chart's own Secret uses admin-password)
   existingSecretKey: "admin-password"
 
 # Service configuration
@@ -218,7 +285,12 @@ ingress:
   enabled: false
   # -- Ingress class name
   className: "nginx"
-  # -- Ingress annotations
+  # -- Ingress annotations. With more than one web pod (web.replicaCount),
+  # ingress-nginx's cookie affinity is added for className "nginx" (the
+  # community kubernetes/ingress-nginx controller's annotations: each browser
+  # kept on one pod, where its New Client form was issued); another
+  # controller, e.g. F5's NGINX Ingress Controller, even under class "nginx",
+  # needs its own
   annotations: {}
     # cert-manager.io/cluster-issuer: letsencrypt-prod
   # -- Ingress hosts

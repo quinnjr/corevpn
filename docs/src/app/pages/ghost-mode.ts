@@ -89,10 +89,14 @@ import { SeoService } from '../services/seo.service';
                   language="bash"
                   [code]="'corevpn-server run --ghost'" />
 
-                <h3>Method 2: Environment Variable</h3>
+                <h3>Method 2: OpenRC Setting</h3>
+                <p>
+                  Under OpenRC, the init script adds <code>--ghost</code> when its settings say so
+                  (only the init script reads this, not <code>corevpn-server</code> itself):
+                </p>
                 <app-code-block
                   language="bash"
-                  [code]="'export COREVPN_GHOST_MODE=true\\ncorevpn-server run'" />
+                  [code]="ghostOpenrc" />
 
                 <h3>Method 3: Configuration File</h3>
                 <app-code-block
@@ -186,7 +190,8 @@ import { SeoService } from '../services/seo.service';
                   [code]="verifyOutput" />
 
                 <p>
-                  You can also use the admin API to check the current logging configuration:
+                  With the ghost Compose file, which starts the server with <code>--ghost</code>
+                  (overriding the config), check its log in <code>deploy/</code>:
                 </p>
 
                 <app-code-block
@@ -333,18 +338,24 @@ export class GhostModeComponent implements OnInit {
     },
     {
       question: 'Does Ghost Mode affect the admin dashboard?',
-      answer: 'The admin dashboard will show limited real-time information about active connections, but historical data and analytics will not be available in Ghost Mode.',
+      answer: 'The admin dashboard does not yet show connections in any mode: the web UI runs apart from the VPN server and cannot see its sessions. Ghost Mode changes what the server logs, not what the web UI shows.',
     },
   ];
 
-  ghostConfig = `[logging]
-# Ghost Mode - no logging whatsoever
-mode = "none"`;
+  ghostOpenrc = `# /etc/conf.d/corevpn-server
+COREVPN_GHOST_MODE="yes"`;
 
-  dockerGhost = `docker run -d --name corevpn \\
-  -p 1194:1194/udp \\
-  -e COREVPN_GHOST_MODE=true \\
-  ghcr.io/quinnjr/corevpn:latest`;
+  ghostConfig = `[logging]
+# Ghost Mode - no connection logging whatsoever
+connection_mode = "none"`;
+
+  dockerGhost = `cd corevpn/deploy
+
+# Once: create the config and PKI (the CA key only in corevpn-admin's volume)
+docker compose -f docker-compose.ghost.yaml run --rm corevpn-admin
+
+# The VPN server, with no logging
+docker compose -f docker-compose.ghost.yaml up -d`;
 
   k8sGhost = `# Using the ghost mode values file
 helm install corevpn ./deploy/helm/corevpn \\
@@ -352,48 +363,39 @@ helm install corevpn ./deploy/helm/corevpn \\
 
 # Or set explicitly
 helm install corevpn ./deploy/helm/corevpn \\
-  --set config.logging.mode=none \\
-  --set ghostMode=true`;
+  --set logging.connectionMode=none \\
+  --set server.ghostMode=true`;
 
   anonymizedConfig = `[logging]
-mode = "file"
+connection_mode = "file"
+connection_log_file = "/var/log/corevpn/connections.log"
 
-[logging.file]
-path = "/var/log/corevpn/connections.log"
-rotation = "daily"
-max_files = 7
+[logging.retention]
+days = 7
 
 [logging.anonymization]
-# Hash client IPs with daily-rotating salt
-hash_ips = true
+# Hash client IPs
+hash_client_ips = true
 
 # Hash usernames (irreversible)
 hash_usernames = true
 
 # Round timestamps to reduce precision
-# Options: 1m, 5m, 15m, 30m, 1h, 6h, 12h, 1d
-round_timestamps = "1h"
+round_timestamps = true
 
-[logging.events]
+[logging.connection_events]
 # Only log what you need
-connections = true
-auth_attempts = true
-data_transfer = false  # Don't log bandwidth
-errors = true`;
+connects = true
+disconnects = true
+auth_events = true
+transfer_stats = false  # Don't log bandwidth`;
 
   verifyOutput = `[2026-01-02T10:00:00Z INFO  corevpn_server] Starting CoreVPN Server v0.1.0
-[2026-01-02T10:00:00Z INFO  corevpn_server] 👻 Ghost mode enabled - no connection logging
+[2026-01-02T10:00:00Z WARN  corevpn_server] 🔒 Ghost mode enabled - NO connection logging
 [2026-01-02T10:00:00Z INFO  corevpn_server] Logger: NullConnectionLogger
 [2026-01-02T10:00:00Z INFO  corevpn_server] Listening on 0.0.0.0:1194 (UDP)`;
 
-  apiCheck = `curl -s https://localhost:8443/api/v1/status | jq '.logging'
-
-# Response:
-{
-  "mode": "none",
-  "ghost_mode": true,
-  "anonymization": null
-}`;
+  apiCheck = `docker compose -f docker-compose.ghost.yaml logs corevpn-server | grep 'Ghost mode enabled'`;
 
   ngOnInit(): void {
     this.seo.updateMeta({

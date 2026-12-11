@@ -1,0 +1,27 @@
+#!/bin/sh
+
+# The web UI's own user (added in this release): only it can read the CA
+# private key
+adduser -S -D -H -h /var/lib/corevpn -s /sbin/nologin -G corevpn -g "CoreVPN Web Admin" corevpn-web 2>/dev/null || true
+# (the web UI writes the revocation list in /var/lib/corevpn-revocation)
+chmod 750 /var/lib/corevpn
+
+# Keep the CA private key where only the web UI's user can open it, out of
+# the VPN server's reach, for the main config and each instance (moves a
+# key from an older install; idempotent)
+# (a web UI it pauses under an older init script is started by
+# corevpn-server-openrc's post-upgrade, upgraded with this package)
+COREVPN_WEB_OPENRC_NEXT=1 /usr/lib/corevpn/isolate-ca-key || true
+
+# (corevpn-server-openrc's post-upgrade restarts running services, once
+# their new init scripts are in place; without it, e.g. in a container or
+# under another supervisor, nothing here can restart them)
+if [ ! -x /etc/init.d/corevpn-server ]; then
+    echo "If CoreVPN is running, restart its server(s) and web UI now: the CA key"
+    echo "and revocation list may have moved, and a running server would keep"
+    echo "watching the list's old place. The web UI must now run as corevpn-web"
+    echo "(group corevpn): only that user can read the moved CA key and write"
+    echo "the revocation list"
+fi
+
+exit 0

@@ -20,10 +20,15 @@ spec:
       labels:
         app.kubernetes.io/name: corevpn
         app.kubernetes.io/component: server
-      annotations:
-        checksum/config: "{{ include (print $.Template.BasePath \"/configmap.yaml\") . | sha256sum }}"
+      # (a changed ConfigMap or Secret rolls no pods here, kustomize being
+      # no template engine, and each pod reads them once: after applying
+      # one, run `kubectl rollout restart deploy/corevpn-server
+      # deploy/corevpn-web -n corevpn`, so no web replica keeps an old key)
     spec:
       serviceAccountName: corevpn
+      # CoreVPN never calls the Kubernetes API: no token for a compromised
+      # process to use (e.g. to read the PKI Secret's CA key)
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: false  # Required for TUN device access
         fsGroup: 1000
@@ -62,11 +67,8 @@ spec:
           env:
             - name: RUST_LOG
               value: "info"
-            - name: COREVPN_ADMIN_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: corevpn-secrets
-                  key: admin-password
+            # (no admin password: a compromised server could sign in to the
+            # web UI with it and have it issue certificates)
 
           ports:
             - name: vpn-udp
@@ -129,9 +131,38 @@ spec:
           configMap:
             name: corevpn-config
         - name: pki
-          secret:
-            secretName: corevpn-pki
+          # Everything but ca.key: only the web UI issues certificates, so a
+          # compromised VPN server cannot. The certificates and server key
+          # are required (a missing Secret still blocks the pod); every other
+          # file the server reads from its data directory (ta.key, the OAuth
+          # listener's oauth.crt/oauth.key, dh.pem, revoked-clients.json) is
+          # mounted only if the Secret has it.
+          projected:
             defaultMode: 0400
+            sources:
+              - secret:
+                  name: corevpn-pki
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+                    - key: server.crt
+                      path: server.crt
+                    - key: server.key
+                      path: server.key
+              - secret:
+                  name: corevpn-pki
+                  optional: true
+                  items:
+                    - key: ta.key
+                      path: ta.key
+                    - key: oauth.crt
+                      path: oauth.crt
+                    - key: oauth.key
+                      path: oauth.key
+                    - key: dh.pem
+                      path: dh.pem
+                    - key: revoked-clients.json
+                      path: revoked-clients.json
         - name: dev-net
           emptyDir: {}
         - name: run
@@ -153,6 +184,9 @@ metadata:
     app.kubernetes.io/name: corevpn
     app.kubernetes.io/component: web
 spec:
+  # (more than one: sign-in pacing is per pod, so N pods let N times as
+  # many failed sign-ins through unslowed; keep each browser on one pod,
+  # as ingress.yaml's affinity does, or each pod renews its session)
   replicas: 1
   selector:
     matchLabels:
@@ -165,6 +199,9 @@ spec:
         app.kubernetes.io/component: web
     spec:
       serviceAccountName: corevpn
+      # CoreVPN never calls the Kubernetes API: no token for a compromised
+      # process to use (e.g. to read the PKI Secret's CA key)
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -191,6 +228,23 @@ spec:
                 secretKeyRef:
                   name: corevpn-secrets
                   key: admin-password
+            # (optional: the random secret every web UI replica makes its
+            # CSRF key from; see secret.yaml)
+            - name: COREVPN_WEB_CSRF_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: corevpn-secrets
+                  key: csrf-key
+                  optional: true
+            # (optional: proxies trusted to name a sign-in's client in
+            # X-Forwarded-For, so failed sign-ins slow only that client:
+            # the ingress controller's own pod addresses only, never the
+            # whole pod network, as any address trusted can name any client;
+            # fixed ones, e.g. hostNetwork on nodes of its own, as pod
+            # addresses change and are reused; each must add the client to
+            # X-Forwarded-For itself, never only pass on the client's own)
+            # - name: COREVPN_WEB_TRUSTED_PROXIES
+            #   value: "10.244.1.17,10.244.2.31"
 
           ports:
             - name: http

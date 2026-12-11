@@ -187,7 +187,7 @@ impl Anonymizer {
     }
 
     fn hash_ip(&self, ip: IpAddr) -> IpAddr {
-        use hmac::{Hmac, Mac};
+        use hmac::{Hmac, KeyInit, Mac};
         use sha2::Sha256;
 
         type HmacSha256 = Hmac<Sha256>;
@@ -291,7 +291,7 @@ impl Anonymizer {
         }
 
         username.map(|u| {
-            use hmac::{Hmac, Mac};
+            use hmac::{Hmac, KeyInit, Mac};
             use sha2::Sha256;
 
             type HmacSha256 = Hmac<Sha256>;

@@ -33,6 +33,7 @@
 |---------|:-------:|:-------:|
 | OpenVPN Protocol Compatible | ✅ | ✅ |
 | TLS 1.3 | ✅ | ❌ |
+| Post-Quantum Only (ML-KEM, ML-DSA) | ✅ | ❌ |
 | ChaCha20-Poly1305 | ✅ | ✅ |
 | OAuth2/OIDC Authentication | ✅ | ❌ |
 | SAML Authentication | ✅ | ❌ |
@@ -49,29 +50,62 @@
 - 🔐 **OpenVPN Protocol Compatibility** — Works with existing OpenVPN clients
 - 🔑 **Modern Authentication** — OAuth2, OIDC, SAML with Google, Microsoft, Okta support
 - 👻 **Ghost Mode** — Zero connection logging for privacy-focused deployments
-- 🔒 **Modern Security** — TLS 1.3, ChaCha20-Poly1305, Ed25519, AES-256-GCM
-- 🌐 **Web Admin Interface** — Manage clients, monitor connections, generate configs
+- 🔒 **Post-Quantum Security** — TLS 1.3 with ML-KEM key exchange only, ML-DSA certificates, AES-256-GCM / ChaCha20-Poly1305
+- 🌐 **Web Admin Interface** — Issue client configs and revoke clients by name
 - 🖥️ **Desktop Client** — Native GUI built with OpenKit
 - 🐳 **Container Ready** — Docker, Kubernetes, Helm charts included
 - 📦 **Easy Deployment** — DEB, RPM, systemd, OpenRC packages
 
+## Post-Quantum Cryptography
+
+CoreVPN accepts only post-quantum key exchange, on the VPN control channel and on the OAuth callback endpoint:
+
+| Layer | Accepted |
+|-------|----------|
+| TLS version | 1.3 only |
+| Key exchange | `X25519MLKEM768`, `SecP256r1MLKEM768`, `MLKEM1024`, `MLKEM768` (classical-only groups are refused) |
+| TLS cipher suites | `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256` |
+| Data channel | `AES-256-GCM`, `CHACHA20-POLY1305` |
+| Certificates | ML-DSA-65 for everything newly issued; ML-DSA-44/87 and Ed25519 are also accepted |
+
+Requirements and migration:
+
+- **Clients** need OpenSSL 3.5+ (e.g. OpenVPN 2.6+ built against it). Generated `.ovpn` files set `tls-groups`, `tls-ciphersuites` and `data-ciphers` to match; older OpenSSL rejects those group names, so the client fails at startup instead of falling back to a classical connection.
+- **Client certificates are required**, must chain to the server's CA, must not be expired, and identify the user (Common Name). The server never checked client certificates before, so **expired client certificates must be reissued** (`corevpn-server client --user <name>`).
+- **Revocation:** `corevpn-server revoke --user <name>` (or the revoke form on the web UI's Clients page) refuses every certificate issued to that name so far and disconnects that client's connected sessions within a few seconds; a config generated afterwards is valid. TLS session resumption is disabled, so every connection re-checks the certificate. The list's location is `security.revocation_list` (or the `COREVPN_REVOCATION_LIST` environment variable); on Kubernetes, enable `revocation.persistence` in the Helm chart or the `components/revocation` kustomize component, since the PKI volume is read-only.
+- **CA key isolation:** the VPN server never needs the CA private key, and warns at startup if it can read it. Its location is `security.ca_key` (or `COREVPN_CA_KEY`). The packages keep it in `/var/lib/corevpn-ca`, which only the web UI's own `corevpn-web` user can open (upgrades move it there); Helm and the Kubernetes manifests leave it out of the server pod; Docker Compose keeps it in a volume the VPN server never mounts (only the web UI and the one-shot key-moving and setup or admin containers do). Run `corevpn-server client` as root, `corevpn-web` or in the web pod.
+- **Existing Ed25519 PKI** keeps working: existing unexpired client configs still connect, and a pre-migration CA still issues new certificates (ML-DSA keys, Ed25519 CA signature). To become fully post-quantum, run `corevpn-server setup` into a new data directory (create it first, owned by the server's user, e.g. `install -d -o corevpn -g corevpn -m 0750 /var/lib/corevpn-pq`, so the files setup writes there are that user's; on a packaged host, with `COREVPN_CA_KEY=/var/lib/corevpn-ca/<name>.key` so the new CA key stays out of the server's reach, and `COREVPN_REVOCATION_LIST=/var/lib/corevpn-revocation/<name>.json` where the web UI can write it, set both in `/etc/corevpn/environment` and for setup, which refuses a CA key still in use for the old data directory) and reissue client configs. Ed25519 acceptance will be removed in a future release.
+- **OAuth sign-in** needs a browser with `X25519MLKEM768` support (Chrome 131+, Firefox 132+, Safari 26+).
+- ML-KEM and ML-DSA come from [AWS-LC](https://github.com/aws/aws-lc) via `aws-lc-rs`; AWS-LC also has a FIPS 140-3 validated build, which CoreVPN does not use (the `fips` features of `aws-lc-rs` and `rustls` are off). Outbound HTTPS to identity providers prefers ML-KEM but falls back to classical key exchange, so providers without post-quantum support still work.
+
 ## Quick Start
 
-### Docker (Fastest)
+### Docker Compose
+
+Builds the image from this checkout (a Rust release build: the first run
+takes a while).
 
 ```bash
-# Pull and run
-docker run -d \
-  --name corevpn \
-  --cap-add NET_ADMIN \
-  --device /dev/net/tun \
-  -p 1194:1194/udp \
-  -p 8080:8080 \
-  -e COREVPN_ADMIN_PASSWORD=changeme \
-  ghcr.io/quinnjr/corevpn:latest
+git clone https://github.com/quinnjr/corevpn.git && cd corevpn/deploy
 
-# Access web UI at http://localhost:8080
+# The web UI's admin password, kept in deploy/.env (mode 0600), which
+# Compose reads on every run: read it there when you sign in, never printed
+(umask 077; printf 'COREVPN_ADMIN_PASSWORD=%s\n' "$(openssl rand -base64 32)" > .env)
+
+# Once: create the config and PKI (asks for the server's address), with
+# the CA key in a volume only the web UI mounts
+docker compose run --rm corevpn-setup
+
+# The VPN server, and the web UI that issues client configs: the server
+# never gets the admin password or the CA key
+docker compose up -d
 ```
+
+Then open http://localhost:8080 (user `admin`), on that host only: from
+elsewhere, use an SSH tunnel (`ssh -L 8080:localhost:8080 host`) or a TLS
+proxy, as the web UI speaks plain HTTP. A bare `docker run` of the
+image has no config or PKI to start from: use Compose, or mount a config
+and data directory that `setup` prepared.
 
 ### One-Line Install (Linux)
 
@@ -149,11 +183,17 @@ sudo make install-openrc # OpenRC
 git clone https://github.com/quinnjr/corevpn.git
 cd corevpn/deploy
 
-# Standard deployment
-docker-compose up -d
+# Standard deployment: the web UI's admin password, kept in .env (mode
+# 0600), which the web UI refuses to start without; create the PKI once
+# (the CA key goes in a volume only the web UI mounts), then start
+(umask 077; printf 'COREVPN_ADMIN_PASSWORD=%s\n' "$(openssl rand -base64 32)" > .env)
+docker compose run --rm corevpn-setup
+docker compose up -d
 
-# Ghost mode
-docker-compose -f docker-compose.ghost.yaml up -d
+# Ghost mode (no web UI: create the PKI and issue clients with the
+# corevpn-admin service, the only one with the CA key; see the file)
+docker compose -f docker-compose.ghost.yaml run --rm corevpn-admin
+docker compose -f docker-compose.ghost.yaml up -d
 ```
 
 ## Configuration
@@ -238,7 +278,7 @@ Standard OpenVPN certificate authentication works out of the box:
 
 ```bash
 # Generate client config
-corevpn-server client --user alice@example.com --output alice.ovpn
+corevpn-server client --user alice --email alice@example.com --output alice.ovpn
 ```
 
 ## Architecture

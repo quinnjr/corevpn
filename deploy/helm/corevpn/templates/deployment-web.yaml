@@ -15,7 +15,20 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- /* (the Secret holds the admin password: never a plain hash of it, which
+             anyone reading pods could test guesses against; scrypt through
+             sprig's derivePassword, whose fourth argument is scrypt's salt:
+             the release's, so no work carries over between installs) */}}
+        checksum/secret: {{ derivePassword 1 "long" (include (print $.Template.BasePath "/secret.yaml") .) (printf "corevpn-secret-checksum/%s/%s" .Release.Namespace .Release.Name) "corevpn" | sha256sum }}
+        {{- with .Values.secrets.existingSecret }}
+        {{- with (lookup "v1" "Secret" $.Release.Namespace .) }}
+        {{- /* (an existing Secret, where the cluster can be read: its change,
+             e.g. a rotated csrf-key, rolls the pods, which read it once;
+             hashed as the chart's own is) */}}
+        checksum/existing-secret: {{ derivePassword 1 "long" (toJson .data) (printf "corevpn-secret-checksum/%s/%s" $.Release.Namespace $.Release.Name) "corevpn" | sha256sum }}
+        {{- end }}
+        {{- end }}
+        checksum/pki: {{ include (print $.Template.BasePath "/secret-pki.yaml") . | sha256sum }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -27,6 +40,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "corevpn.serviceAccountName" . }}
+      # CoreVPN never calls the Kubernetes API: no token for a compromised
+      # process to use (e.g. to read the PKI Secret's CA key)
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -50,7 +66,20 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ include "corevpn.secretName" . }}
-                  key: {{ .Values.secrets.existingSecretKey | default "admin-password" }}
+                  key: {{ include "corevpn.adminPasswordKey" . }}
+            # (the replicas' shared CSRF key secret; in an existing Secret,
+            # its csrf-key, where there: else the key is the password's)
+            {{- include "corevpn.checkExistingSecret" . }}
+            - name: COREVPN_WEB_CSRF_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "corevpn.secretName" . }}
+                  key: csrf-key
+                  optional: {{ if .Values.secrets.existingSecret }}true{{ else }}false{{ end }}
+            {{- with .Values.web.trustedProxies }}
+            - name: COREVPN_WEB_TRUSTED_PROXIES
+              value: {{ join "," . | quote }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.web.port }}
@@ -70,6 +99,10 @@ spec:
             - name: pki
               mountPath: /var/lib/corevpn
               readOnly: true
+            {{- if .Values.revocation.persistence.enabled }}
+            - name: revocation
+              mountPath: /var/lib/corevpn-revocation
+            {{- end }}
             - name: tmp
               mountPath: /tmp
           livenessProbe:
@@ -93,6 +126,11 @@ spec:
           secret:
             secretName: {{ include "corevpn.pkiSecretName" . }}
             defaultMode: 0400
+        {{- if .Values.revocation.persistence.enabled }}
+        - name: revocation
+          persistentVolumeClaim:
+            claimName: {{ include "corevpn.revocationClaimName" . }}
+        {{- end }}
         - name: tmp
           emptyDir: {}
 

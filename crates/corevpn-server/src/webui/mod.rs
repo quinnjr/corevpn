@@ -1,6 +1,8 @@
 //! CoreVPN Web UI
 //!
-//! A beautiful, modern HTML-only web interface with Tailwind CSS via CDN.
+//! A modern HTML web interface, styled with Tailwind CSS built into the
+//! stylesheet it serves itself (`webui/assets`): nothing is fetched from a
+//! CDN, and its Content-Security-Policy allows nothing from elsewhere.
 //!
 //! ## Authentication
 //!
@@ -9,7 +11,7 @@
 //! The username is always `admin`.
 //!
 //! ```bash
-//! export COREVPN_ADMIN_PASSWORD="your-secure-password"
+//! export COREVPN_ADMIN_PASSWORD="$(openssl rand -base64 32)"
 //! ```
 
 pub mod auth;
@@ -18,6 +20,6 @@ pub mod routes;
 pub mod state;
 pub mod templates;
 
-pub use auth::{ADMIN_PASSWORD_ENV, ADMIN_USERNAME, is_auth_configured};
+pub use auth::{ADMIN_PASSWORD_ENV, ADMIN_USERNAME, auth_problem};
 pub use routes::create_router;
 pub use state::WebUiState;

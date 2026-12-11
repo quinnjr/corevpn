@@ -1,0 +1,131 @@
+/*
+ * The web UI's stylesheet source: Tailwind CSS, built into app.css, which
+ * the web UI serves itself (no script or style from a CDN reaches its pages,
+ * which hold client keys and form tokens). Rebuild after changing a class in
+ * templates.rs or routes.rs (the `every_class_is_styled` test says when):
+ *
+ *   pnpm dlx @tailwindcss/cli@4.3.5 --minify \
+ *     -i crates/corevpn-server/src/webui/assets/app.src.css \
+ *     -o crates/corevpn-server/src/webui/assets/app.css
+ */
+@import "tailwindcss" source(none);
+@source "../templates.rs";
+@source "../routes.rs";
+
+@theme {
+  --color-cyber-50: #f0fdf9;
+  --color-cyber-100: #ccfbef;
+  --color-cyber-200: #99f6df;
+  --color-cyber-300: #5eeacb;
+  --color-cyber-400: #2dd4b3;
+  --color-cyber-500: #14b89a;
+  --color-cyber-600: #0d947d;
+  --color-cyber-700: #0f7666;
+  --color-cyber-800: #115e53;
+  --color-cyber-900: #134e45;
+  --color-cyber-950: #042f2a;
+  --color-void-50: #f6f6f7;
+  --color-void-100: #e2e3e5;
+  --color-void-200: #c4c5ca;
+  --color-void-300: #a0a1a8;
+  --color-void-400: #7c7d85;
+  --color-void-500: #616269;
+  --color-void-600: #4d4e54;
+  --color-void-700: #3f4044;
+  --color-void-800: #27282b;
+  --color-void-900: #1a1b1e;
+  --color-void-950: #0d0e10;
+  --color-neon-pink: #ff2d92;
+  --color-neon-blue: #00d4ff;
+  --color-neon-green: #00ff88;
+  --color-neon-yellow: #ffd60a;
+  --color-neon-purple: #a855f7;
+  /* (the system's own fonts: none fetched from elsewhere) */
+  --font-display: system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --animate-pulse-slow: pulse 3s ease-in-out infinite;
+}
+
+/* (Tailwind v3's defaults, which the CDN script the pages used applied) */
+@layer base {
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--color-gray-200, currentColor);
+  }
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--color-gray-400);
+  }
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+  body {
+    font-family: system-ui, sans-serif;
+    /* (a colour under the gradient: never the browser's white canvas) */
+    background-color: #0d0e10;
+    background-image: linear-gradient(135deg, #0d0e10 0%, #1a1b1e 50%, #0d0e10 100%);
+  }
+}
+
+/* (in Tailwind's own layer for them, below its utilities: a utility on the
+   same element, e.g. a panel's border colour, wins, as it did with the CDN
+   script) */
+@layer components {
+  .glass {
+    background: rgba(26, 27, 30, 0.7);
+    backdrop-filter: blur(20px);
+    border: 1px solid rgba(255, 255, 255, 0.05);
+  }
+  .glow-green {
+    box-shadow: 0 0 20px rgba(0, 255, 136, 0.3), 0 0 40px rgba(0, 255, 136, 0.1);
+  }
+  .glow-blue {
+    box-shadow: 0 0 20px rgba(0, 212, 255, 0.3), 0 0 40px rgba(0, 212, 255, 0.1);
+  }
+  .glow-pink {
+    box-shadow: 0 0 20px rgba(255, 45, 146, 0.3), 0 0 40px rgba(255, 45, 146, 0.1);
+  }
+  .text-glow {
+    text-shadow: 0 0 10px currentColor, 0 0 20px currentColor;
+  }
+  /* (its grid over the page's gradient, which it would otherwise replace) */
+  .grid-bg {
+    background-image:
+      linear-gradient(rgba(0, 255, 136, 0.03) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(0, 255, 136, 0.03) 1px, transparent 1px),
+      linear-gradient(135deg, #0d0e10 0%, #1a1b1e 50%, #0d0e10 100%);
+    background-size: 50px 50px, 50px 50px, 100% 100%;
+  }
+  .stat-card {
+    transition: all 0.3s ease;
+  }
+  .stat-card:hover {
+    transform: translateY(-4px);
+  }
+  .scanline::before {
+    content: "";
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 4px;
+    background: linear-gradient(transparent, rgba(0, 255, 136, 0.1), transparent);
+    animation: scanline 8s linear infinite;
+    pointer-events: none;
+    z-index: 1000;
+  }
+}
+
+
+@keyframes scanline {
+  0% {
+    transform: translateY(-100%);
+  }
+  100% {
+    transform: translateY(100vh);
+  }
+}

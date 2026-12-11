@@ -186,8 +186,10 @@ fn bench_reliable_transport(c: &mut Criterion) {
         let mut transport = ReliableTransport::new(config.clone());
         b.iter(|| {
             let result = transport.send(black_box(payload.clone()));
-            // Clear pending to avoid window full
-            transport.process_acks(&[transport.has_pending() as u32]);
+            // ACK what was sent, so the window never fills (every send
+            // succeeds instead of measuring the window-full error)
+            let (id, _) = result.as_ref().expect("send window has room");
+            transport.process_acks(&[*id]);
             result
         });
     });

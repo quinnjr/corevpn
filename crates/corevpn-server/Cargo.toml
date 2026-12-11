@@ -20,12 +20,11 @@ path = "src/main.rs"
 corevpn-crypto = { workspace = true }
 corevpn-core = { workspace = true }
 corevpn-protocol = { workspace = true }
-corevpn-auth = { workspace = true }
 corevpn-config = { workspace = true }
+libc = { workspace = true }
 
 # Async
 tokio = { workspace = true }
-futures = { workspace = true }
 async-trait = "0.1"
 
 # TUN device
@@ -59,7 +58,7 @@ thiserror = { workspace = true }
 parking_lot = { workspace = true }
 
 # Utilities
-bytes = "1"
+bytes = "1.12.2"
 chrono = { workspace = true }
 ipnet = { workspace = true }
 console = "0.15"
@@ -83,9 +82,17 @@ hostname = "0.4"
 log = "0.4"
 
 # Security (with features for privilege dropping and resource limits)
-nix = { version = "0.31", features = ["user", "resource", "fs"] }
+nix = { version = "0.32", features = ["user", "resource", "fs"] }
 sha2 = { workspace = true }
+zeroize = { workspace = true }
 hmac = { workspace = true }
+argon2 = { workspace = true }
 rand = { workspace = true }
 secrecy = { workspace = true }
 urlencoding = "2.1.3"
+
+[dev-dependencies]
+tempfile = "3"
+pem = { workspace = true }
+tower = { workspace = true, features = ["util"] }
+tokio = { workspace = true, features = ["test-util"] }

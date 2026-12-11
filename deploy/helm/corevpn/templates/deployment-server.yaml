@@ -16,8 +16,12 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        # (web_ui_salt left out: the web UI's alone, so setting it never
+        # restarts the server, dropping every VPN session)
+        checksum/config: {{ regexReplaceAll "(?m)^\\s*web_ui_salt = .*$" (include (print $.Template.BasePath "/configmap.yaml") .) "" | sha256sum }}
+        # (the PKI alone: the server never reads the admin password, so a new
+        # one never restarts it, dropping every VPN session)
+        checksum/pki: {{ include (print $.Template.BasePath "/secret-pki.yaml") . | sha256sum }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -29,6 +33,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "corevpn.serviceAccountName" . }}
+      # CoreVPN never calls the Kubernetes API: no token for a compromised
+      # process to use (e.g. to read the PKI Secret's CA key)
+      automountServiceAccountToken: false
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
 
@@ -64,11 +71,8 @@ spec:
           env:
             - name: RUST_LOG
               value: {{ .Values.logging.level }}
-            - name: COREVPN_ADMIN_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "corevpn.secretName" . }}
-                  key: {{ .Values.secrets.existingSecretKey | default "admin-password" }}
+            # (no admin password: a compromised server could sign in to the
+            # web UI with it and have it issue certificates)
           ports:
             - name: vpn-udp
               containerPort: {{ .Values.server.port }}
@@ -89,6 +93,11 @@ spec:
             - name: pki
               mountPath: /var/lib/corevpn
               readOnly: true
+            {{- if .Values.revocation.persistence.enabled }}
+            - name: revocation
+              mountPath: /var/lib/corevpn-revocation
+              readOnly: true
+            {{- end }}
             - name: dev-net
               mountPath: /dev/net
             - name: run
@@ -117,9 +126,43 @@ spec:
           configMap:
             name: {{ include "corevpn.fullname" . }}-config
         - name: pki
-          secret:
-            secretName: {{ include "corevpn.pkiSecretName" . }}
+          # Everything but ca.key: only the web UI issues certificates, so a
+          # compromised VPN server cannot. The certificates and server key
+          # are required (a missing Secret still blocks the pod); every other
+          # file the server reads from its data directory (ta.key, the OAuth
+          # listener's oauth.crt/oauth.key, dh.pem, revoked-clients.json) is
+          # mounted only if the Secret has it.
+          projected:
             defaultMode: 0400
+            sources:
+              - secret:
+                  name: {{ include "corevpn.pkiSecretName" . }}
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+                    - key: server.crt
+                      path: server.crt
+                    - key: server.key
+                      path: server.key
+              - secret:
+                  name: {{ include "corevpn.pkiSecretName" . }}
+                  optional: true
+                  items:
+                    - key: ta.key
+                      path: ta.key
+                    - key: oauth.crt
+                      path: oauth.crt
+                    - key: oauth.key
+                      path: oauth.key
+                    - key: dh.pem
+                      path: dh.pem
+                    - key: revoked-clients.json
+                      path: revoked-clients.json
+        {{- if .Values.revocation.persistence.enabled }}
+        - name: revocation
+          persistentVolumeClaim:
+            claimName: {{ include "corevpn.revocationClaimName" . }}
+        {{- end }}
         - name: dev-net
           emptyDir: {}
         - name: run

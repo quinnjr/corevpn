@@ -15,6 +15,11 @@ resources:
   - networkpolicy.yaml
   - pdb.yaml
 
+# Optional: shared storage so client revocation works (needs a
+# ReadWriteMany storage class; see components/revocation/kustomization.yaml)
+# components:
+#   - components/revocation
+
 commonLabels:
   app.kubernetes.io/name: corevpn
   app.kubernetes.io/version: "0.1.0"
@@ -29,6 +34,8 @@ images:
 # secretGenerator:
 #   - name: corevpn-secrets
 #     literals:
+#       # (from `openssl rand -base64 32`; left as it is, the web UI
+#       # refuses to start)
 #       - admin-password=YOUR_PASSWORD_HERE
 
 # Patches for environment-specific changes

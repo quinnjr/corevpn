@@ -68,7 +68,7 @@ RUN apt-get update \
         # Process tools for healthcheck
         procps \
     # Create directories
-    && mkdir -p /var/lib/corevpn /var/log/corevpn /etc/corevpn /run/corevpn \
+    && mkdir -p /var/lib/corevpn /var/lib/corevpn-revocation /var/log/corevpn /etc/corevpn /run/corevpn \
     # Clean up
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
@@ -88,8 +88,16 @@ COPY --from=builder /build/target/release/corevpn /usr/bin/corevpn-cli
 COPY packaging/config/config.toml.example /etc/corevpn/config.toml.example
 
 # Set ownership and permissions
-RUN chown -R corevpn:corevpn /var/lib/corevpn /var/log/corevpn /run/corevpn \
+# (the revoked-clients list directory, for a volume shared between the web
+# UI, which writes the list, and servers, which re-read it). No CA key
+# directory: only a volume mounted for the web UI provides one, so `setup` in
+# a server container whose COREVPN_CA_KEY names it (as the Compose file
+# sets) refuses to put a key where it would be lost or the server could
+# read it; run setup where that volume is mounted instead (Compose:
+# `docker compose run --rm corevpn-setup`).
+RUN chown -R corevpn:corevpn /var/lib/corevpn /var/lib/corevpn-revocation /var/log/corevpn /run/corevpn \
     && chmod 750 /var/lib/corevpn /var/log/corevpn /run/corevpn \
+    && chmod 755 /var/lib/corevpn-revocation \
     && chmod 755 /usr/bin/corevpn-server /usr/bin/corevpn-cli
 
 # Security hardening

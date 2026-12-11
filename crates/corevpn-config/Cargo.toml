@@ -13,8 +13,10 @@ categories = ["config", "network-programming"]
 readme = "README.md"
 
 [dependencies]
+libc = { workspace = true }
+zeroize = { workspace = true }
+sha2 = { workspace = true }
 corevpn-crypto = { workspace = true }
-corevpn-core = { workspace = true }
 
 # Serialization
 serde = { workspace = true }
@@ -23,7 +25,6 @@ toml = { workspace = true }
 
 # Error handling
 thiserror = { workspace = true }
-anyhow = { workspace = true }
 
 # Networking
 ipnet = { workspace = true }
@@ -33,6 +34,11 @@ secrecy = "0.8"
 
 # Logging
 tracing = { workspace = true }
+fs4 = { version = "1.1.1", features = ["sync"] }
 
 [dev-dependencies]
 tempfile = "3"
+pem = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", features = ["user", "fs"] }

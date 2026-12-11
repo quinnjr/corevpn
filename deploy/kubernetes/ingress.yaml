@@ -12,6 +12,14 @@ metadata:
     # nginx ingress
     nginx.ingress.kubernetes.io/backend-protocol: "HTTP"
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    # (each browser kept on one web pod, should the web UI run more than
+    # one: a New Client form posted again, e.g. a refreshed result page,
+    # reaches the pod that issued it, never another that issues a second
+    # certificate. The community ingress-nginx controller's; another needs
+    # its own)
+    nginx.ingress.kubernetes.io/affinity: "cookie"
+    nginx.ingress.kubernetes.io/affinity-mode: "persistent"
+    nginx.ingress.kubernetes.io/session-cookie-name: "corevpn-web-pod"
     # cert-manager
     cert-manager.io/cluster-issuer: "letsencrypt-prod"
     # Traefik

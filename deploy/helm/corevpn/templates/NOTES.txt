@@ -46,16 +46,54 @@ Login credentials:
   Password: <from secret {{ include "corevpn.secretName" . }}>
 
 Get password:
-  kubectl get secret {{ include "corevpn.secretName" . }} -n {{ .Release.Namespace }} -o jsonpath='{.data.admin-password}' | base64 -d
+  kubectl get secret {{ include "corevpn.secretName" . }} -n {{ .Release.Namespace }} -o jsonpath='{.data.{{ include "corevpn.adminPasswordKey" . | replace "." "\\." }}}' | base64 -d
 {{- end }}
 
 === Generate Client Config ===
+{{- if .Values.web.enabled }}
 
 1. Access the web UI and use the "Generate Client" feature, or
 
-2. Run the CLI:
-   kubectl exec -it deploy/{{ include "corevpn.fullname" . }}-server -n {{ .Release.Namespace }} -- \
-     corevpn-server client --user user@example.com
+2. Run the CLI in the web pod (only it has the CA key); the config, which
+   holds the client's private key, is saved private, never over a file:
+   (umask 077; set -C; { [ ! -e user.ovpn ] || { echo 'user.ovpn exists: choose another name' >&2; false; }; } \
+     && cfg="$(kubectl exec deploy/{{ include "corevpn.fullname" . }}-web -n {{ .Release.Namespace }} -- \
+       corevpn-server client --user user --email user@example.com --output /dev/stdout)" \
+     && printf '%s\n' "$cfg" > user.ovpn)
+{{- else }}
+
+The web UI is disabled, and the server pod has no CA key: issue client
+configs where the PKI was made (see PKI Setup). First put the chart's config
+(the server's host, port and settings, which each client config carries) in
+place of the one setup wrote, its data directory pointed at the PKI:
+   kubectl get configmap {{ include "corevpn.fullname" . }}-config -n {{ .Release.Namespace }} \
+     -o jsonpath='{.data.config\.toml}' \
+     | sed 's|^data_dir = .*|data_dir = "/tmp/pki"|' > /tmp/pki-etc/config.toml
+
+Then issue each one{{ if .Values.revocation.persistence.enabled }}, with the cluster's revocation list copied in first, so a
+name revoked there is never issued a certificate it already revokes (nothing
+is issued if the copy fails){{ end }}; the config, which holds the client's
+private key, is saved private, never over a file:
+{{- if .Values.revocation.persistence.enabled }}
+   (umask 077; set -C; { [ ! -e user.ovpn ] || { echo 'user.ovpn exists: choose another name' >&2; false; }; } \
+     && kubectl exec deploy/{{ include "corevpn.fullname" . }}-server -n {{ .Release.Namespace }} -- \
+       sh -c 'f=/var/lib/corevpn-revocation/revoked-clients.json; if [ -e "$f" ]; then cat "$f"; fi' \
+       >| /tmp/pki/revoked-clients.json.new \
+     && mv /tmp/pki/revoked-clients.json.new /tmp/pki/revoked-clients.json \
+     && cfg="$(docker run --rm -v /tmp/pki:/tmp/pki -v /tmp/pki-etc:/etc/corevpn \
+       -e COREVPN_CA_KEY=/tmp/pki/ca.key -e COREVPN_REVOCATION_LIST=/tmp/pki/revoked-clients.json \
+       {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }} \
+       client --user user --email user@example.com --output /dev/stdout)" \
+     && printf '%s\n' "$cfg" > user.ovpn)
+{{- else }}
+   (umask 077; set -C; { [ ! -e user.ovpn ] || { echo 'user.ovpn exists: choose another name' >&2; false; }; } \
+     && cfg="$(docker run --rm -v /tmp/pki:/tmp/pki -v /tmp/pki-etc:/etc/corevpn \
+       -e COREVPN_CA_KEY=/tmp/pki/ca.key \
+       {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }} \
+       client --user user --email user@example.com --output /dev/stdout)" \
+     && printf '%s\n' "$cfg" > user.ovpn)
+{{- end }}
+{{- end }}
 
 === PKI Setup ===
 
@@ -63,7 +101,15 @@ Get password:
 ⚠️  PKI certificates not configured!
 
 Generate certificates:
-  1. Run locally: corevpn-server setup --data-dir /tmp/pki
+  1. Run setup in a throwaway container (the CA key with the rest, for the
+     Secret; setup also writes /etc/corevpn/config.toml, kept in
+     /tmp/pki-etc to issue client configs from, and refuses on a host with
+     its own CoreVPN install):
+     docker run --rm -it -v /tmp/pki:/tmp/pki -v /tmp/pki-etc:/etc/corevpn \
+       -e COREVPN_CA_KEY=/tmp/pki/ca.key \
+       {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }} \
+       setup --data-dir /tmp/pki --kubernetes
+     sudo chown -R "$(id -u):$(id -g)" /tmp/pki /tmp/pki-etc   # (written as the container's root)
   2. Create the secret:
      kubectl create secret generic {{ include "corevpn.fullname" . }}-pki \
        --from-file=ca.crt=/tmp/pki/ca.crt \
@@ -74,6 +120,69 @@ Generate certificates:
        -n {{ .Release.Namespace }}
   3. Restart the deployment:
      kubectl rollout restart deploy/{{ include "corevpn.fullname" . }}-server -n {{ .Release.Namespace }}
+{{- end }}
+
+=== Post-Quantum TLS ===
+
+CoreVPN accepts only ML-KEM key exchange. Clients need OpenSSL 3.5+, and every
+client needs a certificate from this CA; expired client certificates must be
+reissued, as Generate Client Config above says (never in the server pod,
+which has no CA key).
+{{- if .Values.revocation.persistence.enabled }}
+{{- if .Values.web.enabled }}
+
+Revoke a client from the web UI (Clients page) or the web pod (it has the writable list):
+   kubectl exec -it deploy/{{ include "corevpn.fullname" . }}-web -n {{ .Release.Namespace }} -- \
+     corevpn-server revoke --user user
+{{- else }}
+
+Revoke a client from a one-off pod with the list's claim mounted read-write
+(the server pods mount it read-only):
+   kubectl run corevpn-revoke -n {{ .Release.Namespace }} --rm -it --restart=Never \
+     --image={{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }} \
+     --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":1000,"runAsGroup":1000,"fsGroup":1000},"volumes":[{"name":"config","configMap":{"name":"{{ include "corevpn.fullname" . }}-config"}},{"name":"revocation","persistentVolumeClaim":{"claimName":"{{ include "corevpn.revocationClaimName" . }}"}}],"containers":[{"name":"corevpn-revoke","image":"{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}","args":["revoke","--user","user"],"volumeMounts":[{"name":"config","mountPath":"/etc/corevpn"},{"name":"revocation","mountPath":"/var/lib/corevpn-revocation"}]}]}}'
+{{- end }}
+Servers drop the client's sessions within a few seconds.
+{{- else }}
+
+⚠️  Client revocation is disabled: the PKI volume is read-only, so revoking a
+   client fails. Set revocation.persistence.enabled=true (ReadWriteMany
+   storage if web and server pods can run on different nodes).
+{{- end }}
+
+{{- if and .Values.web.enabled .Values.ingress.enabled (not .Values.web.trustedProxies) }}
+
+ℹ️  The web UI sees every sign-in through the ingress as from its controller:
+   past ten failed sign-ins a minute, all clients not yet signed in are
+   slowed together. Set web.trustedProxies to the ingress controller's own
+   pod addresses (never the whole pod network: any address trusted can name
+   any client) so only the failing client is: fixed ones (e.g. hostNetwork
+   on nodes of its own), as pod addresses change and are reused.
+{{- end }}
+
+{{- if and .Values.web.enabled .Values.ingress.enabled (gt (int .Values.web.replicaCount) 1) (not (has (.Values.ingress.className | default "") (list "nginx" "traefik"))) }}
+
+⚠️  {{ .Values.web.replicaCount }} web pods behind ingress class "{{ .Values.ingress.className | default "(the cluster's default)" }}":
+   set that controller's session affinity (a sticky cookie) in
+   ingress.annotations, so a New Client form posted again (e.g. its result
+   page refreshed) reaches the pod that issued it, never another that
+   issues a second certificate, and a browser is never given a new session
+   (its open forms expired) by each pod it reaches.
+{{- end }}
+{{- if and .Values.web.enabled (gt (int .Values.web.replicaCount) 1) }}
+
+ℹ️  {{ .Values.web.replicaCount }} web pods: sign-in pacing is per pod, so {{ mul 11 (int .Values.web.replicaCount) }} failed sign-ins a
+   minute from one client go through unslowed, not 11.
+{{- end }}
+
+{{- if and .Values.web.enabled .Values.ingress.enabled (gt (int .Values.web.replicaCount) 1) (eq (.Values.ingress.className | default "") "nginx") }}
+
+ℹ️  {{ .Values.web.replicaCount }} web pods behind ingress class "nginx": the ingress carries the
+   community ingress-nginx controller's (kubernetes/ingress-nginx) cookie
+   affinity annotations. If that class is served by another controller,
+   e.g. F5's NGINX Ingress Controller, which ignores them, set its own
+   session affinity in ingress.annotations, so a New Client form posted
+   again reaches the pod that issued it.
 {{- end }}
 
 === Documentation ===

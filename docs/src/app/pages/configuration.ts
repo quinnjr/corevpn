@@ -36,8 +36,8 @@ import { SeoService } from '../services/seo.service';
 
             <h2 id="environment-variables">Environment Variables</h2>
             <p>
-              All configuration options can be set via environment variables. The naming
-              convention is <code>COREVPN_SECTION_KEY</code>:
+              These environment variables are read; every other setting is in the
+              configuration file:
             </p>
 
             <div class="card my-6 overflow-x-auto">
@@ -196,13 +196,14 @@ export class ConfigurationComponent implements OnInit {
   ];
 
   envVars = [
-    { name: 'COREVPN_LISTEN_ADDRESS', config: 'server.listen_address', description: 'VPN server bind address' },
-    { name: 'COREVPN_LISTEN_PORT', config: 'server.listen_port', description: 'VPN server port' },
-    { name: 'COREVPN_GHOST_MODE', config: 'logging.mode', description: 'Enable ghost mode (true/false)' },
-    { name: 'COREVPN_LOG_LEVEL', config: 'server.log_level', description: 'Log level (debug/info/warn/error)' },
-    { name: 'COREVPN_TLS_CERT', config: 'security.tls_cert', description: 'Path to TLS certificate' },
-    { name: 'COREVPN_TLS_KEY', config: 'security.tls_key', description: 'Path to TLS private key' },
-    { name: 'COREVPN_ADMIN_PASSWORD', config: 'admin.password', description: 'Admin interface password' },
+    { name: 'COREVPN_ADMIN_PASSWORD', config: '-', description: 'The web UI admin password (user admin): the web UI refuses to start without it' },
+    { name: 'COREVPN_CA_KEY', config: 'security.ca_key', description: 'Path to the CA private key (overrides the config)' },
+    { name: 'COREVPN_REVOCATION_LIST', config: 'security.revocation_list', description: 'Path to the revoked clients list (overrides the config)' },
+    { name: 'COREVPN_USER, COREVPN_GROUP', config: '-', description: 'For corevpn-server started as root (e.g. in a container): the numeric uid and gid it drops privileges to (default: the data directory\'s owner, else nobody). Under OpenRC, COREVPN_USER in /etc/conf.d/corevpn-server is instead the user name the init script runs it as (group: corevpn)' },
+    { name: 'COREVPN_WEB_CSRF_KEY', config: '-', description: 'Optional: a random secret of 32 bytes or more (e.g. from openssl rand -base64 32) the web UI makes its form (CSRF) key from; unset, the key comes from the admin password, and a captured page and its cookie can test guesses at that password. Give every web UI replica the same one (the Helm chart makes one)' },
+    { name: 'COREVPN_WEB_TRUSTED_PROXIES', config: '-', description: 'Proxies (addresses or CIDRs, comma-separated) trusted to name a sign-in\'s client in X-Forwarded-For, so failed sign-ins slow only the client that made them; unset, each connection\'s own address. The proxy must add the client to X-Forwarded-For itself (nginx: proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for), never only pass on the client\'s own; a Forwarded header is not read. Same as web --trusted-proxy' },
+    { name: 'COREVPN_WEB_SECURE_COOKIE', config: '-', description: 'When the web UI\'s session cookie is Secure: auto (default; when a TLS proxy in front says the request came over HTTPS), always, or never (e.g. behind a proxy that passes on a client\'s own X-Forwarded-Proto). auto reads the header\'s first value, the outermost proxy\'s: it must set it itself (nginx: proxy_set_header X-Forwarded-Proto $scheme), never append to one the client sent (Forwarded\'s proto is read only where no X-Forwarded-Proto is sent). Same as web --secure-cookie' },
+    { name: 'COREVPN_GHOST_MODE', config: '-', description: 'OpenRC settings only: "yes" makes the init script start the server with --ghost' },
   ];
 
   configToml = `# CoreVPN Server Configuration
@@ -227,15 +228,12 @@ tls_key = "/etc/corevpn/server.key"
 ca_cert = "/etc/corevpn/ca.crt"
 dh_params = "/etc/corevpn/dh.pem"
 
-[admin]
-enabled = true
-listen_address = "0.0.0.0"
-listen_port = 8443
-username = "admin"
-password_hash = "$argon2id$..."
+# (the web UI has no section here: it signs in user admin with the
+# COREVPN_ADMIN_PASSWORD environment variable, and listens on
+# 127.0.0.1:8080 unless \`corevpn-server web --listen\` says otherwise)
 
 [logging]
-mode = "none"  # none, memory, file, database`;
+connection_mode = "none"  # none, memory, file, database, both`;
 
   networkConfig = `[network]
 # VPN tunnel subnet
@@ -257,28 +255,29 @@ ipv6_enabled = false
 ipv6_subnet = "fd00::/64"`;
 
   securityConfig = `[security]
-# TLS version (1.2 or 1.3)
-tls_version = "1.3"
+# TLS is always 1.3 with post-quantum (ML-KEM) key exchange only.
+# Clients need OpenSSL 3.5+ and a client certificate from this CA.
 
-# Data channel cipher
-cipher = "AES-256-GCM"
+# Data channel cipher: chacha20-poly1305 or aes-256-gcm (256-bit only)
+cipher = "chacha20-poly1305"
 
-# HMAC authentication
-auth = "SHA512"
+# HMAC authentication of control packets
+tls_auth = true
 
-# Certificate paths
-tls_cert = "/etc/corevpn/server.crt"
-tls_key = "/etc/corevpn/server.key"
-ca_cert = "/etc/corevpn/ca.crt"
+# Certificate lifetimes (new certificates use ML-DSA-65)
+cert_lifetime_days = 3650
+client_cert_lifetime_days = 90
 
-# Diffie-Hellman parameters (optional for TLS 1.3)
-dh_params = "/etc/corevpn/dh.pem"
+# Key renegotiation interval in seconds
+reneg_sec = 3600
 
-# Client certificate verification
-verify_client_cert = true
+# Revoked-clients list (default: revoked-clients.json in the data directory).
+# Revoke with: corevpn-server revoke --user <name>
+# revocation_list = "/var/lib/corevpn-revocation/revoked-clients.json"
 
-# Certificate revocation list
-crl_file = "/etc/corevpn/crl.pem"`;
+# CA private key (default: ca.key in the data directory). Only issuing needs it;
+# keep it where the VPN server cannot read it (also COREVPN_CA_KEY).
+# ca_key = "/var/lib/corevpn-ca/ca.key"`;
 
   oauth2Config = `[auth.oauth2]
 enabled = true
@@ -324,31 +323,28 @@ username_attribute = "uid"
 groups_attribute = "memberOf"`;
 
   loggingConfig = `[logging]
-# Logging mode: none, memory, file, database
-mode = "file"
+# Connection logging mode: none, memory, file, database, both
+connection_mode = "file"
+connection_log_file = "/var/log/corevpn/connections.log"
+# (for database or both)
+# connection_log_db = "/var/lib/corevpn/connections.db"
 
-# File logging settings
-[logging.file]
-path = "/var/log/corevpn/connections.log"
-rotation = "daily"
-max_files = 30
-format = "json"
-
-# Database logging settings
-[logging.database]
-url = "sqlite:///var/lib/corevpn/logs.db"
-retention_days = 90
+# Retention settings
+[logging.retention]
+days = 90
+max_file_size_mb = 100
+max_files = 10
 
 # Anonymization settings
 [logging.anonymization]
-hash_ips = true
+hash_client_ips = true
 hash_usernames = false
-round_timestamps = "1h"
+round_timestamps = true
 
 # Events to log
-[logging.events]
-connections = true
-auth_attempts = true
-data_transfer = false
-errors = true`;
+[logging.connection_events]
+connects = true
+disconnects = true
+auth_events = true
+transfer_stats = false`;
 }

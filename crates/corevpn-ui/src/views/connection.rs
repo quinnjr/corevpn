@@ -126,7 +126,7 @@ fn connection_card(ui: &mut egui::Ui, state: &mut AppState, backend: &mut VpnBac
                 painter.circle_stroke(
                     center,
                     circle_size / 2.0,
-                    egui::Stroke::new(3.0, circle_color),
+                    egui::Stroke::new(3.0_f32, circle_color),
                 );
                 // Inner dot
                 if status.is_connected() {

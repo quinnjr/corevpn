@@ -147,13 +147,22 @@ jobs:
       - name: Build release
         run: cargo build --release --target ${{ matrix.target }}
 
+      # (the corevpn-cli crate builds `corevpn`: shipped as corevpn-cli, as
+      # the release workflow and the packages do)
+      - name: Collect binaries
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/corevpn-server dist/
+          cp target/${{ matrix.target }}/release/corevpn dist/corevpn-cli
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
           name: corevpn-${{ matrix.target }}
+          if-no-files-found: error
           path: |
-            target/${{ matrix.target }}/release/corevpn-server
-            target/${{ matrix.target }}/release/corevpn-cli
+            dist/corevpn-server
+            dist/corevpn-cli
 
   docker:
     name: Docker Build

@@ -2,6 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
+/// OpenSSL names of the ML-KEM TLS groups the server accepts, preferred first
+pub const PQ_TLS_GROUPS: &str = "X25519MLKEM768:SecP256r1MLKEM768:MLKEM1024:MLKEM768";
+
+/// TLS 1.3 cipher suites the server accepts (256-bit keys only)
+pub const PQ_TLS_CIPHERSUITES: &str = "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
+
 /// Client configuration for .ovpn file generation
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientConfig {
@@ -85,8 +91,25 @@ impl ClientConfig {
         Ok(())
     }
 
+    /// For a supported (256-bit) data cipher, the other supported one
+    fn other_pq_data_cipher(cipher: &str) -> Option<&'static str> {
+        match cipher.to_uppercase().as_str() {
+            "AES-256-GCM" => Some("CHACHA20-POLY1305"),
+            "CHACHA20-POLY1305" => Some("AES-256-GCM"),
+            _ => None,
+        }
+    }
+
     /// Validate all certificates and keys before generating .ovpn
     pub fn validate(&self) -> Result<(), crate::ConfigError> {
+        // Data channel: 256-bit AEADs only (post-quantum strength)
+        if Self::other_pq_data_cipher(&self.cipher).is_none() {
+            return Err(crate::ConfigError::ValidationError(format!(
+                "cipher must be AES-256-GCM or CHACHA20-POLY1305, got '{}'",
+                self.cipher
+            )));
+        }
+
         // Validate CA certificate
         Self::validate_pem(&self.ca_cert, "CERTIFICATE")
             .map_err(|e| crate::ConfigError::ValidationError(format!("CA certificate: {}", e)))?;
@@ -163,6 +186,12 @@ impl ClientConfig {
             "persist-key".to_string(),
             "persist-tun".to_string(),
             "remote-cert-tls server".to_string(),
+            // ML-DSA server keys only sign (keyUsage digitalSignature 80,
+            // RFC 9881): without this, OpenVPN 3 clients expect the RSA-era
+            // digitalSignature+keyEncipherment (a0) or +keyAgreement (88).
+            // Those stay listed (this replaces the default list) for server
+            // certificates issued before the migration.
+            "remote-cert-ku 80 a0 88".to_string(),
             format!("cipher {}", self.cipher),
             format!("auth {}", self.auth),
             "verb 3".to_string(),
@@ -170,6 +199,15 @@ impl ClientConfig {
             "# Security settings".to_string(),
             "tls-client".to_string(),
             "tls-version-min 1.3".to_string(),
+            // Post-quantum only: ML-KEM key exchange (needs OpenSSL 3.5+)
+            // and 256-bit ciphers. The server accepts nothing else.
+            format!("tls-groups {}", PQ_TLS_GROUPS),
+            format!("tls-ciphersuites {}", PQ_TLS_CIPHERSUITES),
+            format!(
+                "data-ciphers {}:{}",
+                self.cipher.to_uppercase(),
+                Self::other_pq_data_cipher(&self.cipher).unwrap_or("AES-256-GCM")
+            ),
         ];
 
         if self.reneg_sec > 0 {
@@ -213,7 +251,13 @@ impl ClientConfig {
             lines.push("</tls-auth>".to_string());
         }
 
-        lines.join("\n")
+        // (made at its final size; each line, the key's too, wiped once
+        // joined)
+        let ovpn = lines.join("\n");
+        for line in &mut lines {
+            zeroize::Zeroize::zeroize(line);
+        }
+        ovpn
     }
 
     /// Generate a minimal .ovpn for mobile devices
@@ -332,23 +376,45 @@ impl ClientConfigBuilder {
     }
 
     /// Build the configuration
-    pub fn build(self) -> ClientConfig {
+    pub fn build(mut self) -> ClientConfig {
+        use std::mem::take;
         ClientConfig {
-            name: self.name,
-            remote_host: self.remote_host,
+            name: take(&mut self.name),
+            remote_host: take(&mut self.remote_host),
             remote_port: self.remote_port,
-            protocol: self.protocol,
-            ca_cert: self.ca_cert,
-            client_cert: self.client_cert,
-            client_key: self.client_key,
-            tls_auth_key: self.tls_auth_key,
-            tls_crypt_key: self.tls_crypt_key,
-            cipher: self.cipher,
-            auth: self.auth,
+            protocol: take(&mut self.protocol),
+            ca_cert: take(&mut self.ca_cert),
+            client_cert: take(&mut self.client_cert),
+            client_key: take(&mut self.client_key),
+            tls_auth_key: self.tls_auth_key.take(),
+            tls_crypt_key: self.tls_crypt_key.take(),
+            cipher: take(&mut self.cipher),
+            auth: take(&mut self.auth),
             key_direction: self.key_direction,
             reneg_sec: self.reneg_sec,
-            extra_options: self.extra_options,
+            extra_options: take(&mut self.extra_options),
         }
+    }
+}
+
+/// (the private key and the tls-auth or tls-crypt key wiped once dropped)
+impl Drop for ClientConfigBuilder {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.client_key.zeroize();
+        self.tls_auth_key.zeroize();
+        self.tls_crypt_key.zeroize();
+    }
+}
+
+/// (the private key and the tls-auth or tls-crypt key wiped once dropped,
+/// a clone's too)
+impl Drop for ClientConfig {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.client_key.zeroize();
+        self.tls_auth_key.zeroize();
+        self.tls_crypt_key.zeroize();
     }
 }
 
@@ -387,5 +453,21 @@ mod tests {
         assert!(ovpn.contains("<ca>"));
         assert!(ovpn.contains("<cert>"));
         assert!(ovpn.contains("<key>"));
+        assert!(ovpn.contains(&format!("tls-groups {PQ_TLS_GROUPS}")));
+        assert!(ovpn.contains(&format!("tls-ciphersuites {PQ_TLS_CIPHERSUITES}")));
+        assert!(ovpn.contains("data-ciphers AES-256-GCM:CHACHA20-POLY1305"));
+        // ML-DSA server certificates have keyUsage digitalSignature only
+        assert!(ovpn.contains("remote-cert-tls server\nremote-cert-ku 80 a0 88\n"));
+    }
+
+    #[test]
+    fn test_rejects_128_bit_data_cipher() {
+        let config = ClientConfigBuilder::new("test", "vpn.example.com")
+            .ca_cert("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----")
+            .client_cert("-----BEGIN CERTIFICATE-----\nCLIENT\n-----END CERTIFICATE-----")
+            .client_key("-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----")
+            .cipher("AES-128-GCM")
+            .build();
+        assert!(config.validate().is_err());
     }
 }

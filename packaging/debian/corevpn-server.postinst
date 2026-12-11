@@ -14,8 +14,16 @@ case "$1" in
                     --gecos "CoreVPN Server" corevpn
         fi
 
+        # The web UI's own user: only it can read the CA private key
+        if ! getent passwd corevpn-web >/dev/null; then
+            adduser --system --ingroup corevpn --home /var/lib/corevpn \
+                    --no-create-home --shell /usr/sbin/nologin \
+                    --gecos "CoreVPN Web Admin" corevpn-web
+        fi
+
         # Create directories
         install -d -m 0750 -o corevpn -g corevpn /var/lib/corevpn
+        chmod 0750 /var/lib/corevpn
         install -d -m 0750 -o corevpn -g corevpn /var/log/corevpn
         install -d -m 0750 -o root -g corevpn /etc/corevpn
 
@@ -32,6 +40,73 @@ case "$1" in
                 chown root:corevpn /etc/corevpn/config.toml
                 echo "Please edit /etc/corevpn/config.toml and run 'corevpn-server setup'"
             fi
+        fi
+
+        # (an upgrade from another version, also a configure run again after
+        # a failed one, $2 being the last version configured: not a
+        # dpkg-reconfigure, which restarts nothing)
+        upgraded=""
+        if [ -n "${2:-}" ] \
+            && [ "$2" != "$(dpkg-query -W -f='${Version}' corevpn-server 2>/dev/null)" ]; then
+            upgraded=1
+        fi
+
+        # Keep the CA private key where only the web UI's user can open it, out of
+        # the VPN server's reach, for the main config and each instance (moves a
+        # key from an older install; idempotent)
+        # (on an upgrade under systemd, which restarts the servers below, a
+        # web UI it pauses is started after them, once)
+        if [ -n "${upgraded}" ] && [ -d /run/systemd/system ]; then
+            COREVPN_WEB_RESTART_NEXT=1 /usr/lib/corevpn/isolate-ca-key || true
+        else
+            /usr/lib/corevpn/isolate-ca-key || true
+        fi
+
+        # (without systemd, e.g. in a container, nothing here can restart
+        # them)
+        if [ -n "${upgraded}" ] && [ ! -d /run/systemd/system ]; then
+            echo "If CoreVPN is running, restart its server(s) and web UI now: the CA key"
+            echo "and revocation list may have moved, and a running server would keep"
+            echo "watching the list's old place. The web UI must now run as corevpn-web"
+            echo "(group corevpn): only that user can read the moved CA key and write"
+            echo "the revocation list"
+        fi
+
+        # On upgrade, restart running services with the new units: the web UI
+        # still runs as the old user, which can no longer read the moved CA
+        # key, and the servers still watch the revocation list's old place
+        if [ -n "${upgraded}" ] && [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            # (an older package's prerm stopped them first: the ones it
+            # stopped, as preinst noted, are started again; with no note of
+            # which, e.g. written by an older preinst, the enabled ones.
+            # Before the restart below, which may start a paused web UI:
+            # bound to its server, that would start a held one, unchecked.
+            # Marked first, so that restart skips the ones started here:
+            # one restart, never two)
+            since_mark=""
+            if [ -e /run/corevpn-stopped-for-upgrade ]; then
+                /usr/lib/corevpn/isolate-ca-key --mark-restart || true
+                since_mark=--since-mark
+                if [ "$(head -n 1 /run/corevpn-stopped-for-upgrade)" = recorded ]; then
+                    COREVPN_STOPPED_UNITS="$(tail -n +2 /run/corevpn-stopped-for-upgrade)"
+                    export COREVPN_STOPPED_UNITS
+                fi
+                rm -f /run/corevpn-stopped-for-upgrade
+                /usr/lib/corevpn/isolate-ca-key --start-enabled || true
+                # (only when it stopped any, or which is not known)
+                if [ -z "${COREVPN_STOPPED_UNITS+set}" ] || [ -n "${COREVPN_STOPPED_UNITS}" ]; then
+                    echo "corevpn: the previous package stopped CoreVPN's services" \
+                         "for this upgrade; each one started again is named above:" \
+                         "start any other you run" >&2
+                fi
+                unset COREVPN_STOPPED_UNITS
+            fi
+            # (not a held server, e.g. one that cannot read its ta.key,
+            # which would not start again; and none, nor the web UI, after
+            # an environment file was refused: isolate-ca-key said how to
+            # fix it)
+            /usr/lib/corevpn/isolate-ca-key --restart-running ${since_mark} || true
         fi
 
         # Create environment file if it doesn't exist
@@ -54,14 +129,124 @@ case "$1" in
         echo "Quick start:"
         echo "  1. Edit /etc/corevpn/config.toml"
         echo "  2. Run: sudo corevpn-server setup --data-dir /var/lib/corevpn"
-        echo "  3. Set admin password: echo 'COREVPN_ADMIN_PASSWORD=your-password' >> /etc/corevpn/environment"
-        echo "  4. Enable and start: sudo systemctl enable --now corevpn-server"
+        # (only what /etc/corevpn/environment lacks, or holds but the web UI refuses: appending a
+        # second password, as on an upgrade, would replace the one in use. Each
+        # read as the services read it: its last line, e.g. `export NAME=value`,
+        # indented, or quoted, an empty value unset; a published password, as an
+        # old hint's literal text, or a CSRF key secret under 32 bytes, blank, the
+        # password, or of under 8 different characters, to be replaced)
+        corevpn_env_value() {
+            sed -n -E "s/^[[:space:]]*(export[[:space:]]+)?$1=//p" /etc/corevpn/environment 2>/dev/null | tail -n 1 \
+                | sed -E "s/[[:blank:]]+\$//; s/^\"(.*)\"\$/\\1/; s/^'(.*)'\$/\\1/"
+        }
+        # (whether it is valid UTF-8, as the web UI needs every value it reads:
+        # no overlong form, surrogate, or code point past U+10FFFF)
+        corevpn_utf8() {
+            printf '%s' "$1" | od -An -v -tu1 | awk '
+                { for (i = 1; i <= NF; i++) { b = $i + 0; if (need > 0) { if (b < lo || b > hi) { bad = 1 } need--; lo = 128; hi = 191 } else if (b < 128) { } else { lo = 128; hi = 191; if (b >= 194 && b <= 223) { need = 1 } else if (b >= 224 && b <= 239) { need = 2; if (b == 224) { lo = 160 } if (b == 237) { hi = 159 } } else if (b >= 240 && b <= 244) { need = 3; if (b == 240) { lo = 144 } if (b == 244) { hi = 143 } } else { bad = 1 } } } }
+                END { exit (bad || need > 0) ? 1 : 0 }'
+        }
+        # (whether it holds a C1 control character, U+0080 to U+009F, e.g. a NEL:
+        # the web UI refuses a password with one, as with an ASCII one)
+        corevpn_c1() {
+            printf '%s' "$1" | od -An -v -tu1 | awk '
+                { for (i = 1; i <= NF; i++) { b = $i + 0; if (p == 194 && b >= 128 && b <= 159) { found = 1 } p = b } }
+                END { exit found ? 0 : 1 }'
+        }
+        # (its different characters, as the web UI counts them: UTF-8 ones,
+        # whatever the locale, never bytes)
+        corevpn_distinct() {
+            printf '%s' "$1" | od -An -v -tu1 | awk '
+                { for (i = 1; i <= NF; i++) { if ($i < 128 || $i >= 192) { if (c != "") { seen[c] = 1 } c = $i } else { c = c "," $i } } }
+                END { if (c != "") { seen[c] = 1 } n = 0; for (k in seen) { n++ } print n }'
+        }
+        corevpn_password=$(corevpn_env_value COREVPN_ADMIN_PASSWORD)
+        case "$(printf '%s' "${corevpn_password}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | tr '[:upper:]' '[:lower:]')" in
+            '')
+                corevpn_has_password=no
+                ;;
+            '$(openssl rand -base64 32)' | changeme | your-secure-password | your-password \
+                | change_me_generate_secure_password | your_password_here | admin | password)
+                corevpn_has_password=refused
+                ;;
+            *)
+                corevpn_has_password=yes
+                ;;
+        esac
+        # (a control character, e.g. a tab, or a line break's CR from a file
+        # edited on Windows: refused by the web UI as well)
+        if [ "${corevpn_has_password}" = yes ] \
+            && { printf '%s' "${corevpn_password}" | LC_ALL=C grep -q '[[:cntrl:]]' \
+                || corevpn_c1 "${corevpn_password}" \
+                || ! corevpn_utf8 "${corevpn_password}"; }; then
+            corevpn_has_password=refused
+        fi
+        corevpn_key=$(corevpn_env_value COREVPN_WEB_CSRF_KEY)
+        if [ -z "${corevpn_key}" ]; then
+            corevpn_has_key=no
+        elif [ "$(printf '%s' "${corevpn_key}" | wc -c)" -lt 32 ] \
+            || [ -z "$(printf '%s' "${corevpn_key}" | tr -d '[:space:]')" ] \
+            || [ "${corevpn_key}" = "${corevpn_password}" ] \
+            || [ "$(corevpn_distinct "${corevpn_key}")" -lt 8 ] \
+            || ! corevpn_utf8 "${corevpn_key}"; then
+            corevpn_has_key=refused
+        else
+            corevpn_has_key=yes
+        fi
+        case "${corevpn_has_password}-${corevpn_has_key}" in
+            no-no)
+                echo "  3. Set the admin password and set the web UI's CSRF key secret in /etc/corevpn/environment:"
+                echo "     { echo \"COREVPN_ADMIN_PASSWORD=\$(openssl rand -base64 32)\"; echo \"COREVPN_WEB_CSRF_KEY=\$(openssl rand -base64 32)\"; } | sudo tee -a /etc/corevpn/environment >/dev/null"
+                ;;
+            no-refused)
+                echo "  3. Set the admin password and replace the web UI's CSRF key secret (one the web UI refuses: under 32 bytes, blank, the password, of under 8 different characters, or not UTF-8) in /etc/corevpn/environment:"
+                echo "     remove its COREVPN_WEB_CSRF_KEY lines, then:"
+                echo "     { echo \"COREVPN_ADMIN_PASSWORD=\$(openssl rand -base64 32)\"; echo \"COREVPN_WEB_CSRF_KEY=\$(openssl rand -base64 32)\"; } | sudo tee -a /etc/corevpn/environment >/dev/null"
+                ;;
+            no-yes)
+                echo "  3. Set the admin password in /etc/corevpn/environment:"
+                echo "     echo \"COREVPN_ADMIN_PASSWORD=\$(openssl rand -base64 32)\" | sudo tee -a /etc/corevpn/environment >/dev/null"
+                ;;
+            refused-no)
+                echo "  3. Replace the admin password (one the web UI refuses: one this project published, holding a control character, or not UTF-8) and set the web UI's CSRF key secret in /etc/corevpn/environment:"
+                echo "     remove its COREVPN_ADMIN_PASSWORD lines, then:"
+                echo "     { echo \"COREVPN_ADMIN_PASSWORD=\$(openssl rand -base64 32)\"; echo \"COREVPN_WEB_CSRF_KEY=\$(openssl rand -base64 32)\"; } | sudo tee -a /etc/corevpn/environment >/dev/null"
+                ;;
+            refused-refused)
+                echo "  3. Replace the admin password (one the web UI refuses: one this project published, holding a control character, or not UTF-8) and replace the web UI's CSRF key secret (one the web UI refuses: under 32 bytes, blank, the password, of under 8 different characters, or not UTF-8) in /etc/corevpn/environment:"
+                echo "     remove its COREVPN_ADMIN_PASSWORD and COREVPN_WEB_CSRF_KEY lines, then:"
+                echo "     { echo \"COREVPN_ADMIN_PASSWORD=\$(openssl rand -base64 32)\"; echo \"COREVPN_WEB_CSRF_KEY=\$(openssl rand -base64 32)\"; } | sudo tee -a /etc/corevpn/environment >/dev/null"
+                ;;
+            refused-yes)
+                echo "  3. Replace the admin password (one the web UI refuses: one this project published, holding a control character, or not UTF-8) in /etc/corevpn/environment:"
+                echo "     remove its COREVPN_ADMIN_PASSWORD lines, then:"
+                echo "     echo \"COREVPN_ADMIN_PASSWORD=\$(openssl rand -base64 32)\" | sudo tee -a /etc/corevpn/environment >/dev/null"
+                ;;
+            yes-no)
+                echo "  3. Set the web UI's CSRF key secret in /etc/corevpn/environment (the admin password set there is kept):"
+                echo "     echo \"COREVPN_WEB_CSRF_KEY=\$(openssl rand -base64 32)\" | sudo tee -a /etc/corevpn/environment >/dev/null"
+                ;;
+            yes-refused)
+                echo "  3. Replace the web UI's CSRF key secret (one the web UI refuses: under 32 bytes, blank, the password, of under 8 different characters, or not UTF-8) in /etc/corevpn/environment (the admin password set there is kept):"
+                echo "     remove its COREVPN_WEB_CSRF_KEY lines, then:"
+                echo "     echo \"COREVPN_WEB_CSRF_KEY=\$(openssl rand -base64 32)\" | sudo tee -a /etc/corevpn/environment >/dev/null"
+                ;;
+            yes-yes)
+                echo "  3. The admin password and the web UI's CSRF key secret are set in /etc/corevpn/environment"
+                ;;
+        esac
+        echo "  4. Enable and start: sudo systemctl enable --now corevpn-server corevpn-web"
         echo ""
-        echo "For ghost mode (no logging): Add '--ghost' to ExecStart in service file"
+        echo "For ghost mode (no logging): set connection_mode = \"none\" under [logging] in"
+        echo "config.toml, or add --ghost to ExecStart through a drop-in"
+        echo "(sudo systemctl edit corevpn-server), which an upgrade keeps"
         echo ""
         ;;
 
     abort-upgrade|abort-remove|abort-deconfigure)
+        # (an upgrade that failed: preinst's note must not start, at a later
+        # one, a service stopped since)
+        rm -f /run/corevpn-stopped-for-upgrade
         ;;
 
     *)

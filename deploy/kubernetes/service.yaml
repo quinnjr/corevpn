@@ -39,6 +39,9 @@ metadata:
     app.kubernetes.io/component: web
 spec:
   type: ClusterIP
+  # (no ClientIP affinity: reached through the ingress, the Service sees
+  # its few addresses, never each browser's, and would pin all to one pod;
+  # the ingress's cookie affinity keeps each browser on one web pod)
   ports:
     - name: http
       port: 80

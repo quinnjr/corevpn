@@ -1,3 +1,6 @@
 /target
 /local-dev/
 /plasma/build/
+
+# Compose secrets (the web UI admin password)
+deploy/.env

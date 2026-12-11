@@ -4,33 +4,416 @@
 name="CoreVPN Web Admin"
 description="Web-based administration interface for CoreVPN"
 
+# (claim: names the running process in this service's own pidfile, as
+# after an upgrade from older scripts, whose one shared pidfile could not)
+extra_started_commands="claim"
+description_claim="Record the running process in this service's own pidfile"
+
 command="/usr/bin/corevpn-server"
 command_args="web --config ${COREVPN_CONFIG:-/etc/corevpn/config.toml} --listen ${COREVPN_WEB_LISTEN:-127.0.0.1:8080}"
-command_user="${COREVPN_USER:-corevpn}:${COREVPN_GROUP:-corevpn}"
+# (as older scripts ran it: see own_pidfile)
+command_args_old="${command_args}"
+# Its own user, the only one that can read the CA private key (the
+# packages keep /var/lib/corevpn-ca and /var/lib/corevpn-revocation its)
+command_user="corevpn-web:corevpn"
 command_background=true
 
-pidfile="/run/corevpn/corevpn-web.pid"
-output_log="/var/log/corevpn/web.log"
-error_log="/var/log/corevpn/web.err"
-
-# Additional options
-extra_started_commands="reload"
+# Its own directories, writable by its user
+# (one each for a copy, corevpn-web.NAME, a link to this script: never
+# another's process to stop)
+# (in root's /run, never a directory its user can write: root writes
+# and trusts it)
+pidfile="/run/${RC_SVCNAME}.pid"
+output_log="/var/log/corevpn-web/web${RC_SVCNAME#corevpn-web}.log"
+error_log="/var/log/corevpn-web/web${RC_SVCNAME#corevpn-web}.err"
 
 depend() {
-    need net corevpn-server
+    # (a copy, corevpn-web.NAME, needs its own instance, corevpn-server.NAME)
+    # (one for the main config, with no instance of that name: the main
+    # server)
+    if [ -e "/etc/init.d/corevpn-server${RC_SVCNAME#corevpn-web}" ]; then
+        need net "corevpn-server${RC_SVCNAME#corevpn-web}"
+    else
+        need net corevpn-server
+    fi
     use logger
 }
 
+# env_read FILE VAR: VAR's value in FILE, as the shell would set it by
+# reading the file's NAME=value lines (the last assignment, quotes and
+# escapes resolved), but never run, and only as setup and the upgrade read
+# it: the whole file is refused, the value never shown, where what the
+# shell sets cannot be told (a command, e.g. `set -a` or a heredoc, or a
+# `;`, `&`, `|`, redirection or backquote outside quotes, a quote or `$(`
+# left open at its end, `readonly` naming VAR, or VAR other than set or
+# read), and VAR's own value where the shell would expand it (`$`, a
+# backquote, a leading `~`), or VAR not the first assignment on its line,
+# or carried over lines. Another variable's value may expand (e.g. the
+# admin password's `$(openssl ...)`): it cannot set VAR; but a quote inside
+# a `$(...)` inside double quotes is read as closing the outer one, a
+# blank inside `${...}` splits it, and a `~` after any `:` (quoted or not)
+# counts as expanded, as setup and the upgrade helper read them: such a
+# line may make the file unclear, refused by all three alike
+env_read() {
+    if [ ! -f "$1" ]; then
+        return 0
+    fi
+    er_out="$(VAR="$2" awk '
+        # (logical line s as the shell splits it into words: words[],
+        # each as written; vals[], unquoted; plains[], whether it expands
+        # nothing. "OPEN" when a quote, `$(` or a backslash carries it on,
+        # "UNCLEAR" on shell syntax outside quotes, else "OK")
+        function scan(s,    i, n, c, d, q, depth, inw, w, dec, pl) {
+            n = length(s)
+            q = ""
+            depth = 0
+            nw = 0
+            inw = 0
+            w = ""
+            dec = ""
+            pl = 1
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (q != "") {
+                    w = w c
+                    if (c == q) {
+                        q = ""
+                    } else if (q == "\"" && c == "\\") {
+                        if (i == n) { return "OPEN" }
+                        i++
+                        d = substr(s, i, 1)
+                        w = w d
+                        if (d == "\n") { continue }
+                        if (d ~ /[$`"\\]/) { dec = dec d } else { dec = dec c d }
+                    } else {
+                        if (q == "\"" && (c == "$" || c == "`")) { pl = 0 }
+                        dec = dec c
+                    }
+                    continue
+                }
+                if (c == "\\") {
+                    if (i == n) { return "OPEN" }
+                    i++
+                    d = substr(s, i, 1)
+                    if (d == "\n") { continue }
+                    inw = 1
+                    w = w c d
+                    dec = dec d
+                    continue
+                }
+                if (c == "\"" || c == "\047") {
+                    inw = 1
+                    q = c
+                    w = w c
+                    continue
+                }
+                if (depth > 0) {
+                    w = w c
+                    if (c == "(") { depth++ } else if (c == ")") { depth-- }
+                    continue
+                }
+                if (c == "$" && substr(s, i + 1, 1) == "(") {
+                    inw = 1
+                    w = w "$("
+                    i++
+                    depth = 1
+                    pl = 0
+                    continue
+                }
+                if (c == "#" && !inw) { break }
+                if (c ~ /[ \t\n]/) {
+                    if (inw) {
+                        nw++
+                        words[nw] = w
+                        vals[nw] = dec
+                        plains[nw] = pl
+                        w = ""
+                        dec = ""
+                        pl = 1
+                        inw = 0
+                    }
+                    continue
+                }
+                if (c ~ /[;&|()<>`]/) { return "UNCLEAR" }
+                if (c == "$") { pl = 0 }
+                # (`~` only where the shell expands it: starting the value,
+                # or after a `:`)
+                if (c == "~" && (dec ~ /^[A-Za-z_][A-Za-z0-9_]*=$/ || dec ~ /:$/)) { pl = 0 }
+                inw = 1
+                w = w c
+                dec = dec c
+            }
+            if (q != "" || depth > 0) { return "OPEN" }
+            if (inw) {
+                nw++
+                words[nw] = w
+                vals[nw] = dec
+                plains[nw] = pl
+            }
+            return "OK"
+        }
+        # (whether word w names var other than as a read, $VAR or ${VAR})
+        function names(w, var,    t) {
+            t = w
+            gsub("\\$\\{" var "\\}", "", t)
+            gsub("\\$" var "([^A-Za-z0-9_]|$)", "", t)
+            return t ~ ("(^|[^A-Za-z0-9_])" var "([^A-Za-z0-9_]|$)")
+        }
+        BEGIN { var = ENVIRON["VAR"] }
+        { sub(/\r$/, "") }
+        {
+            multi = (pending != "")
+            logical = multi ? pending "\n" $0 : $0
+            r = scan(logical)
+            if (r == "OPEN") { pending = logical; next }
+            pending = ""
+            if (r != "OK") { unclear = 1; next }
+            st = 1
+            bare = 0
+            if (words[1] == "export" || words[1] == "readonly") {
+                st = 2
+                bare = 1
+            }
+            for (k = st; k <= nw; k++) {
+                if (words[k] ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+                    name = substr(words[k], 1, index(words[k], "=") - 1)
+                    value = substr(words[k], index(words[k], "=") + 1)
+                } else if (bare && words[k] ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
+                    name = words[k]
+                    value = ""
+                } else {
+                    unclear = 1
+                    break
+                }
+                if (name == var && words[1] == "readonly") { unclear = 1; break }
+                if (words[k] ~ ("^" var "=")) {
+                    # (only as the assignment opening its line, on one line,
+                    # as setup and the upgrade helper read it)
+                    if (k != st || multi) { unclear = 1; break }
+                    if (plains[k]) {
+                        last = "OK" substr(vals[k], index(vals[k], "=") + 1)
+                    } else {
+                        last = "BAD"
+                    }
+                    continue
+                }
+                if (names(value, var)) { unclear = 1; break }
+            }
+        }
+        END {
+            if (pending != "" || unclear || last == "BAD") { print "BAD"; exit }
+            printf "%s", last
+        }' "$1")" || return 1
+    case "${er_out}" in
+        BAD)
+            eerror "$2 in $1 cannot be told without running the file: write only"
+            eerror "NAME=value lines (and comments), and $2's value with no \$ or"
+            eerror "backquote, quoted with '...' where it holds blanks or quotes"
+            return 1
+            ;;
+    esac
+    printf '%s' "${er_out#OK}"
+}
+
+# env_file_safe FILE: whether FILE, which this script reads as root, is
+# root's alone (as is its directory): one another user can write would let
+# that user choose the CA key's and revocation list's places, or the admin
+# password
+env_file_safe() {
+    # (the file a link leads to, every directory above it, and every
+    # directory above the name itself: whoever can write one can replace
+    # the file, or the link, between this check and its use)
+    ef_file="$(readlink -f "$1" 2>/dev/null)" || return 1
+    root_alone "${ef_file}" && dir_safe "${ef_file%/*}" && dir_safe "${1%/*}"
+}
+
+# root_alone PATH: whether PATH (through links) is root's, and neither its
+# group nor others can write it
+root_alone() {
+    ra_stat="$(stat -L -c '%u %a' "$1" 2>/dev/null)" || return 1
+    ra_mode="${ra_stat#* }"
+    ra_mode="00${ra_mode}"
+    ra_mode="${ra_mode#"${ra_mode%???}"}"
+    case "${ra_stat%% *}:${ra_mode}" in
+        0:?[0145][0145]) return 0 ;;
+    esac
+    return 1
+}
+
+# dir_safe DIR: whether DIR and every directory above it are root's alone
+dir_safe() {
+    ds_dir="$(readlink -f "${1:-/}" 2>/dev/null)" || return 1
+    while :; do
+        root_alone "${ds_dir:-/}" || return 1
+        if [ -z "${ds_dir}" ] || [ "${ds_dir}" = / ]; then
+            return 0
+        fi
+        ds_dir="${ds_dir%/*}"
+    done
+}
+
 start_pre() {
+    # The CA key's and revocation list's places, as the server's script
+    # takes them: from the environment file beside the config it runs
+    # (/etc/corevpn/environment for the main one), else, for the main web
+    # UI only, its conf.d file (OpenRC loads it for a corevpn-web.NAME
+    # copy too, but its places are the main config's)
+    # (an empty value there sets nothing, as the install tools read it)
+    env_file="$(dirname "${COREVPN_CONFIG:-/etc/corevpn/config.toml}")/environment"
+    # (one in a directory another user can write, e.g. an instance's in
+    # its own user's: refused if there, never read if not, as that user
+    # could put one there after this check)
+    if [ -e "${env_file}" ] || [ -L "${env_file}" ]; then
+        if ! env_file_safe "${env_file}"; then
+            eerror "${env_file} (or a directory above it) is not root's alone: another"
+            eerror "user could choose the CA key's and list's places or the password"
+            eerror "through it; make them root's, not group- or world-writable"
+            return 1
+        fi
+    elif ! dir_safe "${env_file%/*}"; then
+        env_file=/nonexistent/corevpn-environment
+    fi
+    for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
+        # (read as text, never run: see env_read)
+        value="$(env_read "${env_file}" "${var}")" || return 1
+        if [ -z "${value}" ] && [ "${RC_SVCNAME}" = corevpn-web ]; then
+            eval "value=\"\${${var}:-}\""
+            # (the server's conf.d must agree, or this records revocations
+            # where the server never looks: refused, as setup and the
+            # upgrade refuse it)
+            other="$(unset "${var}"
+                if [ -f /etc/conf.d/corevpn-server ]; then
+                    . /etc/conf.d/corevpn-server
+                fi
+                eval "printf '%s' \"\${${var}:-}\"")"
+            # (only where the server runs this config, as setup reads it: one
+            # running another keeps its own list)
+            other_runs="$(unset COREVPN_CONFIG
+                if [ -f /etc/conf.d/corevpn-server ]; then
+                    . /etc/conf.d/corevpn-server
+                fi
+                printf '%s' "${COREVPN_CONFIG:-/etc/corevpn/config.toml}")"
+            own_runs="${COREVPN_CONFIG:-/etc/corevpn/config.toml}"
+            case "${other_runs}" in
+                /*) ;;
+                *) other_runs="/${other_runs}" ;;
+            esac
+            case "${own_runs}" in
+                /*) ;;
+                *) own_runs="/${own_runs}" ;;
+            esac
+            # (by the place each names, as setup compares them: `.`, `//`
+            # and links resolved, never by spelling)
+            resolved_runs="$(readlink -f -- "${other_runs}" 2>/dev/null)"
+            if [ -n "${resolved_runs}" ]; then
+                other_runs="${resolved_runs}"
+            fi
+            resolved_runs="$(readlink -f -- "${own_runs}" 2>/dev/null)"
+            if [ -n "${resolved_runs}" ]; then
+                own_runs="${resolved_runs}"
+            fi
+            # (the revocation list alone: the CA key is the web UI's, which
+            # the server never reads, so its conf.d alone decides it)
+            if [ "${var}" = COREVPN_REVOCATION_LIST ] && [ "${other_runs}" = "${own_runs}" ] \
+                && [ "${value}" != "${other}" ]; then
+                eerror "/etc/conf.d/corevpn-server and /etc/conf.d/corevpn-web set ${var}"
+                eerror "differently: make them the same (or set it in ${env_file})"
+                return 1
+            fi
+        fi
+        if [ "${RC_SVCNAME}" != corevpn-web ] && [ -f "/etc/conf.d/${RC_SVCNAME}" ] \
+            && [ -n "$(unset "${var}"; . "/etc/conf.d/${RC_SVCNAME}"
+                eval "printf '%s' \"\${${var}:-}\"")" ]; then
+            ewarn "${var} in /etc/conf.d/${RC_SVCNAME} is ignored: set it in ${env_file}"
+        fi
+        unset "${var}"
+        if [ -n "${value}" ]; then
+            export "${var}=${value}"
+        fi
+        eval "chosen_${var}=\"\${value}\""
+    done
+
     # Create necessary directories
-    checkpath -d -m 0750 -o ${command_user} /run/corevpn
-    checkpath -d -m 0750 -o ${command_user} /var/log/corevpn
+    if [ -n "${COREVPN_USER:-}" ]; then
+        ewarn "COREVPN_USER no longer applies to ${RC_SVCNAME}: it runs as ${command_user%%:*}"
+        ewarn "the owner of the CA key in /var/lib/corevpn-ca"
+    fi
+    if [ -n "${COREVPN_GROUP:-}" ]; then
+        ewarn "COREVPN_GROUP no longer applies to ${RC_SVCNAME}: it runs in group corevpn,"
+        ewarn "which ta.key is shared with"
+    fi
+
+    checkpath -d -m 0750 -o ${command_user} /var/log/corevpn-web
 
     # Check for admin password
-    if [ -z "${COREVPN_ADMIN_PASSWORD}" ]; then
-        if [ -f /etc/corevpn/environment ]; then
-            . /etc/corevpn/environment
+    # (the password from the config's environment file, else the main one,
+    # where systemd's unit reads it)
+    # (a copy: its own environment file's over the main web UI's, which
+    # OpenRC loads from /etc/conf.d/corevpn-web for every copy too; never
+    # over the one its own conf.d sets)
+    own_confd=""
+    if [ -f "/etc/conf.d/${RC_SVCNAME}" ]; then
+        own_confd="$(unset COREVPN_ADMIN_PASSWORD
+            . "/etc/conf.d/${RC_SVCNAME}"
+            printf '%s' "${COREVPN_ADMIN_PASSWORD:-}")"
+    fi
+    if [ "${RC_SVCNAME}" != corevpn-web ] && [ -z "${own_confd}" ] && [ -f "${env_file}" ]; then
+        own_password="$(env_read "${env_file}" COREVPN_ADMIN_PASSWORD)" \
+            || return 1
+        if [ -n "${own_password}" ]; then
+            COREVPN_ADMIN_PASSWORD="${own_password}"
+            own_env_password=yes
         fi
+        unset own_password
+    fi
+    # (a copy that sets no password of its own, in its conf.d or its
+    # environment file, keeping the one the main web UI's conf.d set: that
+    # file's CSRF key secret too, below, which guards the same password)
+    # (only if that file sets the very password it kept, never one from
+    # elsewhere, e.g. the service's environment)
+    if [ "${RC_SVCNAME}" != corevpn-web ] && [ -z "${own_confd}" ] \
+        && [ -z "${own_env_password:-}" ] && [ -n "${COREVPN_ADMIN_PASSWORD}" ] \
+        && [ -f /etc/conf.d/corevpn-web ] \
+        && [ "$(unset COREVPN_ADMIN_PASSWORD
+                . /etc/conf.d/corevpn-web
+                printf '%s' "${COREVPN_ADMIN_PASSWORD:-}")" = "${COREVPN_ADMIN_PASSWORD}" ]; then
+        password_from_main_confd=yes
+    fi
+    unset own_confd own_env_password
+    if [ -z "${COREVPN_ADMIN_PASSWORD}" ]; then
+        # (its password alone, read in a subshell: never its other
+        # settings, e.g. an `export` line, or a variable of this script)
+        if [ -f "${env_file}" ]; then
+            COREVPN_ADMIN_PASSWORD="$(env_read "${env_file}" COREVPN_ADMIN_PASSWORD)" \
+            || return 1
+        fi
+        # (a copy's fallback to the main file: its password alone, never
+        # the main config's other settings)
+        if [ -z "${COREVPN_ADMIN_PASSWORD}" ] && [ -f /etc/corevpn/environment ] \
+            && ! env_file_safe /etc/corevpn/environment; then
+            eerror "/etc/corevpn/environment (or its directory) is not root's alone:"
+            eerror "another user could choose the password through it; make both"
+            eerror "root's, not group- or world-writable"
+            return 1
+        fi
+        if [ -z "${COREVPN_ADMIN_PASSWORD}" ] && [ -f /etc/corevpn/environment ]; then
+            COREVPN_ADMIN_PASSWORD="$(env_read /etc/corevpn/environment COREVPN_ADMIN_PASSWORD)" \
+            || return 1
+            # (the CSRF key secret below then from there too, as the
+            # password it guards)
+            password_from_main=yes
+        fi
+        # (the CA key's and revocation list's places chosen above, which
+        # reading the files may have changed, e.g. to an empty value)
+        # (none chosen: unset, never one the main file set, perhaps on an
+        # `export` line)
+        for var in COREVPN_CA_KEY COREVPN_REVOCATION_LIST; do
+            eval "value=\"\${chosen_${var}}\""
+            unset "${var}"
+            if [ -n "${value}" ]; then
+                export "${var}=${value}"
+            fi
+        done
     fi
 
     if [ -z "${COREVPN_ADMIN_PASSWORD}" ]; then
@@ -40,16 +423,419 @@ start_pre() {
     fi
 
     export COREVPN_ADMIN_PASSWORD
+    # (the session cookie's mode, read by the web UI from its environment:
+    # never on its command line, by which a web UI an older script started
+    # is found)
+    # (a copy: its own conf.d's alone, never the main web UI's, which
+    # OpenRC loads from /etc/conf.d/corevpn-web for every copy too, e.g.
+    # "always" behind its HTTPS proxy, for a copy reached over plain HTTP)
+    if [ "${RC_SVCNAME}" != corevpn-web ]; then
+        COREVPN_WEB_SECURE_COOKIE=""
+        if [ -f "/etc/conf.d/${RC_SVCNAME}" ]; then
+            COREVPN_WEB_SECURE_COOKIE="$(unset COREVPN_WEB_SECURE_COOKIE
+                . "/etc/conf.d/${RC_SVCNAME}"
+                printf '%s' "${COREVPN_WEB_SECURE_COOKIE:-}")"
+        fi
+    fi
+    if [ -n "${COREVPN_WEB_SECURE_COOKIE}" ]; then
+        export COREVPN_WEB_SECURE_COOKIE
+    else
+        unset COREVPN_WEB_SECURE_COOKIE
+    fi
+    # (the proxies trusted to name a sign-in's client, for its pacing; a
+    # copy: its own conf.d's alone, as the cookie mode)
+    if [ "${RC_SVCNAME}" != corevpn-web ]; then
+        COREVPN_WEB_TRUSTED_PROXIES=""
+        if [ -f "/etc/conf.d/${RC_SVCNAME}" ]; then
+            COREVPN_WEB_TRUSTED_PROXIES="$(unset COREVPN_WEB_TRUSTED_PROXIES
+                . "/etc/conf.d/${RC_SVCNAME}"
+                printf '%s' "${COREVPN_WEB_TRUSTED_PROXIES:-}")"
+        fi
+    fi
+    if [ -n "${COREVPN_WEB_TRUSTED_PROXIES}" ]; then
+        export COREVPN_WEB_TRUSTED_PROXIES
+    else
+        unset COREVPN_WEB_TRUSTED_PROXIES
+    fi
+    # (the replicas' shared CSRF key secret, optional: from conf.d, else
+    # this service's environment file, its value alone; unset, the web UI
+    # makes the key from the password)
+    # (a copy: its own conf.d's, else its own environment file's, never the
+    # main web UI's, which OpenRC loads from /etc/conf.d/corevpn-web for
+    # every copy too: another deployment's)
+    if [ "${RC_SVCNAME}" != corevpn-web ]; then
+        own_key=""
+        if [ -f "/etc/conf.d/${RC_SVCNAME}" ]; then
+            own_key="$(unset COREVPN_WEB_CSRF_KEY
+                . "/etc/conf.d/${RC_SVCNAME}"
+                printf '%s' "${COREVPN_WEB_CSRF_KEY:-}")"
+        fi
+        if [ -z "${own_key}" ] && [ -f "${env_file}" ]; then
+            own_key="$(env_read "${env_file}" COREVPN_WEB_CSRF_KEY)" || return 1
+        fi
+        # (its password the main file's: that file's secret too, which
+        # guards the same password)
+        if [ -z "${own_key}" ] && [ "${password_from_main:-}" = yes ]; then
+            own_key="$(env_read /etc/corevpn/environment COREVPN_WEB_CSRF_KEY)" || return 1
+        fi
+        # (its password the main web UI's conf.d's: that file's secret)
+        if [ -z "${own_key}" ] && [ "${password_from_main_confd:-}" = yes ] \
+            && [ -f /etc/conf.d/corevpn-web ]; then
+            own_key="$(unset COREVPN_WEB_CSRF_KEY
+                . /etc/conf.d/corevpn-web
+                printf '%s' "${COREVPN_WEB_CSRF_KEY:-}")"
+        fi
+        COREVPN_WEB_CSRF_KEY="${own_key}"
+        unset own_key password_from_main password_from_main_confd
+    else
+        if [ -z "${COREVPN_WEB_CSRF_KEY:-}" ] && [ -f "${env_file}" ]; then
+            COREVPN_WEB_CSRF_KEY="$(env_read "${env_file}" COREVPN_WEB_CSRF_KEY)" \
+                || return 1
+        fi
+        # (its password the main file's, e.g. its config elsewhere: that
+        # file's secret too, as systemd's unit reads it)
+        if [ -z "${COREVPN_WEB_CSRF_KEY:-}" ] && [ "${password_from_main:-}" = yes ]; then
+            COREVPN_WEB_CSRF_KEY="$(env_read /etc/corevpn/environment COREVPN_WEB_CSRF_KEY)" \
+                || return 1
+        fi
+        unset password_from_main password_from_main_confd
+    fi
+    if [ -n "${COREVPN_WEB_CSRF_KEY:-}" ]; then
+        export COREVPN_WEB_CSRF_KEY
+    else
+        unset COREVPN_WEB_CSRF_KEY
+    fi
 
     return 0
 }
 
-reload() {
-    ebegin "Reloading ${name}"
-    start-stop-daemon --signal HUP --pidfile "${pidfile}"
+# read_pid FILE: the PID in FILE, a plain file (never through a link, nor
+# from a FIFO or the like, which an older script's directory, its user's,
+# may hold)
+read_pid() {
+    if [ -f "$1" ] && [ ! -L "$1" ]; then
+        head -c 32 "$1" 2>/dev/null
+    fi
+}
+
+# old_processes: while older scripts' processes may run (the pidfile they
+# shared remains, root's as start-stop-daemon wrote it, or the note of it
+# the upgrade, or an earlier call, left in root's /run, which the service
+# user cannot remove), the processes on this host running this program's
+# subcommand that no service's pidfile names, one of which may be this
+# service's, started before the upgrade; once there are none, the pidfile
+# and the note are removed
+# upgrade_note: the note in root's /run that older scripts' processes may
+# run (made from the pidfile they shared, root's, the first time it is
+# seen), printed if there is one
+upgrade_note() {
+    un_legacy="/run/corevpn/${RC_SVCNAME%%.*}.pid"
+    un_note="/run/corevpn-old-${RC_SVCNAME%%.*}"
+    if [ -f "${un_legacy}" ] && [ ! -L "${un_legacy}" ] \
+        && [ "$(stat -c %u "${un_legacy}" 2>/dev/null)" = 0 ] && [ ! -e "${un_note}" ]; then
+        # (when, in seconds since boot to the hundredth, as before_upgrade
+        # compares a process's start)
+        cut -d' ' -f1 /proc/uptime > "${un_note}"
+    fi
+    if [ -f "${un_note}" ]; then
+        printf '%s' "${un_note}"
+    fi
+}
+
+# upgrade_times: the upgrade note (bu_note), its time, the boot time and
+# the clock rate, read once for before_upgrade's calls in one scan
+upgrade_times() {
+    bu_note="$(upgrade_note)"
+    bu_noted="" bu_hz=""
+    if [ -n "${bu_note}" ]; then
+        bu_noted="$(head -c 32 "${bu_note}" 2>/dev/null)"
+        # (Linux's usual rate where getconf cannot tell)
+        bu_hz="$(getconf CLK_TCK 2>/dev/null)"
+        bu_hz="${bu_hz:-100}"
+    fi
+}
+
+# before_upgrade PID: whether process PID may be an older script's: there
+# is an upgrade note (as upgrade_times read it), and PID started no later
+# than it (or when cannot be told)
+before_upgrade() {
+    if [ -z "${bu_note}" ]; then
+        return 1
+    fi
+    # (one an older script started runs the program the upgrade replaced,
+    # "(deleted)" now; one running the installed program, e.g. run by hand
+    # since, is no older script's, whenever the note was made)
+    bu_exe="$(readlink "/proc/$1/exe" 2>/dev/null)"
+    case "${bu_exe}" in
+        "") ;;
+        *" (deleted)") return 0 ;;
+        *) return 1 ;;
+    esac
+    bu_at="$(started_at "$1")"
+    # (both in seconds since boot, to the hundredth or the clock tick:
+    # one started after the note, e.g. restarted just after the upgrade
+    # made it, is no older script's)
+    case "${bu_noted}" in
+        "" | *[!0-9.]*) return 0 ;;
+    esac
+    if [ -n "${bu_at}" ] && [ -n "${bu_hz}" ] \
+        && awk -v at="${bu_at}" -v hz="${bu_hz}" -v noted="${bu_noted}" \
+            'BEGIN { exit !(at / hz > noted) }'; then
+        return 1
+    fi
+    return 0
+}
+
+old_processes() {
+    opr_legacy="/run/corevpn/${RC_SVCNAME%%.*}.pid"
+    upgrade_times
+    opr_note="${bu_note}"
+    if [ -z "${opr_note}" ]; then
+        return 0
+    fi
+    opr_nl='
+'
+    opr_kind="${command}${opr_nl}${command_args%% *}"
+    opr_ns="$(readlink /proc/self/ns/pid 2>/dev/null)"
+    opr_claimed=" "
+    for opr_file in /run/corevpn-server*.pid /run/corevpn-web*.pid; do
+        opr_claimed="${opr_claimed}$(read_pid "${opr_file}") "
+    done
+    opr_loose=""
+    for opr_cmdline in /proc/[0-9]*/cmdline; do
+        opr_pid="${opr_cmdline#/proc/}"
+        opr_pid="${opr_pid%/cmdline}"
+        if [ "$(readlink "/proc/${opr_pid}/ns/pid" 2>/dev/null)" != "${opr_ns}" ]; then
+            continue
+        fi
+        case "${opr_claimed}" in
+            *" ${opr_pid} "*) continue ;;
+        esac
+        # (one started after the upgrade's note is no older script's, e.g.
+        # one run by hand)
+        case "$({ tr '\0' '\n' < "/proc/${opr_pid}/cmdline"; } 2>/dev/null)" in
+            "${opr_kind}" | "${opr_kind}${opr_nl}"*)
+                if before_upgrade "${opr_pid}"; then
+                    opr_loose="${opr_loose} ${opr_pid}"
+                fi
+                ;;
+        esac
+    done
+    if [ -z "${opr_loose}" ]; then
+        rm -f "${opr_legacy}" "${opr_note}"
+    fi
+    printf '%s' "${opr_loose# }"
+}
+
+# own_pidfile: writes to ${pidfile} the one process running this service's
+# whole command line (one started before the upgrade gave every instance,
+# or copy, its own pidfile may be named in the old shared one, or none);
+# fails (1) when none runs, (2) when that cannot be told: never a guess
+own_pidfile() {
+    # (its words, as this script runs it)
+    # shellcheck disable=SC2086
+    # (split as OpenRC runs command_args, through eval: quotes removed,
+    # never a glob expanded)
+    # (one that does not parse, e.g. an unbalanced quote in conf.d's
+    # arguments: refused, never matching every process with no command
+    # line, as kernel threads have)
+    if ! op_want="$(set -f; eval "set -- ${command_args}" && printf '%s\n' "${command}" "$@")" \
+        || [ -z "${op_want}" ]; then
+        eerror "${RC_SVCNAME}: its arguments (${command_args}) do not parse: fix conf.d"
+        return 2
+    fi
+    # (and, for a process an older script started, its command line,
+    # which had none of conf.d's later additions)
+    op_old="$(set -f; eval "set -- ${command_args_old}" && printf '%s\n' "${command}" "$@")" \
+        || op_old="${op_want}"
+    op_args() {
+        { tr '\0' '\n' < "/proc/$1/cmdline"; } 2>/dev/null
+    }
+    # (a pidfile this script wrote, starting the service, names its process
+    # even after conf.d changed its arguments, as long as that is still the
+    # process start_post recorded (its PID and start time: never another
+    # that took the PID after a crash); one a script before this release
+    # wrote may be another instance's, shared: only its whole command line
+    # counts)
+    # (never through a link, nor from a FIFO or the like: the pidfile's
+    # directory is the service user's, and this runs as root)
+    op_pid="$(read_pid "${pidfile}")"
+    op_nl='
+'
+    case "${op_pid}" in
+        "" | *[!0-9]*) ;;
+        *)
+            op_have="$(op_args "${op_pid}")"
+            if [ "${op_have}" = "${op_want}" ] \
+                || [ "$(service_get_value own_pidfile 2>/dev/null)" \
+                    = "${op_pid}:$(started_at "${op_pid}")" ]; then
+                return 0
+            fi
+            ;;
+    esac
+    # (else, as one started before the upgrade left none of its own: the
+    # one process on this host, never in a container, running its command
+    # line)
+    op_ns="$(readlink /proc/self/ns/pid 2>/dev/null)"
+    upgrade_times
+    # (never one another service's pidfile names, e.g. an instance on the
+    # same command line that claimed it: that service's, never this one's)
+    op_claimed=" "
+    for op_file in /run/corevpn-server*.pid /run/corevpn-web*.pid; do
+        if [ "${op_file}" != "${pidfile}" ]; then
+            op_claimed="${op_claimed}$(read_pid "${op_file}") "
+        fi
+    done
+    op_found=""
+    for op_cmdline in /proc/[0-9]*/cmdline; do
+        op_pid="${op_cmdline#/proc/}"
+        op_pid="${op_pid%/cmdline}"
+        if [ "$(readlink "/proc/${op_pid}/ns/pid" 2>/dev/null)" != "${op_ns}" ]; then
+            continue
+        fi
+        case "${op_claimed}" in
+            *" ${op_pid} "*) continue ;;
+        esac
+        # (only one an older script may have started: one started since
+        # has its own pidfile, checked above, never a process run by hand)
+        op_have="$(op_args "${op_pid}")"
+        if { [ "${op_have}" = "${op_want}" ] || [ "${op_have}" = "${op_old}" ]; } \
+            && before_upgrade "${op_pid}"; then
+            op_found="${op_found} ${op_pid}"
+        fi
+    done
+    # shellcheck disable=SC2086
+    set -- ${op_found}
+    if [ "$#" -gt 1 ]; then
+        eerror "${RC_SVCNAME}: processes $* all run its command line: stop the right one yourself"
+        return 2
+    fi
+    if [ "$#" -eq 0 ]; then
+        # (the pidfile's process still running this program, with other
+        # arguments, e.g. a config conf.d named before it changed, or
+        # another instance's in a pidfile shared before the upgrade: told,
+        # never taken for this one, nor left to run alongside a new one)
+        op_from="${pidfile}"
+        op_pid="$(read_pid "${op_from}")"
+        case "${op_pid}" in
+            "" | *[!0-9]*) ;;
+            *)
+                op_have="$(op_args "${op_pid}")"
+                # (not the process start_post recorded, e.g. the PID taken
+                # since by another program's process after a crash: stale)
+                op_mark="$(service_get_value own_pidfile 2>/dev/null)"
+                if [ -n "${op_mark}" ] && [ "${op_from}" = "${pidfile}" ] \
+                    && [ "${op_mark}" != "${op_pid}:$(started_at "${op_pid}")" ]; then
+                    op_have=""
+                fi
+                if [ "${op_have%%"${op_nl}"*}" = "${command}" ]; then
+                    eerror "${RC_SVCNAME}: ${op_from} names process ${op_pid}, which runs" \
+                        "$(printf '%s' "${op_have}" | tr '\n' ' ')" "rather than this service's" \
+                        "command line: stop it yourself if it is this service's (then" \
+                        "remove ${op_from}), or remove ${op_from} if not"
+                    return 2
+                fi
+                ;;
+        esac
+        # (one an older script started, before the upgrade, shared one
+        # pidfile with every instance or copy, which names whichever started
+        # last: told only by being one no service's pidfile names, so
+        # refused while any such runs this program's subcommand, never
+        # taken for "not running" and left alongside a new one)
+        op_loose="$(old_processes)"
+        if [ -n "${op_loose}" ]; then
+            eerror "${RC_SVCNAME}: process(es) ${op_loose} run ${command} ${command_args%% *}," \
+                "started before the upgrade (no service's pidfile names them): one may" \
+                "be this service's. Stop it yourself if so; once none is, remove" \
+                "/run/corevpn/${RC_SVCNAME%%.*}.pid and /run/corevpn-old-${RC_SVCNAME%%.*}"
+            return 2
+        fi
+        return 1
+    fi
+    printf '%s\n' "$1" > "${pidfile}"
+}
+
+# (stopped by the process own_pidfile finds, never by the pidfile OpenRC
+# saved at the start, which a pre-upgrade start shared between instances,
+# nor, with none, by the program's name, which every instance and web UI
+# shares)
+# The running process, found as stop finds it, named in this service's own
+# pidfile
+claim() {
+    # (a supervised one's pidfile is its supervisor's, never the server's)
+    if [ -n "${supervisor:-}" ]; then
+        return 0
+    fi
+    ebegin "Recording ${name}'s process"
+    own_pidfile
+    if [ $? -ne 0 ]; then
+        eend 1
+        return 1
+    fi
+    # (and as start_post records one it started: trusted after conf.d
+    # changes while it runs; never dropping the pidfile older scripts
+    # shared, by which OpenRC still watches this service until it restarts)
+    cl_pid="$(read_pid "${pidfile}")"
+    cl_at="$(started_at "${cl_pid}")"
+    if [ -n "${cl_at}" ]; then
+        service_set_value own_pidfile "${cl_pid}:${cl_at}"
+    fi
+    eend 0
+}
+
+stop() {
+    # (a supervised one, through its supervisor, which would respawn it)
+    if [ -n "${supervisor:-}" ]; then
+        default_stop
+        return
+    fi
+    ebegin "Stopping ${name}"
+    own_pidfile
+    case "$?" in
+        0) ;;
+        1)
+            eend 0
+            return 0
+            ;;
+        *)
+            eend 1
+            return 1
+            ;;
+    esac
+    start-stop-daemon --stop --exec "${command}" --pidfile "${pidfile}" \
+        --retry "${retry:-TERM/30/KILL/5}"
     eend $?
 }
 
+# started_at PID: when process PID started (in clock ticks since boot), or
+# nothing
+started_at() {
+    # (no PID, e.g. an empty pidfile: nothing, never /proc/stat's fields)
+    case "$1" in
+        "" | *[!0-9]*) return 0 ;;
+    esac
+    sa_stat="$(cat "/proc/$1/stat" 2>/dev/null)" || return 0
+    # (the fields after the command's name, which may hold blanks and
+    # parentheses: the 22nd field is the 20th of these)
+    # shellcheck disable=SC2086
+    set -- ${sa_stat##*) }
+    shift 19
+    printf '%s' "${1:-}"
+}
+
+# (its pidfile is this script's own, naming the process it started: see
+# own_pidfile)
+start_post() {
+    # (the pidfile older scripts shared, gone once nothing it may name runs)
+    old_processes >/dev/null
+    sp_pid="$(read_pid "${pidfile}")"
+    sp_at="$(started_at "${sp_pid}")"
+    if [ -n "${sp_at}" ]; then
+        service_set_value own_pidfile "${sp_pid}:${sp_at}"
+    fi
+}
+
 stop_post() {
+    service_set_value own_pidfile ""
     rm -f "${pidfile}"
 }

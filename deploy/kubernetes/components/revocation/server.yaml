@@ -1,0 +1,20 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: corevpn-server
+spec:
+  template:
+    spec:
+      containers:
+        - name: corevpn-server
+          env:
+            - name: COREVPN_REVOCATION_LIST
+              value: /var/lib/corevpn-revocation/revoked-clients.json
+          volumeMounts:
+            - name: revocation
+              mountPath: /var/lib/corevpn-revocation
+              readOnly: true
+      volumes:
+        - name: revocation
+          persistentVolumeClaim:
+            claimName: corevpn-revocation

@@ -1,0 +1,27 @@
+# Optional: shared storage for the revoked-clients list.
+#
+# The PKI volume is a read-only Secret, so without this component revoking a
+# client (`corevpn-server revoke`, or the web UI) fails with an error. This
+# adds a ReadWriteMany PersistentVolumeClaim, mounts it writable in the web
+# pod and read-only in the server pod, and points both at it through
+# COREVPN_REVOCATION_LIST. Your cluster needs a storage class that provides
+# ReadWriteMany (or edit pvc.yaml to ReadWriteOnce and keep both pods on one
+# node). Enable it in deploy/kubernetes/kustomization.yaml:
+#
+#   components:
+#     - components/revocation
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+resources:
+  - pvc.yaml
+
+patches:
+  - path: server.yaml
+    target:
+      kind: Deployment
+      name: corevpn-server
+  - path: web.yaml
+    target:
+      kind: Deployment
+      name: corevpn-web

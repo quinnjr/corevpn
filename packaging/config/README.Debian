@@ -16,9 +16,10 @@ Quick Start
 
    sudo corevpn-server setup --data-dir /var/lib/corevpn
 
-3. Set the admin password for the web UI:
+3. Set the admin password for the web UI, and the secret its form (CSRF)
+   key is made from:
 
-   echo "COREVPN_ADMIN_PASSWORD=$(openssl rand -base64 32)" | sudo tee -a /etc/corevpn/environment
+   { echo "COREVPN_ADMIN_PASSWORD=$(openssl rand -base64 32)"; echo "COREVPN_WEB_CSRF_KEY=$(openssl rand -base64 32)"; } | sudo tee -a /etc/corevpn/environment >/dev/null
    sudo chmod 600 /etc/corevpn/environment
 
 4. Start the server:
@@ -30,6 +31,17 @@ Quick Start
    sudo systemctl enable --now corevpn-web
 
    Access at: http://127.0.0.1:8080 (localhost only by default)
+
+   Behind a reverse proxy, set COREVPN_WEB_TRUSTED_PROXIES to its address
+   in /etc/corevpn/environment, so failed sign-ins slow only the client
+   that made them, never every client behind the proxy. The proxy must add
+   the client to X-Forwarded-For itself (nginx: proxy_set_header
+   X-Forwarded-For $proxy_add_x_forwarded_for;), never only pass on the
+   client's own; a Forwarded header is not read. Trusting 127.0.0.1 trusts
+   every local process and SSH-tunnel user too, each able to name any
+   client: only where nothing but the proxy reaches the web UI from it,
+   else have the proxy connect from an address of its own (e.g. nginx
+   proxy_bind 127.0.0.2;) and trust that.
 
 Ghost Mode (Zero Logging)
 -------------------------
@@ -45,11 +57,7 @@ To enable ghost mode, either:
    [logging]
    connection_mode = "none"
 
-2. Or add to /etc/corevpn/environment:
-
-   COREVPN_GHOST_MODE=true
-
-3. Or create a systemd override:
+2. Or create a systemd override:
 
    sudo systemctl edit corevpn-server
 
@@ -63,7 +71,7 @@ Generating Client Configurations
 
 To generate a client .ovpn file:
 
-   sudo corevpn-server client --user username@example.com
+   sudo corevpn-server client --user username --email username@example.com
 
 Or use the web admin interface.
 

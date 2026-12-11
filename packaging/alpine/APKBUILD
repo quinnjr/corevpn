@@ -9,7 +9,7 @@ arch="all"
 license="MIT OR Apache-2.0"
 depends="openssl libgcc"
 makedepends="cargo rust openssl-dev"
-install="$pkgname-server.pre-install $pkgname-server.post-install $pkgname-server.pre-deinstall"
+install="$pkgname-server.pre-install $pkgname-server.post-install $pkgname-server.post-upgrade $pkgname-server-openrc.post-upgrade $pkgname-server-openrc.pre-deinstall"
 subpackages="$pkgname-server:server $pkgname-cli:cli $pkgname-server-openrc:server_openrc $pkgname-doc"
 source="$pkgname-$pkgver.tar.gz
 	corevpn-server.initd
@@ -42,7 +42,9 @@ package() {
 
 server() {
 	pkgdesc="CoreVPN Server"
-	depends="$pkgname openssl iproute2 iptables"
+	# (setpriv: isolate-ca-key checks the server's access as OpenRC runs
+	# it, as its user in group corevpn, which BusyBox su cannot)
+	depends="$pkgname openssl iproute2 iptables setpriv"
 
 	# Install server binary
 	install -Dm755 "$builddir"/target/release/corevpn-server "$subpkgdir"/usr/bin/corevpn-server
@@ -52,6 +54,10 @@ server() {
 		"$subpkgdir"/etc/corevpn/config.toml.example
 	install -Dm600 "$builddir"/packaging/config/environment.example \
 		"$subpkgdir"/etc/corevpn/environment
+
+	# Install the CA key isolation helper (run by post-install/upgrade)
+	install -Dm755 "$builddir"/packaging/scripts/isolate-ca-key.sh \
+		"$subpkgdir"/usr/lib/corevpn/isolate-ca-key
 
 	# Create directories with proper permissions
 	install -d -m750 "$subpkgdir"/var/lib/corevpn
@@ -64,12 +70,16 @@ cli() {
 	depends="$pkgname"
 
 	# Install CLI binary
-	install -Dm755 "$builddir"/target/release/corevpn-cli "$subpkgdir"/usr/bin/corevpn-cli
+	install -Dm755 "$builddir"/target/release/corevpn "$subpkgdir"/usr/bin/corevpn-cli
 }
 
 server_openrc() {
 	pkgdesc="CoreVPN Server (OpenRC init scripts)"
-	depends="$pkgname-server openrc"
+	# (the exact server version: its post-upgrade starts the web UI the
+	# server package's paused, so the two are upgraded together)
+	# (0.45 or later: the first to give a service its `capabilities`,
+	# which the server needs, running as its own user)
+	depends="$pkgname-server=$pkgver-r$pkgrel openrc>=0.45"
 	install_if="openrc $pkgname-server=$pkgver-r$pkgrel"
 
 	# Install OpenRC init scripts
