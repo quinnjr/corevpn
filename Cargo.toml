@@ -13,9 +13,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/quinnjr/corevpn"
 homepage = "https://quinnjr.github.io/corevpn/"
@@ -24,11 +24,11 @@ authors = ["Joseph R. Quinn <quinn.josephr@protonmail.com>"]
 [workspace.dependencies]
 libc = "0.2"
 # Internal crates - version required for publishing, path for local development
-corevpn-crypto = { version = "0.6.0", path = "crates/corevpn-crypto" }
-corevpn-core = { version = "0.6.0", path = "crates/corevpn-core" }
-corevpn-protocol = { version = "0.6.0", path = "crates/corevpn-protocol" }
-corevpn-config = { version = "0.6.0", path = "crates/corevpn-config" }
-corevpn-cli = { version = "0.6.0", path = "crates/corevpn-cli" }
+corevpn-crypto = { version = "0.7.0", path = "crates/corevpn-crypto" }
+corevpn-core = { version = "0.7.0", path = "crates/corevpn-core" }
+corevpn-protocol = { version = "0.7.0", path = "crates/corevpn-protocol" }
+corevpn-config = { version = "0.7.0", path = "crates/corevpn-config" }
+corevpn-cli = { version = "0.7.0", path = "crates/corevpn-cli" }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -38,12 +38,11 @@ ring = "0.17"
 # rustls 0.23.44+ is the first release with ML-DSA in the aws-lc-rs provider.
 rustls = { version = "0.23.44", features = ["aws_lc_rs", "prefer-post-quantum"] }
 aws-lc-rs = "1.19"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
-ed25519-dalek = { version = "2", features = ["rand_core", "pem"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pem"] }
 chacha20poly1305 = "0.10"
 aes-gcm = "0.10"
-# 0.11.1 and later require Rust 1.88 (above rust-version)
-sha2 = "=0.11.0"
+sha2 = "0.11.3"
 sha1 = "0.11.0"
 md-5 = "0.11.0"
 hmac = "0.13.0"
@@ -58,8 +57,7 @@ secrecy = "0.8"
 
 # Certificates
 x509-cert = "0.2"
-# 0.14.10 requires Rust 1.88 (above rust-version)
-rcgen = { version = ">=0.14.7, <0.14.10", features = ["aws_lc_rs_unstable", "x509-parser"] }
+rcgen = { version = "0.14.12", features = ["aws_lc_rs_unstable", "x509-parser"] }
 rustls-webpki = { version = "0.103", features = ["aws-lc-rs"] }
 pem = "3"
 
@@ -99,7 +97,7 @@ thiserror = "1"
 anyhow = "1"
 
 # Database (for state/sessions)
-sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio"] }
+sqlx = { version = "0.9.1", features = ["sqlite", "runtime-tokio"] }
 
 # Time
 chrono = { version = "0.4", features = ["serde"] }

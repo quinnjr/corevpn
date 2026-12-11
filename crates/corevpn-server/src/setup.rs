@@ -81,14 +81,15 @@ fn key_in_data_dir(key: &Path, data_dir: &Path) -> bool {
 /// directory, which setup makes) does not exist
 fn check_list_dir(list: &Path, data_dir: &Path) -> Result<()> {
     let list = data_dir.join(list);
-    if let Some(dir) = list.parent().filter(|d| !d.as_os_str().is_empty()) {
-        if !corevpn_config::server::same_place(dir, data_dir) && !dir.is_dir() {
-            anyhow::bail!(
-                "The revocation list's directory {} does not exist: create it, owned by \
+    if let Some(dir) = list.parent().filter(|d| !d.as_os_str().is_empty())
+        && !corevpn_config::server::same_place(dir, data_dir)
+        && !dir.is_dir()
+    {
+        anyhow::bail!(
+            "The revocation list's directory {} does not exist: create it, owned by \
                  the user that revokes (e.g. the web UI's) and mode 0750",
-                dir.display()
-            );
-        }
+            dir.display()
+        );
     }
     Ok(())
 }
@@ -184,18 +185,17 @@ fn check_key_is_no_other_file(config_dir: &Path, key: &Path) -> Result<()> {
         }
     }
     for config in &configs {
-        // (nested, not a let chain: rust-version is 1.85)
-        if let Ok(Some((dir, _))) = ServerConfig::data_dir_and_ca_key_of(config) {
-            if corevpn_config::generator::clashes_with_pki_file(key, &dir) {
-                anyhow::bail!(
-                    "The CA key cannot be {}, a PKI file (or its staged or backup copy) \
-                     of {}'s data directory {}: set COREVPN_CA_KEY (or security.ca_key) \
-                     to another place",
-                    key.display(),
-                    config.display(),
-                    dir.display()
-                );
-            }
+        if let Ok(Some((dir, _))) = ServerConfig::data_dir_and_ca_key_of(config)
+            && corevpn_config::generator::clashes_with_pki_file(key, &dir)
+        {
+            anyhow::bail!(
+                "The CA key cannot be {}, a PKI file (or its staged or backup copy) \
+                 of {}'s data directory {}: set COREVPN_CA_KEY (or security.ca_key) \
+                 to another place",
+                key.display(),
+                config.display(),
+                dir.display()
+            );
         }
     }
     Ok(())
@@ -772,13 +772,12 @@ fn service_environment(config_path: &Path, role: Role) -> Result<Option<ServiceE
         Err(_) => config_path.to_path_buf(),
     };
     let etc = Path::new("/etc/corevpn");
-    if Path::new("/run/systemd/system").is_dir() {
-        if let Some(env) = systemd_unit_of(&config_path, etc, role)
+    if Path::new("/run/systemd/system").is_dir()
+        && let Some(env) = systemd_unit_of(&config_path, etc, role)
             .as_deref()
             .and_then(systemd_unit_environment)
-        {
-            return Ok(Some(env));
-        }
+    {
+        return Ok(Some(env));
     }
     if Path::new("/run/openrc").is_dir() {
         return openrc_service_environment(
@@ -897,23 +896,23 @@ fn openrc_service_environment(
             None
         }
     };
-    if let Some(main_runs) = &server_runs {
-        if same_place(main_runs, config_path) {
-            if let Some(e) = web_unclear {
-                return Err(e);
-            }
-            // (the web UI's conf.d names another config: no web UI runs
-            // this one, so none is compared with the server's, nor its
-            // CA key taken from the server's conf.d, see roles_value)
-            if role == Role::Web {
-                return Ok(None);
-            }
-            return Ok(Some(ServiceEnvironment {
-                files: vec![beside(main_runs), server_confd],
-                init: Init::OpenRc,
-                settings: Vec::new(),
-            }));
+    if let Some(main_runs) = &server_runs
+        && same_place(main_runs, config_path)
+    {
+        if let Some(e) = web_unclear {
+            return Err(e);
         }
+        // (the web UI's conf.d names another config: no web UI runs
+        // this one, so none is compared with the server's, nor its
+        // CA key taken from the server's conf.d, see roles_value)
+        if role == Role::Web {
+            return Ok(None);
+        }
+        return Ok(Some(ServiceEnvironment {
+            files: vec![beside(main_runs), server_confd],
+            init: Init::OpenRc,
+            settings: Vec::new(),
+        }));
     }
     let scripts = std::fs::read_dir(initd).into_iter().flatten().flatten();
     for script in scripts {
@@ -1053,10 +1052,10 @@ fn services_with(
 ) -> Result<Vec<(Role, ServiceEnvironment)>> {
     let mut found: Vec<(Role, ServiceEnvironment)> = Vec::new();
     for role in [Role::Server, Role::Web] {
-        if let Some(env) = service_environment(config, role)? {
-            if !found.iter().any(|(_, e)| *e == env) {
-                found.push((role, env));
-            }
+        if let Some(env) = service_environment(config, role)?
+            && !found.iter().any(|(_, e)| *e == env)
+        {
+            found.push((role, env));
         }
     }
     if found.is_empty() {
@@ -1830,25 +1829,26 @@ fn new_pki_locations_with(
     }
     // (nor the revocation list, or its lock: the first revocation would
     // write over the key)
-    if let Some(list) = &revocation_list {
-        if key_is_list(&key_path, &data_dir.join(list)) {
-            anyhow::bail!(
-                "The CA key {} cannot be the revocation list {} (or its lock): set \
+    if let Some(list) = &revocation_list
+        && key_is_list(&key_path, &data_dir.join(list))
+    {
+        anyhow::bail!(
+            "The CA key {} cannot be the revocation list {} (or its lock): set \
                  COREVPN_CA_KEY and COREVPN_REVOCATION_LIST to different places",
-                key_path.display(),
-                data_dir.join(list).display()
-            );
-        }
+            key_path.display(),
+            data_dir.join(list).display()
+        );
     }
     // (one under the data directory is made with it)
-    if let Some(dir) = key_path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        if !corevpn_config::generator::key_dir_made_with(dir, data_dir) && !dir.is_dir() {
-            anyhow::bail!(
-                "The CA key's directory {} does not exist: create it, owned by the \
+    if let Some(dir) = key_path.parent().filter(|d| !d.as_os_str().is_empty())
+        && !corevpn_config::generator::key_dir_made_with(dir, data_dir)
+        && !dir.is_dir()
+    {
+        anyhow::bail!(
+            "The CA key's directory {} does not exist: create it, owned by the \
                  user that issues certificates (e.g. the web UI's) and mode 0700",
-                dir.display()
-            );
-        }
+            dir.display()
+        );
     }
     // (a key in the data directory, e.g. a relative one, is within the VPN
     // server's reach: told, by the caller)
@@ -2360,12 +2360,12 @@ async fn detect_public_ip() -> Option<String> {
     ];
 
     for service in services {
-        if let Ok(resp) = client.get(service).send().await {
-            if let Ok(ip) = resp.text().await {
-                let ip = ip.trim().to_string();
-                if !ip.is_empty() && ip.parse::<std::net::IpAddr>().is_ok() {
-                    return Some(ip);
-                }
+        if let Ok(resp) = client.get(service).send().await
+            && let Ok(ip) = resp.text().await
+        {
+            let ip = ip.trim().to_string();
+            if !ip.is_empty() && ip.parse::<std::net::IpAddr>().is_ok() {
+                return Some(ip);
             }
         }
     }

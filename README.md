@@ -165,7 +165,7 @@ sudo apk add --repository https://pkg.corevpn.io/alpine corevpn-server
 ### From Source
 
 ```bash
-# Prerequisites: Rust 1.85+
+# Prerequisites: Rust 1.100+
 git clone https://github.com/quinnjr/corevpn.git
 cd corevpn
 

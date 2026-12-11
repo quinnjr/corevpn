@@ -274,10 +274,10 @@ impl TokenValidator {
         }
 
         // Check nonce if provided
-        if let Some(expected) = expected_nonce {
-            if claims.nonce.as_deref() != Some(expected) {
-                return Err(AuthError::InvalidNonce);
-            }
+        if let Some(expected) = expected_nonce
+            && claims.nonce.as_deref() != Some(expected)
+        {
+            return Err(AuthError::InvalidNonce);
         }
 
         Ok(())

@@ -450,10 +450,10 @@ fn owner_of(like: &Path, dir: &Path, root_yields: bool) -> Option<std::fs::Metad
         // (a root-owned file in a directory of another user's, e.g. one an
         // older setup wrote as root, takes the directory's owner: the
         // service could not read it otherwise)
-        if let (Some(f), Some(d)) = (&file, &dir) {
-            if dir_owner_wins(root_yields, f.uid(), d.uid()) {
-                return dir;
-            }
+        if let (Some(f), Some(d)) = (&file, &dir)
+            && dir_owner_wins(root_yields, f.uid(), d.uid())
+        {
+            return dir;
         }
     }
     // (nor an old file's owner other than root, e.g. a CA key an older
@@ -784,10 +784,10 @@ fn check_key_dir_in_data_dir(key: &Path, data_dir: &Path) -> std::io::Result<()>
         let real_data = joined(data_dir, Path::new("."));
         let written = lexical(parent);
         for base in written.ancestors() {
-            if joined(base, Path::new(".")) == real_data {
-                if let Ok(below) = written.strip_prefix(base) {
-                    check_dirs_below(base, below, data_dir)?;
-                }
+            if joined(base, Path::new(".")) == real_data
+                && let Ok(below) = written.strip_prefix(base)
+            {
+                check_dirs_below(base, below, data_dir)?;
             }
         }
     }
@@ -916,14 +916,15 @@ pub fn check_pki_destinations(data_dir: &Path, ca_key: &Path) -> Result<()> {
             ))
             .into());
         }
-        if let Ok(m) = fs::symlink_metadata(&path) {
-            if !m.is_file() && !m.file_type().is_symlink() {
-                return Err(std::io::Error::other(format!(
-                    "{} is not a regular file: nothing was replaced",
-                    path.display()
-                ))
-                .into());
-            }
+        if let Ok(m) = fs::symlink_metadata(&path)
+            && !m.is_file()
+            && !m.file_type().is_symlink()
+        {
+            return Err(std::io::Error::other(format!(
+                "{} is not a regular file: nothing was replaced",
+                path.display()
+            ))
+            .into());
         }
     }
     Ok(())
@@ -952,14 +953,15 @@ pub fn initialize_pki_with_ca_key(
     // (checked before the data directory is made, so a refusal leaves
     // nothing; the data directory itself is made here, and a key directory
     // directly in it, below)
-    if let Some(dir) = ca_key.parent().filter(|d| !d.as_os_str().is_empty()) {
-        if !key_dir_made_with(dir, data_dir) && !dir.is_dir() {
-            return Err(ConfigError::ValidationError(format!(
-                "The CA key's directory {} does not exist: create it, owned by the \
+    if let Some(dir) = ca_key.parent().filter(|d| !d.as_os_str().is_empty())
+        && !key_dir_made_with(dir, data_dir)
+        && !dir.is_dir()
+    {
+        return Err(ConfigError::ValidationError(format!(
+            "The CA key's directory {} does not exist: create it, owned by the \
                  user that issues certificates (e.g. the web UI's) and mode 0700",
-                dir.display()
-            )));
-        }
+            dir.display()
+        )));
     }
     check_pki_destinations(data_dir, ca_key)?;
     fs::create_dir_all(data_dir)?;
