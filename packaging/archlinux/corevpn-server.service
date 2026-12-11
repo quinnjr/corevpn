@@ -1,6 +1,6 @@
 [Unit]
 Description=CoreVPN Server - Secure OpenVPN-compatible VPN server
-Documentation=https://github.com/pegasusheavy/corevpn
+Documentation=https://github.com/quinnjr/corevpn
 After=network-online.target
 Wants=network-online.target
 After=nss-lookup.target
@@ -33,10 +33,18 @@ DeviceAllow=/dev/net/tun rw
 
 # Writable directories
 ReadWritePaths=/var/lib/corevpn /var/log/corevpn /run/corevpn
+# The CA private key's directory (the web UI's alone): the server never needs it
+InaccessiblePaths=-/var/lib/corevpn-ca
 
 # Environment and configuration
 Environment=RUST_LOG=info
 EnvironmentFile=-/etc/corevpn/environment
+# (the web UI's admin password, which the file also holds, never reaches
+# the server: with it, a compromised server could sign in to the web UI and
+# have it issue the certificates its missing CA key cannot)
+UnsetEnvironment=COREVPN_ADMIN_PASSWORD
+# (nor the web UI's CSRF key secret, with which it could sign forms' tokens)
+UnsetEnvironment=COREVPN_WEB_CSRF_KEY
 
 # Runtime directory
 RuntimeDirectory=corevpn
@@ -55,7 +63,6 @@ ConfigurationDirectory=corevpn
 
 # Execution
 ExecStart=/usr/bin/corevpn-server run --config /etc/corevpn/config.toml
-ExecReload=/bin/kill -HUP $MAINPID
 
 # Restart policy
 Restart=on-failure

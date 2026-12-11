@@ -7,7 +7,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use tokio::net::UdpSocket;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use corevpn_crypto::{CipherSuite, HmacAuth, KeyMaterial};
 use corevpn_protocol::{
@@ -75,11 +75,17 @@ impl VpnClient {
             self.config.remote, self.config.protocol
         );
 
-        // Determine cipher suite
-        let cipher_suite = match self.config.cipher.to_uppercase().as_str() {
-            "CHACHA20-POLY1305" => CipherSuite::ChaCha20Poly1305,
-            "AES-256-GCM" => CipherSuite::Aes256Gcm,
-            other => bail!("Unsupported cipher: {}", other),
+        // Data channel ciphers to offer via NCP: 256-bit AEADs only, the
+        // configured cipher first. The server's pushed choice is applied
+        // before keys are installed.
+        let offered_ciphers = offered_data_ciphers(&self.config.cipher, &self.config.data_ciphers);
+        let cipher_suite = match offered_ciphers.first() {
+            Some(first) => data_cipher_suite(first).context("offered cipher is supported")?,
+            None => bail!(
+                "No supported data cipher in config (cipher {}, data-ciphers {}); need AES-256-GCM or CHACHA20-POLY1305",
+                self.config.cipher,
+                self.config.data_ciphers.join(":")
+            ),
         };
 
         // Bind UDP socket
@@ -112,23 +118,40 @@ impl VpnClient {
         let hard_reset = session
             .create_hard_reset_client()
             .map_err(|e| anyhow::anyhow!("Failed to create hard reset: {}", e))?;
-        socket.send(&hard_reset).await?;
+        send_lossy(&socket, &hard_reset).await?;
 
         // Phase 2: Wait for server's hard reset response
+        // (recv_control resends our hard reset while waiting, so one lost
+        // datagram does not end the attempt)
+        // One deadline per phase: packets the session rejects (skipped
+        // below) must not keep extending it
         let mut buf = vec![0u8; 4096];
-        let _server_response = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            self.receive_until(&socket, &mut session, &mut buf, |pkt| {
-                matches!(pkt, ProcessedPacket::HardResetAck)
-            }),
-        )
-        .await
-        .context("Timeout waiting for server hard reset response")??;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let n = recv_control(&socket, &mut session, &mut buf, deadline)
+                .await
+                .context("Waiting for server hard reset response")?;
+            // A packet the session rejects (a duplicate under tls-auth, a
+            // stray packet) is skipped: only a timeout ends the attempt
+            let result = match session.process_packet(&buf[..n]) {
+                Ok(result) => result,
+                Err(e) => {
+                    debug!(
+                        "Ignoring packet while waiting for hard reset response: {}",
+                        e
+                    );
+                    continue;
+                }
+            };
+            if matches!(result, ProcessedPacket::HardResetAck) {
+                break;
+            }
+        }
         info!("Received server hard reset response");
 
         // Send ACK for server's hard reset
         if let Some(ack) = session.create_ack_packet() {
-            socket.send(&ack).await?;
+            send_lossy(&socket, &ack).await?;
             debug!("Sent ACK for server hard reset");
         }
 
@@ -148,7 +171,7 @@ impl VpnClient {
             .create_control_packets(client_hello)
             .map_err(|e| anyhow::anyhow!("Failed to create control packets: {}", e))?;
         for pkt in &ctrl_packets {
-            socket.send(pkt).await?;
+            send_lossy(&socket, pkt).await?;
         }
         debug!("Sent ClientHello ({} control packets)", ctrl_packets.len());
 
@@ -164,50 +187,54 @@ impl VpnClient {
             random2: client_random2,
             options: format!(
                 "V4,dev-type tun,link-mtu 1560,tun-mtu 1500,proto UDPv4,cipher {},auth [null-digest],keysize 256,key-method 2,tls-client",
-                self.config.cipher
+                // The cipher this client keys until the server pushes one
+                offered_ciphers[0]
             ),
             username: None,
             password: None,
-            peer_info: Some(
-                "IV_VER=corevpn-0.4.0\nIV_PLAT=linux\nIV_NCP=2\nIV_TCPNL=1\nIV_PROTO=30\nIV_CIPHERS=CHACHA20-POLY1305:AES-256-GCM:AES-128-GCM\n".to_string()
-            ),
+            peer_info: Some(format!(
+                "IV_VER=corevpn-0.4.0\nIV_PLAT=linux\nIV_NCP=2\nIV_TCPNL=1\nIV_PROTO=30\nIV_CIPHERS={}\n",
+                offered_ciphers.join(":")
+            )),
         };
 
         let km_bytes = client_km.encode(false); // false = client
 
         // TLS handshake loop - exchange TLS records until handshake completes
         let mut handshake_complete = false;
-        let mut handshake_attempts = 0;
-        const MAX_HANDSHAKE_ATTEMPTS: usize = 50;
+        // OpenVPN's default hand-window; it bounds the loop below (counting
+        // datagrams would also count duplicates of a lossy PQ flight)
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 
         while !handshake_complete {
-            handshake_attempts += 1;
-            if handshake_attempts > MAX_HANDSHAKE_ATTEMPTS {
-                bail!("TLS handshake failed: too many iterations");
-            }
-
             // Receive data from server
-            let n = tokio::time::timeout(std::time::Duration::from_secs(10), socket.recv(&mut buf))
+            let n = recv_control(&socket, &mut session, &mut buf, deadline)
                 .await
-                .context("Timeout during TLS handshake")?
-                .context("Failed to receive during TLS handshake")?;
+                .context("TLS handshake")?;
 
-            let result = session
-                .process_packet(&buf[..n])
-                .map_err(|e| anyhow::anyhow!("Failed to process packet during handshake: {}", e))?;
+            // Skip packets the session rejects (duplicates under tls-auth,
+            // stray packets); a timeout or exhausted retransmits end it
+            let result = match session.process_packet(&buf[..n]) {
+                Ok(result) => result,
+                Err(e) => {
+                    debug!("Ignoring packet during handshake: {}", e);
+                    continue;
+                }
+            };
+
+            // ACK every control packet right away: the server's handshake
+            // flight spans several send windows and waits for these ACKs.
+            if session.should_send_ack()
+                && let Some(ack) = session.create_ack_packet()
+            {
+                send_lossy(&socket, &ack).await?;
+            }
 
             match result {
                 ProcessedPacket::TlsData(records) => {
                     // Feed TLS records to the TLS handler
                     tls.process_tls_records(records)
                         .map_err(|e| anyhow::anyhow!("TLS processing failed: {}", e))?;
-
-                    // Send any pending ACKs
-                    if session.should_send_ack() {
-                        if let Some(ack) = session.create_ack_packet() {
-                            socket.send(&ack).await?;
-                        }
-                    }
 
                     if tls.is_handshake_complete() {
                         // Handshake just completed. Write the KM2 plaintext
@@ -238,7 +265,7 @@ impl VpnClient {
                                         anyhow::anyhow!("Failed to create control packets: {}", e)
                                     })?;
                                 for pkt in &ctrl_packets {
-                                    socket.send(pkt).await?;
+                                    send_lossy(&socket, pkt).await?;
                                 }
                             } else {
                                 break;
@@ -254,10 +281,18 @@ impl VpnClient {
                 }
             }
 
+            // Queued TLS data that the server's ACKs made room for
+            for pkt in session
+                .take_queued_control_packets()
+                .map_err(|e| anyhow::anyhow!("Failed to create control packets: {}", e))?
+            {
+                send_lossy(&socket, &pkt).await?;
+            }
+
             // Check retransmits
             let retransmits = session.get_retransmits();
             for pkt in retransmits {
-                socket.send(&pkt).await?;
+                send_lossy(&socket, &pkt).await?;
             }
         }
 
@@ -272,15 +307,10 @@ impl VpnClient {
         let mut total_plaintext = Vec::new();
         let mut server_km: Option<KeyMethodV2> = None;
         let mut push_reply: Option<PushReply> = None;
-        let mut km_attempts = 0;
-        const MAX_KM_ATTEMPTS: usize = 100;
+        // Long enough for an OAuth login (the server's setup window: 600 s)
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
 
         while push_reply.is_none() {
-            km_attempts += 1;
-            if km_attempts > MAX_KM_ATTEMPTS {
-                bail!("Timeout waiting for server key exchange and push reply");
-            }
-
             // Try to read plaintext first (data may already be buffered)
             let n = tls
                 .read_plaintext(&mut plaintext_buf)
@@ -307,22 +337,30 @@ impl VpnClient {
             }
 
             // Need more data from network (longer timeout to allow OAuth auth)
-            let recv_result = tokio::time::timeout(
-                std::time::Duration::from_secs(120),
-                socket.recv(&mut buf),
-            )
-            .await
-            .context("Timeout waiting for server key exchange (if OAuth, did you complete auth?)")?
-            .context("Failed to receive during key exchange")?;
+            let recv_result = recv_control(&socket, &mut session, &mut buf, deadline)
+                .await
+                .context("Waiting for server key exchange (if OAuth, did you complete auth?)")?;
 
             debug!(
                 "Received {} bytes from server during KM exchange",
                 recv_result
             );
 
-            let result = session.process_packet(&buf[..recv_result]).map_err(|e| {
-                anyhow::anyhow!("Failed to process packet during key exchange: {}", e)
-            })?;
+            // Skip packets the session rejects, as in the handshake loop
+            let result = match session.process_packet(&buf[..recv_result]) {
+                Ok(result) => result,
+                Err(e) => {
+                    debug!("Ignoring packet during key exchange: {}", e);
+                    continue;
+                }
+            };
+
+            // ACK whatever the packet was (TLS data, a resent hard reset
+            // response, ...): the server waits for it
+            if let Some(ack) = session.create_ack_packet() {
+                send_lossy(&socket, &ack).await?;
+                debug!("Sent ACK during KM exchange");
+            }
 
             match result {
                 ProcessedPacket::TlsData(records) => {
@@ -330,36 +368,30 @@ impl VpnClient {
                     tls.process_tls_records(records)
                         .map_err(|e| anyhow::anyhow!("TLS processing failed: {}", e))?;
 
-                    // Send ACKs
-                    if session.should_send_ack() {
-                        if let Some(ack) = session.create_ack_packet() {
-                            socket.send(&ack).await?;
-                            debug!("Sent ACK during KM exchange");
-                        }
-                    }
-
                     // Flush any TLS responses
                     self.flush_tls_to_socket(&mut tls, &mut session, &socket)
                         .await?;
                 }
                 ProcessedPacket::None => {
                     debug!("Got None (ACK) during KM exchange");
-                    // May need to send ACKs back
-                    if session.should_send_ack() {
-                        if let Some(ack) = session.create_ack_packet() {
-                            socket.send(&ack).await?;
-                        }
-                    }
                 }
                 other => {
                     debug!("Unexpected packet during key exchange: {:?}", other);
                 }
             }
 
+            // Queued TLS data that the server's ACKs made room for
+            for pkt in session
+                .take_queued_control_packets()
+                .map_err(|e| anyhow::anyhow!("Failed to create control packets: {}", e))?
+            {
+                send_lossy(&socket, &pkt).await?;
+            }
+
             // Check for retransmissions
             let retransmits = session.get_retransmits();
             for pkt in retransmits {
-                socket.send(&pkt).await?;
+                send_lossy(&socket, &pkt).await?;
                 debug!("Retransmitted control packet during KM exchange");
             }
         }
@@ -398,8 +430,6 @@ impl VpnClient {
             corevpn_crypto::openvpn_prf(&pre_master, b"OpenVPN master secret", &seed1, 48)
                 .map_err(|e| anyhow::anyhow!("PRF master secret failed: {}", e))?;
 
-        debug!("PRF master_secret[..8]={:02x?}", &master_secret[..8]);
-
         // Step 2: key_block = PRF(master_secret, "OpenVPN key expansion",
         //                         client_r2 || server_r2 || client_sid || server_sid, 256)
         let mut seed2 = Vec::with_capacity(64 + 16);
@@ -412,6 +442,21 @@ impl VpnClient {
                 .map_err(|e| anyhow::anyhow!("PRF key expansion failed: {}", e))?;
 
         let km = KeyMaterial::from_openvpn_key2_block(&key_block);
+
+        // Key the data channel with the cipher the server pushed (NCP)
+        if let Some(pushed) = push_reply
+            .options
+            .iter()
+            .find_map(|o| o.strip_prefix("cipher "))
+        {
+            let pushed = pushed.trim().to_uppercase();
+            if !offered_ciphers.contains(&pushed) {
+                bail!("Server pushed cipher {} that was not offered", pushed);
+            }
+            let suite = data_cipher_suite(&pushed).context("offered cipher is supported")?;
+            session.set_cipher_suite(suite);
+            info!("Data channel cipher: {}", pushed);
+        }
 
         // Install keys (false = client side: encrypt with client key, decrypt with server key)
         session.install_keys(&km, false);
@@ -454,9 +499,6 @@ impl VpnClient {
 
     /// Set up TLS client handler
     fn setup_tls_client(&self) -> Result<TlsClientHandler> {
-        // Install ring as the crypto provider for rustls
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         // Parse CA certificate
         let ca_certs = load_certs_from_pem(&self.config.ca_pem)
             .map_err(|e| anyhow::anyhow!("Failed to load CA cert: {}", e))?;
@@ -500,12 +542,12 @@ impl VpnClient {
         info!("TUN device created");
 
         // Configure routes
-        if push_reply.redirect_gateway {
-            if let Some(ref gw) = push_reply.route_gateway {
-                info!("Setting up full tunnel (redirect-gateway) via {}", gw);
-                // Note: Full gateway redirect requires careful route manipulation
-                // to avoid routing loops. For now, just add the VPN subnet route.
-            }
+        if push_reply.redirect_gateway
+            && let Some(ref gw) = push_reply.route_gateway
+        {
+            info!("Setting up full tunnel (redirect-gateway) via {}", gw);
+            // Note: Full gateway redirect requires careful route manipulation
+            // to avoid routing loops. For now, just add the VPN subnet route.
         }
 
         for route in &push_reply.routes {
@@ -557,7 +599,7 @@ impl VpnClient {
                 .create_control_packets(tls_data)
                 .map_err(|e| anyhow::anyhow!("Failed to create control packets: {}", e))?;
             for pkt in &ctrl_packets {
-                socket.send(pkt).await?;
+                send_lossy(socket, pkt).await?;
             }
         }
         Ok(())
@@ -593,75 +635,53 @@ impl VpnClient {
             }
         }
 
-        // Try to parse control messages if we have server_km
-        if server_km.is_some() && !total_plaintext.is_empty() {
-            // Strip leading null bytes (separators between messages)
-            while total_plaintext.first() == Some(&0) {
-                total_plaintext.remove(0);
-            }
-            if total_plaintext.is_empty() {
-                return Ok(());
-            }
+        // Then the control messages. Each is NUL-terminated and several can
+        // arrive in one read (e.g. AUTH_PENDING and the WEB_AUTH URL):
+        // handle every complete one, keep an incomplete tail for later.
+        if server_km.is_some() {
+            while let Some(end) = total_plaintext.iter().position(|&b| b == 0) {
+                let message: Vec<u8> = total_plaintext.drain(..=end).collect();
+                let msg = String::from_utf8_lossy(&message[..end]);
+                let msg_str = msg.trim();
+                if msg_str.is_empty() {
+                    continue;
+                }
+                debug!("Control message: {:?}", msg_str);
 
-            let msg = String::from_utf8_lossy(total_plaintext);
-            let msg_str = msg.trim_end_matches('\0');
-            debug!("Checking plaintext for control message: {:?}", msg_str);
-
-            if msg_str.starts_with("PUSH_REPLY") {
-                *push_reply = Some(
-                    PushReply::parse(msg_str)
-                        .map_err(|e| anyhow::anyhow!("Failed to parse PUSH_REPLY: {}", e))?,
-                );
-                info!("Received PUSH_REPLY");
-            } else if msg_str.contains("AUTH_PENDING") {
-                info!("Server requires authentication (pending)");
-                total_plaintext.clear();
-            } else if msg_str.starts_with("INFO_PRE,WEB_AUTH:") {
-                // WEB_AUTH format: INFO_PRE,WEB_AUTH:flags:url
-                // flags may be empty, so the URL follows the second ':'
-                if let Some(rest) = msg_str.strip_prefix("INFO_PRE,WEB_AUTH:") {
-                    // Skip flags (everything up to the next ':')
+                if msg_str.starts_with("PUSH_REPLY") {
+                    *push_reply = Some(
+                        PushReply::parse(msg_str)
+                            .map_err(|e| anyhow::anyhow!("Failed to parse PUSH_REPLY: {}", e))?,
+                    );
+                    info!("Received PUSH_REPLY");
+                } else if let Some(reason) = msg_str.strip_prefix("AUTH_FAILED") {
+                    let reason = reason.trim_start_matches(',').trim();
+                    if reason.is_empty() {
+                        bail!("Server refused the connection (AUTH_FAILED)");
+                    }
+                    bail!("Server refused the connection: {}", reason);
+                } else if msg_str.starts_with("AUTH_PENDING") {
+                    info!("Server requires authentication (pending)");
+                } else if let Some(rest) = msg_str.strip_prefix("INFO_PRE,WEB_AUTH:") {
+                    // WEB_AUTH format: INFO_PRE,WEB_AUTH:flags:url
+                    // flags may be empty, so the URL follows the second ':'
                     let url = rest.split_once(':').map(|(_, u)| u).unwrap_or(rest).trim();
                     info!("Server requires OAuth authentication.");
                     info!("Please open this URL in your browser: {}", url);
                     eprintln!("\n  Open this URL to authenticate:\n  {}\n", url);
+                } else if let Some(url) = msg_str.strip_prefix("INFO_PRE,OPEN_URL:") {
+                    // Deprecated OPEN_URL format
+                    let url = url.trim();
+                    info!("Server requires OAuth authentication.");
+                    info!("Please open this URL in your browser: {}", url);
+                    eprintln!("\n  Open this URL to authenticate:\n  {}\n", url);
+                } else {
+                    debug!("Ignoring control message: {:?}", msg_str);
                 }
-                total_plaintext.clear();
-            } else if msg_str.starts_with("INFO_PRE,OPEN_URL:") {
-                // Deprecated OPEN_URL format
-                let url = msg_str
-                    .strip_prefix("INFO_PRE,OPEN_URL:")
-                    .unwrap_or("")
-                    .trim();
-                info!("Server requires OAuth authentication.");
-                info!("Please open this URL in your browser: {}", url);
-                eprintln!("\n  Open this URL to authenticate:\n  {}\n", url);
-                total_plaintext.clear();
             }
         }
 
         Ok(())
-    }
-
-    /// Receive packets until a condition is met
-    async fn receive_until(
-        &self,
-        socket: &UdpSocket,
-        session: &mut ProtocolSession,
-        buf: &mut [u8],
-        condition: impl Fn(&ProcessedPacket) -> bool,
-    ) -> Result<ProcessedPacket> {
-        loop {
-            let n = socket.recv(buf).await.context("Failed to receive packet")?;
-
-            let result = session
-                .process_packet(&buf[..n])
-                .map_err(|e| anyhow::anyhow!("Failed to process packet: {}", e))?;
-
-            if condition(&result) {
-                return Ok(result);
-            }
-        }
     }
 
     /// Main data plane forwarding loop
@@ -679,11 +699,10 @@ impl VpnClient {
         let mut udp_buf = vec![0u8; 4096];
         let mut tun_buf = vec![0u8; 2048];
 
-        // Ping timer
-        let ping_interval = std::time::Duration::from_secs(push_reply.ping as u64);
-        let ping_restart = std::time::Duration::from_secs(push_reply.ping_restart as u64);
+        // Ping timer (`ping 0` / `ping-restart 0` disable them)
+        let keepalive = Keepalive::new(push_reply.ping, push_reply.ping_restart);
         let mut last_recv = tokio::time::Instant::now();
-        let mut ping_timer = tokio::time::interval(ping_interval);
+        let mut ping_timer = tokio::time::interval(keepalive.tick);
         ping_timer.tick().await; // First tick is immediate
 
         info!(
@@ -703,8 +722,14 @@ impl VpnClient {
                         Ok(n) => {
                             match session.encrypt_data(&tun_buf[..n]) {
                                 Ok(encrypted) => {
-                                    if let Err(e) = socket.send(&encrypted).await {
-                                        warn!("Failed to send encrypted data: {}", e);
+                                    match socket.send(&encrypted).await {
+                                        Err(e) if is_datagram_loss(&e) => {
+                                            debug!("Send lost ({}): server unreachable", e);
+                                        }
+                                        Err(e) => {
+                                            warn!("Failed to send encrypted data: {}", e);
+                                        }
+                                        Ok(_) => {}
                                     }
                                 }
                                 Err(e) => {
@@ -723,29 +748,37 @@ impl VpnClient {
                 result = socket.recv(&mut udp_buf) => {
                     match result {
                         Ok(n) => {
-                            last_recv = tokio::time::Instant::now();
+                            let processed = session.process_packet(&udp_buf[..n]);
+                            // Only packets the session accepts (decrypted,
+                            // or for this session) show the server is
+                            // alive: garbage must not hold off ping-restart
+                            if processed.is_ok() {
+                                last_recv = tokio::time::Instant::now();
+                            }
 
-                            match session.process_packet(&udp_buf[..n]) {
+                            match processed {
                                 Ok(ProcessedPacket::Data(decrypted)) => {
-                                    if let Err(e) = tun_writer.write_all(&decrypted).await {
+                                    // A keepalive ping is not an IP packet:
+                                    // receiving it was enough
+                                    if corevpn_protocol::is_keepalive_ping(&decrypted) {
+                                        trace!("Keepalive ping from the server");
+                                    } else if let Err(e) = tun_writer.write_all(&decrypted).await {
                                         warn!("Failed to write to TUN: {}", e);
                                     }
                                 }
                                 Ok(ProcessedPacket::None) => {
                                     // ACK or keepalive - send ACK if needed
-                                    if session.should_send_ack() {
-                                        if let Some(ack) = session.create_ack_packet() {
+                                    if session.should_send_ack()
+                                        && let Some(ack) = session.create_ack_packet() {
                                             let _ = socket.send(&ack).await;
                                         }
-                                    }
                                 }
                                 Ok(ProcessedPacket::TlsData(_)) => {
                                     debug!("Received post-handshake TLS data (ignored)");
-                                    if session.should_send_ack() {
-                                        if let Some(ack) = session.create_ack_packet() {
+                                    if session.should_send_ack()
+                                        && let Some(ack) = session.create_ack_packet() {
                                             let _ = socket.send(&ack).await;
                                         }
-                                    }
                                 }
                                 Ok(other) => {
                                     debug!("Unexpected packet in data plane: {:?}", other);
@@ -754,6 +787,11 @@ impl VpnClient {
                                     debug!("Failed to process packet: {}", e);
                                 }
                             }
+                        }
+                        Err(e) if is_datagram_loss(&e) => {
+                            // E.g. ICMP port unreachable while the server
+                            // restarts: ping-restart decides if it is gone
+                            debug!("UDP recv error (treated as loss): {}", e);
                         }
                         Err(e) => {
                             error!("UDP recv error: {}", e);
@@ -765,21 +803,26 @@ impl VpnClient {
                 // Send OpenVPN ping (keepalive)
                 _ = ping_timer.tick() => {
                     // Check if we've timed out
-                    if last_recv.elapsed() > ping_restart {
-                        error!("Connection timed out (no data for {}s)", ping_restart.as_secs());
-                        break;
+                    if let Some(ping_restart) = keepalive.restart
+                        && last_recv.elapsed() > ping_restart {
+                            error!("Connection timed out (no data for {}s)", ping_restart.as_secs());
+                            break;
+                        }
+                    if !keepalive.send_pings {
+                        continue;
                     }
 
-                    // Send OpenVPN ping packet (0x2a 0x18 0x7b 0xf3 0x64 0x1e 0xb4 0xcb 0x07 0xed 0x2d 0x0a 0x98 0x1f 0xc7 0x48)
-                    // This is the well-known OpenVPN ping payload
-                    let ping_payload: [u8; 16] = [
-                        0x2a, 0x18, 0x7b, 0xf3, 0x64, 0x1e, 0xb4, 0xcb,
-                        0x07, 0xed, 0x2d, 0x0a, 0x98, 0x1f, 0xc7, 0x48,
-                    ];
-                    match session.encrypt_data(&ping_payload) {
+                    // The OpenVPN keepalive ping
+                    match session.encrypt_data(&corevpn_protocol::OPENVPN_PING_PAYLOAD) {
                         Ok(encrypted) => {
-                            if let Err(e) = socket.send(&encrypted).await {
-                                warn!("Failed to send ping: {}", e);
+                            match socket.send(&encrypted).await {
+                                Err(e) if is_datagram_loss(&e) => {
+                                    debug!("Ping lost ({}): server unreachable", e);
+                                }
+                                Err(e) => {
+                                    warn!("Failed to send ping: {}", e);
+                                }
+                                Ok(_) => {}
                             }
                         }
                         Err(e) => {
@@ -792,6 +835,61 @@ impl VpnClient {
 
         info!("VPN connection closed");
         Ok(())
+    }
+}
+
+/// Send a handshake packet. ECONNREFUSED (an ICMP port unreachable from
+/// an earlier packet, reported on this connected socket, e.g. while the
+/// server restarts) is treated like a lost packet: the retransmit timers
+/// resend it until the phase deadline.
+async fn send_lossy(socket: &UdpSocket, packet: &[u8]) -> Result<()> {
+    match socket.send(packet).await {
+        Err(e) if is_datagram_loss(&e) => {
+            debug!("Server unreachable ({}); retrying", e);
+            Ok(())
+        }
+        result => result.map(drop).context("Failed to send to server"),
+    }
+}
+
+/// Receive one datagram during the handshake. While waiting (and between
+/// datagrams), retransmit unacknowledged control packets that are due and
+/// send queued ones that now fit the send window, so a lost packet does not
+/// stall the exchange until the server happens to send something. Fails
+/// once `deadline` passes, however many datagrams arrive.
+async fn recv_control(
+    socket: &UdpSocket,
+    session: &mut ProtocolSession,
+    buf: &mut [u8],
+    deadline: tokio::time::Instant,
+) -> Result<usize> {
+    const TICK: std::time::Duration = std::time::Duration::from_millis(500);
+    loop {
+        if session.has_failed() {
+            bail!("The server stopped acknowledging control packets");
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            bail!("Timed out waiting for the server");
+        }
+        for packet in session
+            .take_queued_control_packets()
+            .map_err(|e| anyhow::anyhow!("Failed to create control packets: {}", e))?
+            .into_iter()
+            .chain(session.get_retransmits())
+        {
+            send_lossy(socket, &packet).await?;
+        }
+        let wait = TICK.min(deadline - now);
+        match tokio::time::timeout(wait, socket.recv(buf)).await {
+            // An ICMP port unreachable (e.g. the server restarting): like a
+            // lost packet, retried until the deadline
+            Ok(Err(e)) if is_datagram_loss(&e) => {
+                tokio::time::sleep(TICK.min(deadline.saturating_duration_since(now))).await;
+            }
+            Ok(received) => return received.context("Failed to receive from server"),
+            Err(_) => {}
+        }
     }
 }
 
@@ -857,4 +955,156 @@ fn add_route(network: &str, netmask: &str, gateway: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The data channel cipher suite for an OpenVPN cipher name, if supported
+fn data_cipher_suite(name: &str) -> Option<CipherSuite> {
+    match name.to_uppercase().as_str() {
+        "CHACHA20-POLY1305" => Some(CipherSuite::ChaCha20Poly1305),
+        "AES-256-GCM" => Some(CipherSuite::Aes256Gcm),
+        _ => None,
+    }
+}
+
+/// Supported ciphers to offer in `IV_CIPHERS`: `cipher` first, then
+/// `data-ciphers`, uppercased, deduplicated, unsupported (e.g. 128-bit)
+/// ones dropped.
+fn offered_data_ciphers(cipher: &str, data_ciphers: &[String]) -> Vec<String> {
+    let mut offered: Vec<String> = Vec::new();
+    for name in std::iter::once(cipher).chain(data_ciphers.iter().map(String::as_str)) {
+        let name = name.trim().to_uppercase();
+        if data_cipher_suite(&name).is_some() && !offered.contains(&name) {
+            offered.push(name);
+        }
+    }
+    offered
+}
+
+/// Whether a send or receive error on the connected socket only reports
+/// a lost datagram: an ICMP port, host or network unreachable (e.g. the
+/// server restarting, or a roam or route flap). The retransmit timers,
+/// phase deadlines or ping-restart decide whether the server is gone.
+fn is_datagram_loss(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+    )
+}
+
+/// The client's keepalive schedule from the pushed `ping` and
+/// `ping-restart` (0 disables each, as in OpenVPN)
+struct Keepalive {
+    /// How often the timer fires (a zero period would panic)
+    tick: std::time::Duration,
+    /// Whether a ping is sent at each tick
+    send_pings: bool,
+    /// Silence after which the connection is given up
+    restart: Option<std::time::Duration>,
+}
+
+impl Keepalive {
+    fn new(ping: u32, ping_restart: u32) -> Self {
+        Self {
+            tick: std::time::Duration::from_secs(u64::from(ping.max(1))),
+            send_pings: ping > 0,
+            restart: (ping_restart > 0)
+                .then(|| std::time::Duration::from_secs(u64::from(ping_restart))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod cipher_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_refused_datagram_does_not_end_the_data_plane() {
+        // What a connected socket reports after an ICMP port unreachable
+        let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = closed.local_addr().unwrap();
+        drop(closed);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(target).await.unwrap();
+        socket.send(b"ping").await.unwrap();
+        let mut buf = [0u8; 16];
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), socket.recv(&mut buf))
+            .await
+            .expect("an error is reported")
+            .unwrap_err();
+        assert!(is_datagram_loss(&err), "{err:?}");
+        assert!(is_datagram_loss(&std::io::Error::from(
+            std::io::ErrorKind::HostUnreachable
+        )));
+        assert!(is_datagram_loss(&std::io::Error::from(
+            std::io::ErrorKind::NetworkUnreachable
+        )));
+        assert!(!is_datagram_loss(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[tokio::test]
+    async fn zero_keepalive_values_disable_rather_than_panic() {
+        let off = Keepalive::new(0, 0);
+        assert!(!off.send_pings);
+        assert!(off.restart.is_none());
+        // tokio::time::interval panics on a zero period
+        let _ = tokio::time::interval(off.tick);
+        let on = Keepalive::new(10, 60);
+        assert!(on.send_pings);
+        assert_eq!(on.tick.as_secs(), 10);
+        assert_eq!(on.restart.map(|d| d.as_secs()), Some(60));
+    }
+
+    #[tokio::test]
+    async fn sends_to_an_unreachable_port_are_treated_as_lost() {
+        let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = closed.local_addr().unwrap();
+        drop(closed);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(target).await.unwrap();
+        send_lossy(&socket, b"first").await.unwrap();
+        // The ICMP port unreachable the first one drew is reported here
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        send_lossy(&socket, b"second").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_port_is_retried_until_the_deadline() {
+        // A port nothing listens on: the kernel answers with ICMP port
+        // unreachable, which a connected socket reports as ECONNREFUSED
+        let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = closed.local_addr().unwrap();
+        drop(closed);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(target).await.unwrap();
+        let mut session = ProtocolSession::new_client(CipherSuite::default());
+        socket
+            .send(&session.create_hard_reset_client().unwrap())
+            .await
+            .unwrap();
+        let mut buf = [0u8; 2048];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+        let err = recv_control(&socket, &mut session, &mut buf, deadline)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Timed out"), "{err:#}");
+    }
+
+    #[test]
+    fn offers_configured_cipher_first_and_drops_128_bit() {
+        let data = [
+            "AES-128-GCM".to_string(),
+            "aes-256-gcm".into(),
+            "CHACHA20-POLY1305".into(),
+        ];
+        assert_eq!(
+            offered_data_ciphers("CHACHA20-POLY1305", &data),
+            ["CHACHA20-POLY1305", "AES-256-GCM"]
+        );
+        assert_eq!(offered_data_ciphers("AES-256-GCM", &[]), ["AES-256-GCM"]);
+        assert!(offered_data_ciphers("AES-128-GCM", &["BF-CBC".into()]).is_empty());
+    }
 }

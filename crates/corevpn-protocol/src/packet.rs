@@ -331,10 +331,10 @@ impl Packet {
                 }
 
                 // Remote session ID (if we have ACKs)
-                if !ctrl.acks.is_empty() {
-                    if let Some(rsid) = &ctrl.remote_session_id {
-                        buf.put_slice(rsid);
-                    }
+                if !ctrl.acks.is_empty()
+                    && let Some(rsid) = &ctrl.remote_session_id
+                {
+                    buf.put_slice(rsid);
                 }
 
                 // Message packet ID

@@ -1,9 +1,115 @@
 # Docker Compose for CoreVPN - Ghost Mode
 # Zero logging deployment
 
-version: '3.8'
+# (needs Docker Compose v2)
+# The VPN server never mounts the CA private key: it lives in corevpn-ca,
+# which only corevpn-admin mounts. Create the PKI, then issue clients, with:
+#   docker compose -f docker-compose.ghost.yaml run --rm corevpn-admin
+# (-T: no terminal, so the file gets only the config, with LF line ends;
+# saved private, as it holds the client's private key, never over a file)
+#   (umask 077; set -C; { [ ! -e <name>.ovpn ] \
+#       || { echo '<name>.ovpn exists: choose another name' >&2; false; }; } \
+#     && cfg="$(docker compose -f docker-compose.ghost.yaml run --rm -T corevpn-admin \
+#       client --user <name> --output /dev/stdout)" \
+#     && printf '%s\n' "$cfg" > <name>.ovpn)
 
 services:
+  # Moves the CA private key out of the server's volume (corevpn-pki) into
+  # the one only corevpn-admin mounts (corevpn-ca), e.g. a key an older
+  # version or `setup` left there. It runs beside the server (which does
+  # not wait for it, so a refusal here never stops the VPN): a server
+  # started before it finishes warns once that it can read the key.
+  corevpn-ca-init:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: corevpn:latest
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        old=/var/lib/corevpn/ca.key new=/var/lib/corevpn-ca/ca.key
+        tmp=/var/lib/corevpn-ca/.ca.key.moving
+        # (a copy an earlier run left unfinished: never the key, removed)
+        rm -f "$$tmp"
+        if [ -e "$$old" ] || [ -L "$$old" ]; then
+          # (a move cut short after its copy, e.g. by a reboot: the same
+          # key, plain, one link each, finished; anything else refused)
+          if [ ! -L "$$old" ] && [ ! -L "$$new" ] && [ -f "$$old" ] && [ -f "$$new" ] \
+              && [ "$$(stat -c %h "$$old")" = 1 ] && [ "$$(stat -c %h "$$new")" = 1 ] \
+              && timeout 60 cmp -s "$$old" "$$new"; then
+            chmod 0600 "$$new" && sync && rm -f "$$old" || exit 1
+            exit 0
+          fi
+          if [ -e "$$new" ] || [ -L "$$new" ]; then
+            echo "both $$old (corevpn-pki) and $$new (corevpn-ca) exist:" \
+                 "keep the one matching ca.crt in corevpn-ca, remove the other" >&2
+            exit 1
+          fi
+          if [ -L "$$old" ] || [ ! -f "$$old" ]; then
+            echo "$$old is not a plain file: replace it with the CA key" >&2
+            exit 1
+          fi
+          was="$$(stat -c %d:%i:%h "$$old")" || exit 1
+          case "$$was" in
+            *:1) ;;
+            *)
+              echo "$$old has other hard links: replace it with a copy" >&2
+              exit 1
+              ;;
+          esac
+          # (copied, and on disk, before the original goes: the volumes are
+          # different filesystems, and a crash must never leave neither)
+          # (to a temporary name, renamed once whole and on disk: a crash
+          # mid-copy leaves no partial key at $$new, only the temporary
+          # one, removed on the next run)
+          # (made private from the start, never readable wider while
+          # copied; its owner and times the original's; in a time limit, as
+          # a FIFO swapped in after the checks would block the copy forever)
+          # (read through one descriptor, checked to be the very file that
+          # was, so a file swapped in for the copy and back is never copied
+          # in place of the key)
+          (umask 077; timeout 60 sh -c 'exec 3< "$$1" \
+              && [ "$$(stat -L -c %d:%i:%h /proc/self/fd/3)" = "$$2" ] \
+              && cp --preserve=ownership,timestamps /proc/self/fd/3 "$$3"' \
+              sh "$$old" "$$was" "$$tmp") \
+            || { rm -f "$$tmp"; echo "$$old could not be copied as it was: run again" >&2; exit 1; }
+          # (a copy always has one link: the original is checked again
+          # instead, still the very file, with one link, that was checked)
+          if [ -L "$$old" ] || [ -L "$$tmp" ] || [ ! -f "$$tmp" ] \
+              || [ "$$(stat -c %d:%i:%h "$$old" 2>/dev/null)" != "$$was" ]; then
+            rm -f "$$tmp"
+            echo "$$old changed while being moved: run again" >&2
+            exit 1
+          fi
+          chmod 0600 "$$tmp" && sync && mv -fT "$$tmp" "$$new" && sync \
+            && rm -f "$$old" || exit 1
+        fi
+    volumes:
+      - corevpn-pki:/var/lib/corevpn
+      - corevpn-ca:/var/lib/corevpn-ca
+
+  # One-shot: setup (the default), or `client` to issue a config; the only
+  # container with the CA key
+  corevpn-admin:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: corevpn:latest
+    # (an old CA key is moved first: never a second one beside it)
+    depends_on:
+      corevpn-ca-init:
+        condition: service_completed_successfully
+    profiles: ["admin"]
+    restart: "no"
+    environment:
+      - COREVPN_CA_KEY=/var/lib/corevpn-ca/ca.key
+    volumes:
+      - ./config:/etc/corevpn
+      - corevpn-pki:/var/lib/corevpn
+      - corevpn-ca:/var/lib/corevpn-ca
+    command: ["setup", "--data-dir", "/var/lib/corevpn"]
+
   corevpn-server:
     build:
       context: ..
@@ -26,6 +132,9 @@ services:
 
     environment:
       - RUST_LOG=warn  # Minimal logging
+      # (not mounted here: setup in this container refuses rather than
+      # leave a new CA key in corevpn-pki; run corevpn-admin)
+      - COREVPN_CA_KEY=/var/lib/corevpn-ca/ca.key
 
     volumes:
       - ./config:/etc/corevpn:ro
@@ -34,6 +143,8 @@ services:
 
     # Ghost mode flag
     command: ["run", "--ghost", "--config", "/etc/corevpn/config.toml"]
+
+    # (not on corevpn-ca-init: the VPN keeps running while it refuses)
 
     # Minimal healthcheck - no logging
     healthcheck:
@@ -44,4 +155,6 @@ services:
 
 volumes:
   corevpn-pki:
-    # PKI data is the only persistent volume
+    # The PKI, without the CA key
+  corevpn-ca:
+    # The CA private key, for corevpn-admin alone

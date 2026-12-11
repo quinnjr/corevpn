@@ -14,11 +14,9 @@ readme = "README.md"
 
 [dependencies]
 corevpn-crypto = { workspace = true }
-corevpn-core = { workspace = true }
 
 # Async
 tokio = { workspace = true }
-async-trait = { workspace = true }
 
 # HTTP
 reqwest = { workspace = true }
@@ -29,7 +27,6 @@ serde_json = { workspace = true }
 
 # Error handling
 thiserror = { workspace = true }
-anyhow = { workspace = true }
 
 # Logging
 tracing = { workspace = true }

@@ -1,0 +1,41 @@
+#!/bin/sh
+
+# (this package's, as it ships the scripts: apk removes it before the server
+# package it depends on, so a hook there would find no scripts to stop)
+# Stop services: the web UIs first, as they need their servers, and the
+# copies too (corevpn-web.NAME, corevpn-server.NAME, links to the scripts
+# this removes), each taken out of every runlevel, not only default; the
+# ones taken out are told, as a reinstall adds none back
+readd=""
+for service in /etc/init.d/corevpn-web.* /etc/init.d/corevpn-web \
+    /etc/init.d/corevpn-server.* /etc/init.d/corevpn-server; do
+    if [ -e "$service" ] || [ -L "$service" ]; then
+        name="${service##*/}"
+        rc-service "$name" stop >/dev/null 2>&1 || true
+        for level in /etc/runlevels/*/; do
+            if [ -e "$level$name" ] || [ -L "$level$name" ]; then
+                level="${level%/}"
+                # (servers first, as listed backwards)
+                readd="rc-update add $name ${level##*/}
+$readd"
+            fi
+        done
+        rc-update -a del "$name" >/dev/null 2>&1 || true
+    fi
+done
+
+# (the upgrade helper's marks in /run, a held server's runtime mask
+# undone first: a reinstall before a reboot must never act on these)
+if [ -x /usr/lib/corevpn/isolate-ca-key ]; then
+    /usr/lib/corevpn/isolate-ca-key --unmask-held || true
+fi
+rm -f /run/corevpn-hold-servers /run/corevpn-hold-servers.tmp \
+    /run/corevpn-hold-servers.masked /run/corevpn-env-refused /run/corevpn-web-paused \
+    /run/corevpn-restart-mark /run/corevpn-stopped-for-upgrade /run/corevpn-old-*
+
+if [ -n "$readd" ]; then
+    echo "OpenRC services taken out of their runlevels; after reinstalling, add them back:"
+    printf '%s' "$readd" | sed 's/^/  /'
+fi
+
+exit 0

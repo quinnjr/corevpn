@@ -73,7 +73,7 @@ pub struct FormatConfig {
 }
 
 fn default_vendor() -> String {
-    "PegasusHeavy".to_string()
+    "JosephRQuinn".to_string()
 }
 fn default_product() -> String {
     "CoreVPN".to_string()
@@ -176,7 +176,7 @@ impl FormatEncoder {
         }
 
         extensions.push(format!("dvchost={}", escape_cef(&event.host)));
-        extensions.push(format!("externalId={}", &event.id));
+        extensions.push(format!("externalId={}", event.id));
 
         let extension_str = extensions.join(" ");
 
@@ -419,7 +419,7 @@ impl FormatEncoder {
                 version: "1.0.0",
                 product: OcsfProduct {
                     name: "CoreVPN",
-                    vendor_name: "Pegasus Heavy Industries",
+                    vendor_name: "Joseph R. Quinn",
                     version: "0.1.0",
                 },
                 uid: &event.id,

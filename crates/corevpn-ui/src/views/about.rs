@@ -61,23 +61,17 @@ pub fn about_view(ui: &mut egui::Ui, state: &mut AppState) {
 
         ui.add_space(20.0);
 
-        if ui
-            .hyperlink_to(
-                "GitHub Repository",
-                "https://github.com/pegasusheavy/corevpn",
-            )
-            .clicked()
-        {}
+        ui.hyperlink_to("GitHub Repository", "https://github.com/quinnjr/corevpn");
 
         ui.add_space(24.0);
 
         ui.label(
-            egui::RichText::new("Copyright 2025 Pegasus Heavy Industries LLC")
+            egui::RichText::new("© 2024 Joseph R. Quinn")
                 .size(12.0)
                 .color(egui::Color32::GRAY),
         );
         ui.label(
-            egui::RichText::new("pegasusheavyindustries@gmail.com")
+            egui::RichText::new("quinn.josephr@protonmail.com")
                 .size(11.0)
                 .color(egui::Color32::GRAY),
         );

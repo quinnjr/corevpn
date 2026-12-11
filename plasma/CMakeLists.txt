@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.22...4.2)
 project(plasmanetworkmanagement_corevpnui VERSION 0.1.0)
 
-# Copyright (c) 2026 Pegasus Heavy Industries LLC
-# Contact: pegasusheavyindustries@gmail.com
+# Copyright (c) 2026 Joseph R. Quinn
+# Contact: quinn.josephr@protonmail.com
 
 # Required for CMake 4.x + Qt6 compatibility
 set(QT_DEFAULT_MAJOR_VERSION 6)

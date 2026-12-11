@@ -1,13 +1,22 @@
 [Unit]
 Description=CoreVPN Web Admin Interface
-Documentation=https://github.com/pegasusheavy/corevpn
+Documentation=https://github.com/quinnjr/corevpn
 After=network-online.target corevpn-server.service
 Wants=network-online.target
 BindsTo=corevpn-server.service
 
 [Service]
 Type=simple
-User=corevpn
+# Its own user, the only one that can read the CA private key
+# (/var/lib/corevpn-ca, security.ca_key); in the corevpn group to read the
+# server's certificates and ta.key (it writes the revocation list in
+# /var/lib/corevpn-revocation, which the server reads). The packages keep
+# /var/lib/corevpn-ca and /var/lib/corevpn-revocation this user's.
+# Where an upgrade's isolate-ca-key could not move the CA key or the list
+# out of /var/lib/corevpn (it says why), the web UI cannot issue or revoke
+# until that is fixed and the helper run again: deliberately, never the
+# key put back in the VPN server's user's reach. It says so at start.
+User=corevpn-web
 Group=corevpn
 
 # Security hardening
@@ -26,7 +35,7 @@ LockPersonality=yes
 CapabilityBoundingSet=
 
 # Writable directories
-ReadWritePaths=/var/lib/corevpn /var/log/corevpn
+ReadWritePaths=-/var/lib/corevpn-revocation
 
 # Environment
 Environment=RUST_LOG=info
@@ -35,7 +44,6 @@ EnvironmentFile=-/etc/corevpn/environment
 
 # Execution
 ExecStart=/usr/bin/corevpn-server web --config /etc/corevpn/config.toml --listen 127.0.0.1:8080
-ExecReload=/bin/kill -HUP $MAINPID
 
 # Restart policy
 Restart=on-failure

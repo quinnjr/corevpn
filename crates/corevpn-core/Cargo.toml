@@ -16,23 +16,18 @@ readme = "README.md"
 corevpn-crypto = { workspace = true }
 
 # Async
-tokio = { workspace = true }
-futures = { workspace = true }
 async-trait = { workspace = true }
 
 # Serialization
 serde = { workspace = true }
-serde_json = { workspace = true }
 
 # Networking
 ipnet = { workspace = true }
 
 # Error handling
 thiserror = { workspace = true }
-anyhow = { workspace = true }
 
 # Logging
-tracing = { workspace = true }
 
 # Time
 chrono = { workspace = true }
@@ -45,3 +40,6 @@ parking_lot = { workspace = true }
 
 # Security
 secrecy = "0.8"
+
+[dev-dependencies]
+tokio = { workspace = true }

@@ -12,12 +12,15 @@ override_dh_auto_build:
 override_dh_auto_install:
 	# Install binaries
 	install -D -m 0755 target/release/corevpn-server $(CURDIR)/debian/corevpn-server/usr/bin/corevpn-server
-	install -D -m 0755 target/release/corevpn-cli $(CURDIR)/debian/corevpn-cli/usr/bin/corevpn-cli
+	install -D -m 0755 target/release/corevpn $(CURDIR)/debian/corevpn-cli/usr/bin/corevpn-cli
 
 	# Install systemd units
 	install -D -m 0644 packaging/systemd/corevpn-server.service $(CURDIR)/debian/corevpn-server/lib/systemd/system/corevpn-server.service
 	install -D -m 0644 packaging/systemd/corevpn-server@.service $(CURDIR)/debian/corevpn-server/lib/systemd/system/corevpn-server@.service
 	install -D -m 0644 packaging/systemd/corevpn-web.service $(CURDIR)/debian/corevpn-server/lib/systemd/system/corevpn-web.service
+
+	# Install the CA key isolation helper (run by postinst)
+	install -D -m 0755 packaging/scripts/isolate-ca-key.sh $(CURDIR)/debian/corevpn-server/usr/lib/corevpn/isolate-ca-key
 
 	# Install default configuration
 	install -D -m 0644 packaging/config/config.toml.example $(CURDIR)/debian/corevpn-server/etc/corevpn/config.toml.example
@@ -35,5 +38,9 @@ override_dh_auto_clean:
 	rm -rf $(CARGO_HOME)
 
 override_dh_installsystemd:
-	dh_installsystemd --name=corevpn-server --no-enable --no-start
-	dh_installsystemd --name=corevpn-web --no-enable --no-start
+	# (no stop or restart around upgrades either: postinst restarts the
+	# running services itself, except a server that would not start again)
+	dh_installsystemd --name=corevpn-server --no-enable --no-start \
+		--no-stop-on-upgrade --no-restart-after-upgrade
+	dh_installsystemd --name=corevpn-web --no-enable --no-start \
+		--no-stop-on-upgrade --no-restart-after-upgrade

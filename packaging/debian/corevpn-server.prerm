@@ -2,14 +2,41 @@
 set -e
 
 case "$1" in
-    remove|upgrade|deconfigure)
-        # Stop services
+    # (not on upgrade: the new postinst restarts running services, except a
+    # server that would not start again)
+    remove|deconfigure)
+        # Stop services: the web UI first, as it needs its servers, and the
+        # instances too, corevpn-server@NAME, running or enabled, whose
+        # template goes with the package (disabled on remove, as no
+        # maintainer script names them)
         if [ -d /run/systemd/system ]; then
-            deb-systemd-invoke stop corevpn-server.service corevpn-web.service 2>/dev/null || true
+            instances="$({
+                systemctl list-units --all --plain --no-legend 'corevpn-server@*' 2>/dev/null \
+                    | awk '{ print $1 }'
+                find /etc/systemd/system -name 'corevpn-server@?*.service' 2>/dev/null \
+                    | sed 's|.*/||'
+            } | sort -u)"
+            deb-systemd-invoke stop corevpn-web.service 2>/dev/null || true
+            for unit in corevpn-server.service ${instances}; do
+                deb-systemd-invoke stop "${unit}" 2>/dev/null || true
+            done
+            if [ "$1" = remove ]; then
+                for unit in ${instances}; do
+                    systemctl disable "${unit}" >/dev/null 2>&1 || true
+                done
+            fi
+        fi
+        if [ "$1" = remove ]; then
+            # (the upgrade helper's marks in /run, a held server's runtime mask
+            # undone first: a reinstall before a reboot must never act on these)
+            /usr/lib/corevpn/isolate-ca-key --unmask-held || true
+            rm -f /run/corevpn-hold-servers /run/corevpn-hold-servers.tmp \
+                /run/corevpn-hold-servers.masked /run/corevpn-env-refused /run/corevpn-web-paused \
+                /run/corevpn-restart-mark /run/corevpn-stopped-for-upgrade /run/corevpn-old-*
         fi
         ;;
 
-    failed-upgrade)
+    upgrade|failed-upgrade)
         ;;
 
     *)

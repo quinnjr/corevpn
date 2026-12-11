@@ -56,7 +56,7 @@ pub fn profiles_view(ui: &mut egui::Ui, state: &mut AppState, pending_file: &mut
     } else {
         // Profile list
         let active_profile = state.active_profile.clone();
-        let profiles: Vec<_> = state.profiles.iter().cloned().collect();
+        let profiles: Vec<_> = state.profiles.to_vec();
         let mut to_delete: Option<String> = None;
         let mut to_activate: Option<String> = None;
 
@@ -98,8 +98,8 @@ pub fn profiles_view(ui: &mut egui::Ui, state: &mut AppState, pending_file: &mut
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             // Delete button
-                            if !is_active {
-                                if ui
+                            if !is_active
+                                && ui
                                     .add(
                                         egui::Button::new(
                                             egui::RichText::new("X")
@@ -110,9 +110,8 @@ pub fn profiles_view(ui: &mut egui::Ui, state: &mut AppState, pending_file: &mut
                                     )
                                     .on_hover_text("Remove profile")
                                     .clicked()
-                                {
-                                    to_delete = Some(profile.name.clone());
-                                }
+                            {
+                                to_delete = Some(profile.name.clone());
                             }
 
                             // Activate/Active button

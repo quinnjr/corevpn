@@ -2,8 +2,8 @@
     "KPlugin": {
         "Authors": [
             {
-                "Email": "pegasusheavyindustries@gmail.com",
-                "Name": "Pegasus Heavy Industries LLC"
+                "Email": "quinn.josephr@protonmail.com",
+                "Name": "Joseph R. Quinn"
             }
         ],
         "Category": "VPNService",
@@ -13,7 +13,7 @@
         "License": "GPL-3.0",
         "Name": "CoreVPN",
         "Version": "0.1.0",
-        "Website": "https://github.com/PegasusHeavyIndustries/corevpn"
+        "Website": "https://github.com/quinnjr/corevpn"
     },
     "X-NetworkManager-Services": "org.freedesktop.NetworkManager.corevpn"
 }

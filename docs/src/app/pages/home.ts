@@ -62,7 +62,7 @@ interface DeploymentOption {
                 Get Started
                 <fa-icon [icon]="['fas', 'arrow-right']" class="ml-2"></fa-icon>
               </a>
-              <a href="https://github.com/pegasusheavy/corevpn" target="_blank" rel="noopener" class="btn btn-secondary text-lg px-8 py-3">
+              <a href="https://github.com/quinnjr/corevpn" target="_blank" rel="noopener" class="btn btn-secondary text-lg px-8 py-3">
                 <fa-icon [icon]="['fab', 'github']" class="mr-2"></fa-icon>
                 View on GitHub
               </a>
@@ -82,25 +82,30 @@ interface DeploymentOption {
                 <span class="text-sm text-slate-500">terminal</span>
               </div>
               <div class="p-6 font-mono text-sm leading-relaxed">
-                <div class="text-slate-500"># Quick start with Docker</div>
+                <div class="text-slate-500"># Quick start with Docker Compose</div>
                 <div class="mt-2">
                   <span class="text-cyan-400">$</span>
-                  <span class="text-white"> docker run -d --name corevpn \\</span>
+                  <span class="text-white"> git clone https://github.com/quinnjr/corevpn.git &amp;&amp; cd corevpn/deploy</span>
                 </div>
-                <div class="pl-4 text-white">-p 1194:1194/udp -p 8443:8443 \\</div>
-                <div class="pl-4 text-white">-e COREVPN_GHOST_MODE=true \\</div>
-                <div class="pl-4 text-white">ghcr.io/pegasusheavy/corevpn:latest</div>
+                <div>
+                  <span class="text-cyan-400">$</span>
+                  <span class="text-white"> (umask 077; printf 'COREVPN_ADMIN_PASSWORD=%s\\n' "$(openssl rand -base64 32)" &gt; .env)</span>
+                </div>
+                <div>
+                  <span class="text-cyan-400">$</span>
+                  <span class="text-white"> docker compose run --rm corevpn-setup</span>
+                </div>
+                <div>
+                  <span class="text-cyan-400">$</span>
+                  <span class="text-white"> docker compose up -d</span>
+                </div>
                 <div class="mt-4 text-emerald-400">
                   <fa-icon [icon]="['fas', 'check']" class="mr-1"></fa-icon>
                   CoreVPN server started on port 1194
                 </div>
                 <div class="text-emerald-400">
                   <fa-icon [icon]="['fas', 'check']" class="mr-1"></fa-icon>
-                  Admin UI available at https://localhost:8443
-                </div>
-                <div class="text-purple-400">
-                  <fa-icon [icon]="['fas', 'ghost']" class="mr-1"></fa-icon>
-                  Ghost mode enabled - zero logging active
+                  Web UI available at http://localhost:8080
                 </div>
               </div>
             </div>
@@ -164,18 +169,17 @@ interface DeploymentOption {
             </div>
             <div class="glass rounded-2xl p-6 glow-purple ghost-mode">
               <pre class="!bg-transparent !border-0 !p-0"><code class="text-sm">[logging]
-# Ghost mode - no logs whatsoever
-mode = "none"
+# Ghost mode - no connection logs whatsoever
+connection_mode = "none"
 
-# Or use memory-only (volatile)
-# mode = "memory"
-# memory_max_entries = 100
+# Or memory only (never written to disk)
+# connection_mode = "memory"
 
 # Anonymization when logging is needed
 [logging.anonymization]
-hash_ips = true
+hash_client_ips = true
 hash_usernames = true
-round_timestamps = "1h"</code></pre>
+round_timestamps = true</code></pre>
             </div>
           </div>
         </div>
@@ -251,7 +255,7 @@ round_timestamps = "1h"</code></pre>
               <fa-icon [icon]="['fas', 'book-open']" class="mr-2"></fa-icon>
               Read the Docs
             </a>
-            <a href="https://github.com/pegasusheavy/corevpn/releases" target="_blank" rel="noopener" class="btn btn-secondary text-lg px-8 py-3">
+            <a href="https://github.com/quinnjr/corevpn/releases" target="_blank" rel="noopener" class="btn btn-secondary text-lg px-8 py-3">
               <fa-icon [icon]="['fas', 'download']" class="mr-2"></fa-icon>
               Download Latest
             </a>
@@ -293,7 +297,7 @@ export class HomeComponent implements OnInit {
     {
       icon: ['fas', 'sliders'],
       title: 'Admin Dashboard',
-      description: 'Web-based management interface for client configuration and monitoring.',
+      description: 'Web-based management interface for issuing, downloading and revoking client configurations.',
     },
   ];
 
@@ -341,7 +345,7 @@ export class HomeComponent implements OnInit {
     },
     {
       question: 'How do I deploy CoreVPN?',
-      answer: 'CoreVPN can be deployed using Docker, Kubernetes with Helm, or native packages (DEB/RPM). The quickest way is: docker run -d -p 1194:1194/udp ghcr.io/pegasusheavy/corevpn:latest',
+      answer: 'CoreVPN can be deployed using Docker, Kubernetes with Helm, or native packages (DEB/RPM). The quickest way is the Docker Compose file in the repository: docker compose run --rm corevpn-setup once, then docker compose up -d, with the admin password for the web UI in deploy/.env',
     },
     {
       question: 'Does CoreVPN support OAuth2 and SAML?',
@@ -373,7 +377,7 @@ export class HomeComponent implements OnInit {
         'TLS',
         'Rust',
       ],
-      canonicalUrl: 'https://pegasusheavy.github.io/corevpn/',
+      canonicalUrl: 'https://quinnjr.github.io/corevpn/',
       ogType: 'website',
     });
 

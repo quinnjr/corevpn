@@ -1,0 +1,21 @@
+{{- if and .Values.revocation.persistence.enabled (not .Values.revocation.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "corevpn.revocationClaimName" . }}
+  labels:
+    {{- include "corevpn.labels" . | nindent 4 }}
+  annotations:
+    # Revocations must outlive the release: the CA and the certificates it
+    # issued usually do (helm uninstall leaves this claim in place)
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    - {{ .Values.revocation.persistence.accessMode }}
+  {{- with .Values.revocation.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.revocation.persistence.size }}
+{{- end }}

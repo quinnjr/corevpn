@@ -38,8 +38,8 @@ import { SeoService } from '../services/seo.service';
 
             <h2 id="docker">Docker Deployment</h2>
             <p>
-              The fastest way to deploy CoreVPN. Our container images are based on
-              hardened Alpine Linux with minimal attack surface.
+              The repository's Compose file runs the VPN server and the web UI in separate
+              containers: the server never holds the CA key or the admin password.
             </p>
 
             <h3>Quick Start</h3>
@@ -47,18 +47,21 @@ import { SeoService } from '../services/seo.service';
               language="bash"
               [code]="dockerQuick" />
 
-            <h3>Docker Compose (Recommended)</h3>
+            <h3>Ghost Mode</h3>
             <p>
-              For production deployments, use Docker Compose for easier management:
+              For zero logging, use <code>deploy/docker-compose.ghost.yaml</code>:
             </p>
             <app-code-block
-              language="yaml"
+              language="bash"
               [code]="dockerCompose" />
 
             <app-callout type="info" title="Persistent Data">
-              Mount volumes for <code>/etc/corevpn</code> (config) and
-              <code>/var/lib/corevpn</code> (data) to preserve configuration across
-              container restarts.
+              Keep, and back up, the config (<code>deploy/config</code>, mounted at
+              <code>/etc/corevpn</code>) and the <code>corevpn-data</code>,
+              <code>corevpn-ca</code> (the CA private key) and
+              <code>corevpn-revocation</code> (revoked clients) volumes: without the CA
+              key no client can be issued, and without the list revoked clients are let in
+              again.
             </app-callout>
 
             <h2 id="kubernetes">Kubernetes Deployment</h2>
@@ -171,7 +174,7 @@ export class DeploymentComponent implements OnInit {
         'systemd',
         'production VPN',
       ],
-      canonicalUrl: 'https://pegasusheavy.github.io/corevpn/deployment',
+      canonicalUrl: 'https://quinnjr.github.io/corevpn/deployment',
       ogType: 'article',
       section: 'Deployment',
     });
@@ -221,41 +224,22 @@ export class DeploymentComponent implements OnInit {
     { icon: '📦', title: 'Packages', description: 'DEB/RPM', link: '/deployment/packages' },
   ];
 
-  dockerQuick = `docker run -d --name corevpn \\
-  --cap-add NET_ADMIN \\
-  --sysctl net.ipv4.ip_forward=1 \\
-  -p 1194:1194/udp \\
-  -p 8443:8443 \\
-  -v corevpn-config:/etc/corevpn \\
-  -v corevpn-data:/var/lib/corevpn \\
-  -e COREVPN_GHOST_MODE=true \\
-  ghcr.io/pegasusheavy/corevpn:latest`;
+  dockerQuick = `git clone https://github.com/quinnjr/corevpn.git && cd corevpn/deploy
 
-  dockerCompose = `version: '3.8'
+# The web UI's admin password, kept in deploy/.env (mode 0600), which
+# Compose reads: read it there when you sign in, never printed here
+(umask 077; printf 'COREVPN_ADMIN_PASSWORD=%s\\n' "$(openssl rand -base64 32)" > .env)
 
-services:
-  corevpn:
-    image: ghcr.io/pegasusheavy/corevpn:latest
-    container_name: corevpn
-    restart: unless-stopped
-    cap_add:
-      - NET_ADMIN
-    sysctls:
-      - net.ipv4.ip_forward=1
-    ports:
-      - "1194:1194/udp"
-      - "8443:8443"
-    volumes:
-      - ./config:/etc/corevpn
-      - ./data:/var/lib/corevpn
-    environment:
-      - COREVPN_GHOST_MODE=true
-      - COREVPN_LOG_LEVEL=info
-    healthcheck:
-      test: ["CMD", "corevpn-cli", "status"]
-      interval: 30s
-      timeout: 10s
-      retries: 3`;
+# Once: create the config and PKI, with the CA key in a volume only the
+# web UI mounts
+docker compose run --rm corevpn-setup
+
+# The VPN server, and the web UI that issues client configs
+docker compose up -d`;
+
+  dockerCompose = `cd corevpn/deploy
+docker compose -f docker-compose.ghost.yaml run --rm corevpn-admin
+docker compose -f docker-compose.ghost.yaml up -d`;
 
   helmInstall = `# Add the Helm repository (if published)
 helm repo add corevpn https://charts.pegasusheavy.com
@@ -282,7 +266,7 @@ kubectl apply -k deploy/kubernetes/overlays/production/`;
 replicaCount: 2
 
 image:
-  repository: ghcr.io/pegasusheavy/corevpn
+  repository: ghcr.io/quinnjr/corevpn
   tag: latest
   pullPolicy: Always
 
@@ -317,7 +301,7 @@ resources:
     memory: 128Mi`;
 
   debInstall = `# Download the package
-wget https://github.com/pegasusheavy/corevpn/releases/latest/download/corevpn_0.1.0_amd64.deb
+wget https://github.com/quinnjr/corevpn/releases/latest/download/corevpn_0.1.0_amd64.deb
 
 # Install
 sudo dpkg -i corevpn_0.1.0_amd64.deb
@@ -326,7 +310,7 @@ sudo dpkg -i corevpn_0.1.0_amd64.deb
 sudo apt install ./corevpn_0.1.0_amd64.deb`;
 
   rpmInstall = `# Download the package
-wget https://github.com/pegasusheavy/corevpn/releases/latest/download/corevpn-0.1.0-1.x86_64.rpm
+wget https://github.com/quinnjr/corevpn/releases/latest/download/corevpn-0.1.0-1.x86_64.rpm
 
 # Install with dnf (Fedora/RHEL 8+)
 sudo dnf install ./corevpn-0.1.0-1.x86_64.rpm
@@ -347,7 +331,7 @@ sudo journalctl -u corevpn-server -f
 sudo systemctl restart corevpn-server`;
 
   buildSource = `# Clone the repository
-git clone https://github.com/pegasusheavy/corevpn.git
+git clone https://github.com/quinnjr/corevpn.git
 cd corevpn
 
 # Build release binaries
@@ -355,7 +339,7 @@ cargo build --release
 
 # Install to /usr/local/bin
 sudo install -m 755 target/release/corevpn-server /usr/local/bin/
-sudo install -m 755 target/release/corevpn-cli /usr/local/bin/
+sudo install -m 755 target/release/corevpn /usr/local/bin/corevpn-cli
 
 # Copy default configuration
 sudo mkdir -p /etc/corevpn

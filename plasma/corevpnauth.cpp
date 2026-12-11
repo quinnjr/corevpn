@@ -1,5 +1,5 @@
 /*
-    SPDX-FileCopyrightText: 2026 Pegasus Heavy Industries LLC
+    SPDX-FileCopyrightText: 2026 Joseph R. Quinn
     SPDX-License-Identifier: GPL-3.0-only
 
     CoreVPN authentication widget for plasma-nm.

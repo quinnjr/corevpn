@@ -1,0 +1,103 @@
+#!/bin/sh
+set -e
+
+# note_stopped NOW SINCE: "recorded", then each CoreVPN unit gone inactive
+# in the SINCE seconds before NOW, one per line; status 1 when an inactive
+# unit's stop cannot be read, as none can then be told apart
+note_stopped() {
+    echo recorded
+    # (these two alone: no older prerm ever stopped an instance)
+    for unit in corevpn-server.service corevpn-web.service; do
+        if systemctl is-active --quiet "${unit}" 2>/dev/null; then
+            continue
+        fi
+        # (seconds since the epoch, as systemd gives them, with no text to
+        # read; else its text in the C locale and UTC, which date reads)
+        # (under set -e: a manager that cannot be reached, never failing
+        # the upgrade with the services stopped)
+        when="$(LC_ALL=C systemctl show --timestamp=unix -p InactiveEnterTimestamp \
+            --value "${unit}" 2>/dev/null)" || when=""
+        case "${when}" in
+            @*) at="${when#@}" ;;
+            *)
+                when="$(LC_ALL=C TZ=UTC systemctl show -p InactiveEnterTimestamp \
+                    --value "${unit}" 2>/dev/null)" || return 1
+                # (never active: no stop to note)
+                if [ -z "${when}" ] || [ "${when}" = n/a ]; then
+                    continue
+                fi
+                at="$(LC_ALL=C TZ=UTC date -d "${when}" +%s 2>/dev/null)" || return 1
+                ;;
+        esac
+        case "${at}" in
+            "" | *[!0-9]*) return 1 ;;
+        esac
+        if [ "$(($1 - at))" -ge 0 ] && [ "$(($1 - at))" -le "$2" ]; then
+            echo "${unit}"
+        fi
+    done
+}
+
+case "$1" in
+    upgrade)
+        # An older package's prerm, run by this dpkg just before this,
+        # stopped the services on upgrade: the ones it stopped, gone inactive
+        # in the minute before this (and since this dpkg started), are noted,
+        # for postinst to start again; one the admin had stopped before
+        # stays stopped. When that cannot be read (dpkg's start, or a unit's
+        # stop), the marker is left empty: not known, so postinst starts
+        # every enabled unit instead, as it did before
+        if [ -d /run/systemd/system ] \
+            && grep -q 'remove|upgrade|deconfigure' /var/lib/dpkg/info/corevpn-server.prerm 2>/dev/null; then
+            now="$(date +%s)"
+            # (how long this dpkg, our parent, has run, from /proc, never
+            # ps, which a minimal system may lack: the ticks it started at,
+            # after its name, which may hold blanks, against the uptime)
+            since=""
+            if [ "$(cat "/proc/${PPID}/comm" 2>/dev/null)" = dpkg ]; then
+                # (under set -e: a reading that fails leaves its value
+                # empty, never failing the upgrade, the services stopped)
+                ticks="$(getconf CLK_TCK 2>/dev/null)" || ticks=""
+                started="$(sed 's/.*) //' "/proc/${PPID}/stat" 2>/dev/null | cut -d' ' -f20)" \
+                    || started=""
+                up="$(cut -d. -f1 /proc/uptime 2>/dev/null)" || up=""
+                # (a value missing, not a number, or no ticks a second: none)
+                case "${ticks}:${started}:${up}" in
+                    *[!0-9:]* | :* | *::* | *: | 0:* | 00*:*) ;;
+                    *)
+                        since="$((up - started / ticks + 1))"
+                        # (the old prerm's stop, just before this: never
+                        # one long before it in a long dpkg run)
+                        if [ "${since}" -gt 60 ]; then
+                            since=60
+                        fi
+                        ;;
+                esac
+            fi
+            if [ -z "${since}" ]; then
+                : > /run/corevpn-stopped-for-upgrade
+            else
+                # (a stop that cannot be read: not known, as above)
+                if ! note_stopped "${now}" "${since}" > /run/corevpn-stopped-for-upgrade; then
+                    : > /run/corevpn-stopped-for-upgrade
+                fi
+            fi
+        fi
+        ;;
+
+    install)
+        ;;
+
+    abort-upgrade)
+        rm -f /run/corevpn-stopped-for-upgrade
+        ;;
+
+    *)
+        echo "preinst called with unknown argument \`$1'" >&2
+        exit 1
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

@@ -45,6 +45,11 @@ pub enum ProtocolError {
     #[error("authentication failed: {0}")]
     AuthFailed(String),
 
+    /// The control channel cannot take more data: the peer stopped
+    /// acknowledging (send window or queue full)
+    #[error("control channel full: {0}")]
+    ControlChannelFull(String),
+
     /// Replay attack detected
     #[error("replay attack detected")]
     ReplayDetected,
