@@ -1107,7 +1107,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2 0.11.0",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -1151,7 +1151,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2 0.11.0",
  "tempfile",
  "thiserror 1.0.69",
  "toml",
@@ -1198,7 +1198,7 @@ dependencies = [
  "rustls-webpki",
  "serde",
  "sha1 0.11.0",
- "sha2 0.11.3",
+ "sha2 0.11.0",
  "subtle",
  "thiserror 1.0.69",
  "tokio",
@@ -1269,7 +1269,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2 0.11.0",
  "sqlx",
  "subtle",
  "tempfile",
@@ -4642,9 +4642,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.3"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
+checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",

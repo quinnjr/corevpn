@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Post-quantum only.** TLS (VPN control channel and OAuth callback) is TLS 1.3 with ML-KEM key exchange only (`X25519MLKEM768`, `SecP256r1MLKEM768`, `MLKEM1024`, `MLKEM768`) and 256-bit cipher suites only.
 - New CAs, server and client certificates use ML-DSA-65. Ed25519 certificates are still accepted during migration.
 - The data channel negotiates only AES-256-GCM or CHACHA20-POLY1305. `security.cipher` and client configs reject anything else.
-- The hash and MAC crates move to their current releases: `sha2` 0.11, `sha1` 0.11, `md-5` 0.11, `hmac` 0.13 and `hkdf` 0.13 (the `digest` 0.11 line).
+- The hash and MAC crates move to their current releases: `sha2` 0.11, `sha1` 0.11, `md-5` 0.11, `hmac` 0.13 and `hkdf` 0.13 (the `digest` 0.11 line; `sha2` held at 0.11.0, the last on Rust 1.85).
 - Generated `.ovpn` files set `tls-groups`, `tls-ciphersuites` and `data-ciphers`. Clients need OpenSSL 3.5+.
 - The server now requires a client certificate that chains to its CA. Unexpired client certificates issued before this release still connect, including those whose issuer name was wrong (see Fixed). **Expired client certificates, which the server used to accept, must be reissued.**
 - The connection's username comes from the verified client certificate's Common Name, not from the name the client claims.
