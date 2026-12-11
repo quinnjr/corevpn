@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -24,11 +24,11 @@ authors = ["Joseph R. Quinn <quinn.josephr@protonmail.com>"]
 [workspace.dependencies]
 libc = "0.2"
 # Internal crates - version required for publishing, path for local development
-corevpn-crypto = { version = "0.6.0", path = "crates/corevpn-crypto" }
-corevpn-core = { version = "0.6.0", path = "crates/corevpn-core" }
-corevpn-protocol = { version = "0.6.0", path = "crates/corevpn-protocol" }
-corevpn-config = { version = "0.6.0", path = "crates/corevpn-config" }
-corevpn-cli = { version = "0.6.0", path = "crates/corevpn-cli" }
+corevpn-crypto = { version = "0.7.0", path = "crates/corevpn-crypto" }
+corevpn-core = { version = "0.7.0", path = "crates/corevpn-core" }
+corevpn-protocol = { version = "0.7.0", path = "crates/corevpn-protocol" }
+corevpn-config = { version = "0.7.0", path = "crates/corevpn-config" }
+corevpn-cli = { version = "0.7.0", path = "crates/corevpn-cli" }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-11
+
 ### Changed
 - **Post-quantum only.** TLS (VPN control channel and OAuth callback) is TLS 1.3 with ML-KEM key exchange only (`X25519MLKEM768`, `SecP256r1MLKEM768`, `MLKEM1024`, `MLKEM768`) and 256-bit cipher suites only.
 - New CAs, server and client certificates use ML-DSA-65. Ed25519 certificates are still accepted during migration.
@@ -161,9 +163,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Deployment guides for all platforms
 - Ghost mode privacy documentation
 
-## [Unreleased]
+## Planned
 
-### Planned
 - Windows client support
 - macOS client support
 - Mobile client apps (iOS/Android)
@@ -172,5 +173,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Geographic load balancing
 - Advanced traffic analysis protection
 
+[Unreleased]: https://github.com/quinnjr/corevpn/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/quinnjr/corevpn/compare/v0.6.0...v0.7.0
 [0.1.0]: https://github.com/quinnjr/corevpn/releases/tag/v0.1.0
-[Unreleased]: https://github.com/quinnjr/corevpn/compare/v0.1.0...HEAD
