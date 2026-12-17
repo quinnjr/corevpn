@@ -81,7 +81,7 @@ base64 = "0.22"
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
-dialoguer = "0.11"
+dialoguer = "0.12"
 
 # GUI
 rfd = "0.15"
