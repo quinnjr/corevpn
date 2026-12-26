@@ -1999,7 +1999,7 @@ pub async fn run_interactive_setup(data_dir: &Path, kubernetes: bool) -> Result<
 
     let tunnel_mode = Select::with_theme(&theme)
         .with_prompt("  VPN tunnel mode")
-        .items(&[
+        .items([
             "Full tunnel (all traffic through VPN - most secure)",
             "Split tunnel (only specific networks through VPN)",
         ])

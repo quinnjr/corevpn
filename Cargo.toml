@@ -48,7 +48,7 @@ md-5 = "0.11.0"
 hmac = "0.13.0"
 hkdf = "0.13.0"
 argon2 = "0.6"
-rand = "0.8"
+rand = "0.10"
 rand_core = "0.6"
 
 # Secure memory handling
@@ -65,13 +65,13 @@ pem = "3"
 tokio-rustls = "0.26"
 
 # TUN device
-tun = { version = "0.6", features = ["async"] }
+tun = { version = "0.8", features = ["async"] }
 
 # HTTP client/server
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 axum = "0.8"
 tower = "0.5.3"
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.7", features = ["cors", "trace"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -81,12 +81,12 @@ base64 = "0.22"
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
-dialoguer = "0.11"
+dialoguer = "0.12"
 
 # GUI
 rfd = "0.15"
-egui = "0.31"
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+egui = "0.38"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "persistence"] }
 
 # Logging & tracing
 tracing = "0.1"
