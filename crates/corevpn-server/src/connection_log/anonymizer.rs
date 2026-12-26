@@ -27,7 +27,7 @@ impl Anonymizer {
         let day = now.ordinal();
 
         let mut instance_secret = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut instance_secret);
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut instance_secret);
 
         Self {
             config,

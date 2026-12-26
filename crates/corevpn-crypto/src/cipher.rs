@@ -10,7 +10,10 @@
 //! - Inlined hot paths for better performance
 
 use aes_gcm::{Aes256Gcm, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, aead::AeadCore};
+use chacha20poly1305::{
+    ChaCha20Poly1305,
+    aead::{AeadCore, OsRng},
+};
 use serde::{Deserialize, Serialize};
 use zeroize::ZeroizeOnDrop;
 
@@ -220,10 +223,8 @@ impl Cipher {
     #[inline]
     pub fn generate_nonce(&self) -> [u8; 12] {
         match &self.inner {
-            CipherInner::ChaCha(_) => {
-                ChaCha20Poly1305::generate_nonce(&mut rand::rngs::OsRng).into()
-            }
-            CipherInner::Aes(_) => Aes256Gcm::generate_nonce(&mut rand::rngs::OsRng).into(),
+            CipherInner::ChaCha(_) => ChaCha20Poly1305::generate_nonce(&mut OsRng).into(),
+            CipherInner::Aes(_) => Aes256Gcm::generate_nonce(&mut OsRng).into(),
         }
     }
 

@@ -34,10 +34,20 @@ pub use keys::{
 };
 pub use pq::{ACCEPTED_SIGNATURE_ALGORITHMS, ISSUANCE_ALGORITHM};
 
+/// Fill `buf` from the OS random number generator
+///
+/// # Panics
+///
+/// If the OS cannot provide random bytes.
+pub(crate) fn fill_os_random(buf: &mut [u8]) {
+    rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, buf)
+        .expect("the OS random number generator failed");
+}
+
 /// Securely generate random bytes
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut buf = [0u8; N];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut buf);
+    fill_os_random(&mut buf);
     buf
 }
 
