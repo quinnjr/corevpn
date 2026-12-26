@@ -15,7 +15,7 @@ use parking_lot::RwLock;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tracing::{debug, error, info, trace, warn};
-use tun::Device as TunDevice;
+use tun::AbstractDevice as _;
 
 use corevpn_protocol::OPENVPN_PING_PAYLOAD;
 
@@ -692,21 +692,17 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
         .unwrap_or(Ipv4Addr::new(10, 8, 0, 1));
 
     let mut tun_config = tun::Configuration::default();
-    tun_config.name("tun0");
+    tun_config.tun_name("tun0");
     tun_config.address(gateway_ip);
     tun_config.netmask(subnet_net.netmask());
     tun_config.mtu(1500);
     tun_config.up();
-
-    #[cfg(target_os = "linux")]
-    tun_config.platform(|p| {
-        p.packet_information(false); // No IFF_PI header
-    });
+    // (packets carry no packet-information header: `tun` strips it itself)
 
     let tun_device = tun::create(&tun_config)
         .map_err(|e| anyhow::anyhow!("Failed to create TUN device: {}", e))?;
     let tun_name = tun_device
-        .name()
+        .tun_name()
         .map_err(|e| anyhow::anyhow!("Failed to get TUN device name: {}", e))?;
     info!(
         "TUN device created: {} (IP: {}/{})",
