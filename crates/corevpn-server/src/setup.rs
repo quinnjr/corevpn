@@ -2400,7 +2400,7 @@ fn setup_google_oauth(theme: &ColorfulTheme) -> Result<corevpn_config::server::O
         enabled: true,
         provider: "google".to_string(),
         client_id,
-        client_secret: SecretString::new(client_secret),
+        client_secret: SecretString::from(client_secret),
         issuer_url: None,
         tenant_id: None,
         domain: None,
@@ -2443,7 +2443,7 @@ fn setup_microsoft_oauth(theme: &ColorfulTheme) -> Result<corevpn_config::server
         enabled: true,
         provider: "microsoft".to_string(),
         client_id,
-        client_secret: SecretString::new(client_secret),
+        client_secret: SecretString::from(client_secret),
         issuer_url: None,
         tenant_id: Some(tenant_id),
         domain: None,
@@ -2480,7 +2480,7 @@ fn setup_okta_oauth(theme: &ColorfulTheme) -> Result<corevpn_config::server::OAu
         enabled: true,
         provider: "okta".to_string(),
         client_id,
-        client_secret: SecretString::new(client_secret),
+        client_secret: SecretString::from(client_secret),
         issuer_url: None,
         tenant_id: None,
         domain: Some(domain),
@@ -2845,7 +2845,7 @@ mod tests {
         // (a world-readable old one, with a secret now in it: not by all)
         std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
         let mut secret = config.clone();
-        secret.admin.api_key = Some(SecretString::new("k".into()));
+        secret.admin.api_key = Some(SecretString::from("k"));
         // (with no corevpn group to give the services, or one this user
         // cannot give it: refused)
         let can_give = crate::server::service_group().is_some_and(|g| {

@@ -162,7 +162,7 @@ impl AuthFlow {
         let params = [
             ("grant_type", "authorization_code"),
             ("client_id", config.client_id.as_str()),
-            ("client_secret", client_secret.as_str()),
+            ("client_secret", client_secret),
             ("code", code),
             ("redirect_uri", self.redirect_uri.as_str()),
             ("code_verifier", state.code_verifier.as_str()),
@@ -214,7 +214,7 @@ impl AuthFlow {
         let params = [
             ("grant_type", "refresh_token"),
             ("client_id", config.client_id.as_str()),
-            ("client_secret", client_secret.as_str()),
+            ("client_secret", client_secret),
             ("refresh_token", refresh_token),
         ];
 
@@ -324,7 +324,7 @@ impl DeviceAuthFlow {
         let params = [
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
             ("client_id", config.client_id.as_str()),
-            ("client_secret", client_secret.as_str()),
+            ("client_secret", client_secret),
             ("device_code", device_code),
         ];
 

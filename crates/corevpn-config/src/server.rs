@@ -3123,7 +3123,7 @@ where
     D: serde::Deserializer<'de>,
 {
     let s = String::deserialize(deserializer)?;
-    Ok(SecretString::new(s))
+    Ok(SecretString::from(s))
 }
 
 /// Deserialize an Option<SecretString> from an Option<String>
@@ -3134,7 +3134,7 @@ where
     D: serde::Deserializer<'de>,
 {
     let opt = Option::<String>::deserialize(deserializer)?;
-    Ok(opt.map(SecretString::new))
+    Ok(opt.map(SecretString::from))
 }
 
 #[cfg(test)]
@@ -4046,7 +4046,7 @@ mod tests {
             )
             .unwrap(),
         );
-        config.admin.api_key = Some(SecretString::new("k3y".into()));
+        config.admin.api_key = Some(SecretString::from("k3y"));
         let text = config.to_toml().unwrap();
         let loaded: ServerConfig = toml::from_str(&text).unwrap();
         let oauth = loaded.oauth.unwrap();
@@ -4090,7 +4090,7 @@ mod tests {
         config.save(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
-        config.admin.api_key = Some(SecretString::new("k".into()));
+        config.admin.api_key = Some(SecretString::from("k"));
         if can_give {
             config.save(&path).unwrap();
         } else {
@@ -4125,7 +4125,7 @@ mod tests {
         std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
         let mut config = ServerConfig::default_config("vpn.example.com");
         assert!(config.write_staged(&existing, &staged, None).is_ok());
-        config.admin.api_key = Some(SecretString::new("k".into()));
+        config.admin.api_key = Some(SecretString::from("k"));
         assert!(config.write_staged(&existing, &staged, None).is_err());
         assert!(!staged.exists());
     }
@@ -4143,7 +4143,7 @@ mod tests {
         std::fs::write(&existing, "").unwrap();
         std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
         let mut config = ServerConfig::default_config("vpn.example.com");
-        config.admin.api_key = Some(SecretString::new("k".into()));
+        config.admin.api_key = Some(SecretString::from("k"));
         // (root's group, which a user cannot give a file: the services,
         // reading it as others, would lose it)
         assert!(config.write_staged(&existing, &staged, Some(0)).is_err());
@@ -4165,7 +4165,7 @@ mod tests {
         config.write_staged(&none, &staged, Some(0)).unwrap();
         let mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
-        config.admin.api_key = Some(SecretString::new("k".into()));
+        config.admin.api_key = Some(SecretString::from("k"));
         assert!(config.write_staged(&none, &staged, Some(0)).is_err());
         assert!(!staged.exists());
     }
@@ -4182,7 +4182,7 @@ mod tests {
         let mut config = ServerConfig::default_config("vpn.example.com");
         let saved = config.save(&path);
         // (with a secret, never in place while readable by all)
-        config.admin.api_key = Some(SecretString::new("k".into()));
+        config.admin.api_key = Some(SecretString::from("k"));
         let refused = config.save(&path);
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         if nix::unistd::geteuid().is_root() {
