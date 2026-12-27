@@ -460,6 +460,9 @@ impl UserInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::rsa::KeySize;
+    use aws_lc_rs::signature::{KeyPair, RSA_PKCS1_SHA256, RsaKeyPair};
 
     #[test]
     fn test_token_expiration() {
@@ -520,5 +523,134 @@ mod tests {
                 .validate_claims(&claims, Some("wrong-nonce"))
                 .is_err()
         );
+    }
+
+    const JWKS_URI: &str = "https://idp.example.com/jwks.json";
+
+    fn b64(bytes: impl AsRef<[u8]>) -> String {
+        use base64::Engine;
+
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn rsa_key() -> RsaKeyPair {
+        RsaKeyPair::generate(KeySize::Rsa2048).unwrap()
+    }
+
+    fn id_token_claims() -> serde_json::Value {
+        let now = Utc::now().timestamp();
+        serde_json::json!({
+            "iss": "https://idp.example.com",
+            "sub": "user123",
+            "aud": "client-id",
+            "exp": now + 3600,
+            "iat": now,
+        })
+    }
+
+    /// Sign an RS256 token without jsonwebtoken, so the test does not check
+    /// that crate against itself.
+    fn rs256_token(key: &RsaKeyPair, claims: &serde_json::Value) -> String {
+        let header = serde_json::json!({"alg": "RS256", "typ": "JWT", "kid": "key-1"});
+        let message = format!("{}.{}", b64(header.to_string()), b64(claims.to_string()));
+        let mut signature = vec![0; key.public_modulus_len()];
+        key.sign(
+            &RSA_PKCS1_SHA256,
+            &SystemRandom::new(),
+            message.as_bytes(),
+            &mut signature,
+        )
+        .unwrap();
+        format!("{message}.{}", b64(signature))
+    }
+
+    /// A validator whose JWKS cache already holds `key`, so nothing is fetched.
+    fn validator_trusting(key: &RsaKeyPair) -> TokenValidator {
+        let public = key.public_key();
+        let jwks: JwkSet = serde_json::from_value(serde_json::json!({
+            "keys": [{
+                "kty": "RSA",
+                "kid": "key-1",
+                "alg": "RS256",
+                "use": "sig",
+                "n": b64(public.modulus().big_endian_without_leading_zero()),
+                "e": b64(public.exponent().big_endian_without_leading_zero()),
+            }]
+        }))
+        .unwrap();
+        let validator =
+            TokenValidator::with_jwks_uri("https://idp.example.com", "client-id", JWKS_URI);
+        validator
+            .jwks_cache
+            .write()
+            .insert(JWKS_URI.to_string(), jwks);
+        validator
+    }
+
+    #[tokio::test]
+    async fn accepts_a_token_signed_by_the_providers_key() {
+        let key = rsa_key();
+        let token = rs256_token(&key, &id_token_claims());
+
+        let claims = validator_trusting(&key)
+            .decode_and_verify_jwt(&token)
+            .await
+            .unwrap();
+
+        assert_eq!(claims.sub, "user123");
+    }
+
+    #[tokio::test]
+    async fn rejects_a_token_signed_by_another_key() {
+        let token = rs256_token(&rsa_key(), &id_token_claims());
+
+        let result = validator_trusting(&rsa_key())
+            .decode_and_verify_jwt(&token)
+            .await;
+
+        assert!(matches!(result, Err(AuthError::TokenValidationFailed(_))));
+    }
+
+    #[tokio::test]
+    async fn rejects_changed_claims() {
+        let key = rsa_key();
+        let token = rs256_token(&key, &id_token_claims());
+        let mut claims = id_token_claims();
+        claims["sub"] = "admin".into();
+        let parts: Vec<&str> = token.split('.').collect();
+        let forged = format!("{}.{}.{}", parts[0], b64(claims.to_string()), parts[2]);
+
+        let result = validator_trusting(&key)
+            .decode_and_verify_jwt(&forged)
+            .await;
+
+        assert!(matches!(result, Err(AuthError::TokenValidationFailed(_))));
+    }
+
+    #[tokio::test]
+    async fn rejects_signed_tokens_with_wrong_claims() {
+        let key = rsa_key();
+        let validator = validator_trusting(&key);
+        for (name, value) in [
+            ("iss", serde_json::json!("https://evil.example.com")),
+            ("aud", serde_json::json!("other-client")),
+            ("exp", serde_json::json!(Utc::now().timestamp() - 3600)),
+            // Claims of the wrong type must fail, not skip their check.
+            ("iss", serde_json::json!(1234)),
+            ("aud", serde_json::json!(1234)),
+            ("exp", serde_json::json!("never")),
+        ] {
+            let mut claims = id_token_claims();
+            claims[name] = value.clone();
+
+            let result = validator
+                .decode_and_verify_jwt(&rs256_token(&key, &claims))
+                .await;
+
+            assert!(
+                matches!(result, Err(AuthError::TokenValidationFailed(_))),
+                "{name} = {value} gave {result:?}"
+            );
+        }
     }
 }
