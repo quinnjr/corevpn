@@ -59,7 +59,7 @@ secrecy = "0.10"
 x509-cert = "0.2"
 rcgen = { version = "0.14.12", features = ["aws_lc_rs_unstable", "x509-parser"] }
 rustls-webpki = { version = "0.103", features = ["aws-lc-rs"] }
-pem = "3"
+pem = "4"
 
 # Networking
 tokio-rustls = "0.26"
