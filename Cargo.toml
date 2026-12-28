@@ -40,7 +40,7 @@ rustls = { version = "0.23.44", features = ["aws_lc_rs", "prefer-post-quantum"] 
 aws-lc-rs = "1.19"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pem"] }
-chacha20poly1305 = "0.10"
+chacha20poly1305 = "0.11"
 aes-gcm = "0.10"
 sha2 = "0.11.3"
 sha1 = "0.11.0"
