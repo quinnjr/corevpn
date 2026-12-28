@@ -56,7 +56,7 @@ zeroize = { version = "1", features = ["derive"] }
 secrecy = "0.10"
 
 # Certificates
-x509-cert = "0.2"
+x509-cert = "0.3"
 rcgen = { version = "0.14.12", features = ["aws_lc_rs_unstable", "x509-parser"] }
 rustls-webpki = { version = "0.103", features = ["aws-lc-rs"] }
 pem = "3"
