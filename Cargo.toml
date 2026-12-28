@@ -107,7 +107,7 @@ async-trait = "0.1"
 parking_lot = "0.12"
 
 # D-Bus
-zbus = "5"
+zbus = "6"
 
 # UUID for session IDs
 uuid = { version = "1", features = ["v4", "serde"] }
