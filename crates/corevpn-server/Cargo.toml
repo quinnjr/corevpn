@@ -61,7 +61,7 @@ parking_lot = { workspace = true }
 bytes = "1.12.2"
 chrono = { workspace = true }
 ipnet = { workspace = true }
-console = "0.15"
+console = "0.16"
 base64 = { workspace = true }
 subtle = { workspace = true }
 

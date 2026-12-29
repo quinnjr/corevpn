@@ -102,8 +102,8 @@ impl CertificateAuthority {
         // The key must be the certificate's: a mismatched pair (e.g. restored
         // from different backups) would issue certificates nothing verifies
         let cert_key = parsed
-            .tbs_certificate
-            .subject_public_key_info
+            .tbs_certificate()
+            .subject_public_key_info()
             .subject_public_key
             .raw_bytes();
         if cert_key != rcgen::PublicKeyData::der_bytes(&key) {
@@ -353,11 +353,9 @@ impl CertificateIdentity {
 
         let cert = X509Certificate::from_der(der).map_err(cert_err)?;
         let common_name = cert
-            .tbs_certificate
-            .subject
-            .0
+            .tbs_certificate()
+            .subject()
             .iter()
-            .flat_map(|rdn| rdn.0.iter())
             .find(|atv| atv.oid == COMMON_NAME)
             .and_then(|atv| {
                 let value = &atv.value;
@@ -374,7 +372,9 @@ impl CertificateIdentity {
             });
         Ok(Self {
             common_name,
-            revocation_generation: serial_generation(cert.tbs_certificate.serial_number.as_bytes()),
+            revocation_generation: serial_generation(
+                cert.tbs_certificate().serial_number().as_bytes(),
+            ),
         })
     }
 }
@@ -431,7 +431,12 @@ impl Certificate {
         let cert = X509Certificate::from_der(pem_data.contents()).map_err(|e| {
             CryptoError::CertificateError(format!("Failed to parse certificate: {}", e))
         })?;
-        Ok(SystemTime::UNIX_EPOCH + cert.tbs_certificate.validity.not_after.to_unix_duration())
+        Ok(SystemTime::UNIX_EPOCH
+            + cert
+                .tbs_certificate()
+                .validity()
+                .not_after
+                .to_unix_duration())
     }
 
     /// Validate that the certificate is not expired
@@ -446,7 +451,7 @@ impl Certificate {
             CryptoError::CertificateError(format!("Failed to parse certificate: {}", e))
         })?;
 
-        let validity = &cert.tbs_certificate.validity;
+        let validity = cert.tbs_certificate().validity();
         let now = SystemTime::now();
 
         // Convert Time to SystemTime by converting through unix timestamp
@@ -696,8 +701,8 @@ pub fn check_ca_certificate(cert_pem: &str) -> Result<()> {
     // the server's chain up to; refused rather than issuing configs
     // that cannot connect)
     let (issuer, subject) = (
-        &parsed.tbs_certificate.issuer,
-        &parsed.tbs_certificate.subject,
+        parsed.tbs_certificate().issuer(),
+        parsed.tbs_certificate().subject(),
     );
     // (the same name however its strings are encoded, e.g. a
     // PrintableString in one and a UTF8String in the other)
@@ -756,7 +761,7 @@ pub fn is_not_yet_valid(e: &CryptoError) -> bool {
 fn signed_by_another(cert: &X509Certificate) -> bool {
     use x509_cert::der::oid::AssociatedOid;
     use x509_cert::ext::pkix::{AuthorityKeyIdentifier, SubjectKeyIdentifier};
-    let Some(extensions) = cert.tbs_certificate.extensions.as_ref() else {
+    let Some(extensions) = cert.tbs_certificate().extensions() else {
         return false;
     };
     let value = |oid| {
@@ -779,7 +784,7 @@ fn signed_by_another(cert: &X509Certificate) -> bool {
     let other_serial = akid
         .authority_cert_serial_number
         .as_ref()
-        .is_some_and(|serial| *serial != cert.tbs_certificate.serial_number);
+        .is_some_and(|serial| serial != cert.tbs_certificate().serial_number());
     // (the first issuer name it gives, as OpenSSL takes it: the issuer's
     // own issuer, here its own)
     let other_issuer = akid
@@ -792,7 +797,8 @@ fn signed_by_another(cert: &X509Certificate) -> bool {
             })
         })
         .is_some_and(|name| {
-            *name != cert.tbs_certificate.issuer && !same_name(name, &cert.tbs_certificate.issuer)
+            let issuer = cert.tbs_certificate().issuer();
+            name != issuer && !same_name(name, issuer)
         });
     other_key || other_serial || other_issuer
 }
@@ -805,9 +811,8 @@ fn is_ca(cert: &X509Certificate) -> bool {
     use x509_cert::der::oid::AssociatedOid;
     use x509_cert::ext::pkix::{BasicConstraints, KeyUsage, KeyUsages};
     let value = |oid| {
-        cert.tbs_certificate
-            .extensions
-            .as_ref()?
+        cert.tbs_certificate()
+            .extensions()?
             .iter()
             .find(|e| e.extn_id == oid)
             .map(|e| e.extn_value.as_bytes())
@@ -820,7 +825,7 @@ fn is_ca(cert: &X509Certificate) -> bool {
     match value(BasicConstraints::OID) {
         Some(v) => BasicConstraints::from_der(v).is_ok_and(|b| b.ca),
         None => {
-            cert.tbs_certificate.version == x509_cert::certificate::Version::V1
+            cert.tbs_certificate().version() == x509_cert::certificate::Version::V1
                 || usages == Some(true)
         }
     }
@@ -828,7 +833,12 @@ fn is_ca(cert: &X509Certificate) -> bool {
 
 /// An attribute of a name in canonical form: its OID's bytes, then its
 /// folded text, or else its tag and bytes
-type CanonicalAttribute = (Vec<u8>, Option<String>, u8, Vec<u8>);
+type CanonicalAttribute = (
+    Vec<u8>,
+    Option<String>,
+    Option<x509_cert::der::Tag>,
+    Vec<u8>,
+);
 
 /// Whether `a` and `b` are one name however their strings are encoded:
 /// the same attributes, by OID and decoded text (a PrintableString, an
@@ -836,17 +846,18 @@ type CanonicalAttribute = (Vec<u8>, Option<String>, u8, Vec<u8>);
 /// names (ASCII case, and runs of ASCII blanks), RDN by RDN, each holding
 /// the same attributes one to one; any other value the same bytes
 fn same_name(a: &x509_cert::name::Name, b: &x509_cert::name::Name) -> bool {
-    use x509_cert::der::Tagged;
-    // (as OpenSSL decodes them to compare: by universal tag number; a
+    use x509_cert::der::{Tag, Tagged};
+    // (as OpenSSL decodes them to compare: by universal tag; a
     // UniversalString, which der cannot parse, never gets here)
     let text = |any: &x509_cert::der::Any| -> Option<String> {
-        match u8::from(any.tag()) {
-            // (UTF8String, PrintableString, IA5String, VisibleString)
-            0x0c | 0x13 | 0x16 | 0x1a => std::str::from_utf8(any.value()).ok().map(str::to_string),
+        match any.tag() {
+            Tag::Utf8String | Tag::PrintableString | Tag::Ia5String | Tag::VisibleString => {
+                std::str::from_utf8(any.value()).ok().map(str::to_string)
+            }
             // (TeletexString, read as Latin-1, as OpenSSL reads it)
-            0x14 => Some(any.value().iter().map(|&b| char::from(b)).collect()),
+            Tag::TeletexString => Some(any.value().iter().map(|&b| char::from(b)).collect()),
             // (BMPString, UTF-16)
-            0x1e => {
+            Tag::BmpString => {
                 let units = any.value();
                 let (pairs, []) = units.as_chunks::<2>() else {
                     return None;
@@ -873,23 +884,21 @@ fn same_name(a: &x509_cert::name::Name, b: &x509_cert::name::Name) -> bool {
     // sorted, duplicates kept: matched one to one)
     let canonical = |rdn: &x509_cert::name::RelativeDistinguishedName| {
         let mut attrs: Vec<CanonicalAttribute> = rdn
-            .0
             .iter()
             .map(|x| {
                 let oid = x.oid.as_bytes().to_vec();
                 match text(&x.value) {
-                    Some(t) => (oid, Some(t), 0, Vec::new()),
-                    None => (oid, None, u8::from(x.value.tag()), x.value.value().to_vec()),
+                    Some(t) => (oid, Some(t), None, Vec::new()),
+                    None => (oid, None, Some(x.value.tag()), x.value.value().to_vec()),
                 }
             })
             .collect();
         attrs.sort();
         attrs
     };
-    a.0.len() == b.0.len()
-        && a.0
-            .iter()
-            .zip(b.0.iter())
+    a.len() == b.len()
+        && a.iter_rdn()
+            .zip(b.iter_rdn())
             .all(|(r, q)| canonical(r) == canonical(q))
 }
 
@@ -996,29 +1005,39 @@ mod tests {
         params.key_usages = Vec::new();
         check_ca_certificate(&params.self_signed(&key).unwrap().pem()).unwrap();
         // (re-encoded as OpenSSL would read it: no signature is checked here)
-        let reencoded = |pem: String, change: &dyn Fn(&mut X509Certificate)| {
-            use x509_cert::der::Encode;
-            let mut cert = X509Certificate::from_der(pem::parse(pem).unwrap().contents()).unwrap();
-            change(&mut cert);
+        // (changed as its TBSCertificate's DER fields, the version tagged
+        // [0] and the extensions [3]; the rest keeps its bytes)
+        use x509_cert::der::{Any, Encode, Tag, TagNumber, Tagged};
+        let reencoded = |pem: String, change: &dyn Fn(&mut Vec<Any>)| {
+            let mut cert = Vec::<Any>::from_der(pem::parse(pem).unwrap().contents()).unwrap();
+            let mut tbs = cert[0].decode_as::<Vec<Any>>().unwrap();
+            change(&mut tbs);
+            cert[0] = Any::encode_from(&tbs).unwrap();
             pem::encode(&pem::Pem::new("CERTIFICATE", cert.to_der().unwrap()))
+        };
+        let is_field = |field: &Any, n: u32| {
+            matches!(
+                field.tag(),
+                Tag::ContextSpecific { number, .. } if number == TagNumber(n)
+            )
         };
         // (a v1 self-signed root, without extensions: a CA's, as OpenSSL
         // takes one; a v3 one without them: none)
         let v1 = reencoded(leaf.pem(), &|c| {
-            c.tbs_certificate.version = x509_cert::certificate::Version::V1;
-            c.tbs_certificate.extensions = None;
+            c.retain(|f| !is_field(f, 0) && !is_field(f, 3));
         });
         check_ca_certificate(&v1).unwrap();
-        let bare = reencoded(leaf.pem(), &|c| c.tbs_certificate.extensions = None);
+        let bare = reencoded(leaf.pem(), &|c| c.retain(|f| !is_field(f, 3)));
         assert!(check_ca_certificate(&bare).is_err());
         // (no basicConstraints, but keyCertSign among its key usages: a CA's)
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
         let usages_only = reencoded(params.self_signed(&key).unwrap().pem(), &|c| {
             use x509_cert::der::oid::AssociatedOid;
             let oid = x509_cert::ext::pkix::BasicConstraints::OID;
-            if let Some(e) = c.tbs_certificate.extensions.as_mut() {
-                e.retain(|e| e.extn_id != oid);
-            }
+            let field = c.iter_mut().find(|f| is_field(f, 3)).unwrap();
+            let mut extensions = x509_cert::ext::Extensions::from_der(field.value()).unwrap();
+            extensions.retain(|e| e.extn_id != oid);
+            *field = Any::new(field.tag(), extensions.to_der().unwrap()).unwrap();
         });
         check_ca_certificate(&usages_only).unwrap();
     }
@@ -1062,8 +1081,8 @@ mod tests {
             .unwrap();
         let parsed = X509Certificate::from_der(cert.der()).unwrap();
         assert_ne!(
-            parsed.tbs_certificate.issuer,
-            parsed.tbs_certificate.subject
+            parsed.tbs_certificate().issuer(),
+            parsed.tbs_certificate().subject()
         );
         check_ca_certificate(&cert.pem()).unwrap();
         CertificateAuthority::from_pem(&cert.pem(), &key.serialize_pem()).unwrap();
@@ -1086,8 +1105,9 @@ mod tests {
             let cert = params.self_signed(&key).unwrap();
             X509Certificate::from_der(cert.der())
                 .unwrap()
-                .tbs_certificate
-                .subject
+                .tbs_certificate()
+                .subject()
+                .clone()
         };
         let (joined_name, split_name) = (name(joined.clone()), name(split.clone()));
         assert!(!same_name(&joined_name, &split_name));
@@ -1128,28 +1148,25 @@ mod tests {
         // (an RDN of one attribute twice, in two encodings: never one of
         // it once)
         use std::str::FromStr;
-        use x509_cert::der::asn1::{PrintableStringRef, SetOfVec, Utf8StringRef};
+        use x509_cert::der::asn1::{PrintableStringRef, Utf8StringRef};
+        use x509_cert::der::{Encode, Tag};
         let once = x509_cert::name::Name::from_str("CN=a").unwrap();
-        let cn = once.0[0].0.as_slice()[0].oid;
+        let cn = once.iter().next().unwrap().oid;
         let atv =
             |value: x509_cert::der::Any| x509_cert::attr::AttributeTypeAndValue { oid: cn, value };
         let printable =
             x509_cert::der::Any::encode_from(&PrintableStringRef::new("a").unwrap()).unwrap();
         let utf8 = x509_cert::der::Any::encode_from(&Utf8StringRef::new("a").unwrap()).unwrap();
-        let rdn = SetOfVec::try_from(vec![atv(printable.clone()), atv(utf8.clone())]).unwrap();
-        let twice =
-            x509_cert::name::RdnSequence(vec![x509_cert::name::RelativeDistinguishedName(rdn)]);
+        let rdn = |values: Vec<x509_cert::attr::AttributeTypeAndValue>| {
+            let rdn = x509_cert::name::RelativeDistinguishedName::try_from(values).unwrap();
+            let sequence = x509_cert::name::RdnSequence::from(vec![rdn]);
+            x509_cert::name::Name::from_der(&sequence.to_der().unwrap()).unwrap()
+        };
+        let twice = rdn(vec![atv(printable.clone()), atv(utf8.clone())]);
         assert!(!same_name(&twice, &once));
         // (matched one to one: {a, a, b} is never {a, b, b})
-        let cn_b = x509_cert::name::Name::from_str("CN=b").unwrap().0[0]
-            .0
-            .as_slice()[0]
-            .clone();
-        let rdn = |values: Vec<x509_cert::attr::AttributeTypeAndValue>| {
-            x509_cert::name::RdnSequence(vec![x509_cert::name::RelativeDistinguishedName(
-                SetOfVec::try_from(values).unwrap(),
-            )])
-        };
+        let b = x509_cert::name::Name::from_str("CN=b").unwrap();
+        let cn_b = b.iter().next().unwrap().clone();
         let printable_b =
             x509_cert::der::Any::encode_from(&PrintableStringRef::new("b").unwrap()).unwrap();
         let aab = rdn(vec![
@@ -1168,19 +1185,20 @@ mod tests {
         let second = rdn(vec![atv(utf8.clone()), atv(printable_b)]);
         assert!(same_name(&first, &second));
         // (one name in other string types, a vertical tab among its blanks)
-        let typed = |tag: u8, bytes: &[u8]| {
-            let value = x509_cert::der::Any::new(
-                x509_cert::der::Tag::try_from(tag).unwrap(),
-                bytes.to_vec(),
-            )
-            .unwrap();
-            x509_cert::name::RdnSequence(vec![x509_cert::name::RelativeDistinguishedName(
-                SetOfVec::try_from(vec![atv(value)]).unwrap(),
+        let typed = |tag: Tag, bytes: &[u8]| {
+            rdn(vec![atv(
+                x509_cert::der::Any::new(tag, bytes.to_vec()).unwrap()
             )])
         };
-        let utf8_ca = typed(0x0c, b"Caf\xc3\xa9 CA");
-        assert!(same_name(&utf8_ca, &typed(0x14, b"Caf\xe9 CA")));
-        assert!(same_name(&typed(0x1a, b"a\x0bCA"), &typed(0x0c, b"a CA")));
+        let utf8_ca = typed(Tag::Utf8String, b"Caf\xc3\xa9 CA");
+        assert!(same_name(
+            &utf8_ca,
+            &typed(Tag::TeletexString, b"Caf\xe9 CA")
+        ));
+        assert!(same_name(
+            &typed(Tag::VisibleString, b"a\x0bCA"),
+            &typed(Tag::Utf8String, b"a CA")
+        ));
         assert!(same_name(&cn_a, &dn(&[(DnType::CommonName, "a")])));
         assert!(!same_name(&cn_a, &dn(&[(DnType::OrganizationName, "a")])));
         assert!(!same_name(
@@ -1267,8 +1285,8 @@ mod tests {
         let not_before = SystemTime::UNIX_EPOCH
             + Duration::from_secs(
                 parsed
-                    .tbs_certificate
-                    .validity
+                    .tbs_certificate()
+                    .validity()
                     .not_before
                     .to_unix_duration()
                     .as_secs(),
@@ -1323,8 +1341,8 @@ mod tests {
         let der = pem::parse(cert_pem).unwrap();
         let cert = X509Certificate::from_der(der.contents()).unwrap();
         // id-ml-dsa-65 (FIPS 204)
-        cert.tbs_certificate
-            .subject_public_key_info
+        cert.tbs_certificate()
+            .subject_public_key_info()
             .algorithm
             .oid
             .to_string()
