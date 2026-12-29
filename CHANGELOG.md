@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The NetworkManager plugin's D-Bus connection runs on its Tokio runtime.
 
 ### Security
-- Updated `zbus` to 6.9.0, and the copy the desktop app pulls in to 5.19.1, for RUSTSEC-2026-0724, along with other dependencies that had open advisories.
+- Updated `zbus` to 6.10.0, and the copy the desktop app pulls in to 5.19.2, for RUSTSEC-2026-0724 and RUSTSEC-2026-0740, and `zvariant` to 5.15.2 for RUSTSEC-2026-0741, along with other dependencies that had open advisories.
 
 ## [0.7.0] - 2026-12-11
 
