@@ -77,7 +77,7 @@ impl ProviderConfig {
         let mut config = Self {
             provider_type: ProviderType::Google,
             client_id: client_id.to_string(),
-            client_secret: SecretString::new(client_secret.to_string()),
+            client_secret: SecretString::from(client_secret.to_string()),
             issuer_url: "https://accounts.google.com".to_string(),
             authorization_endpoint: Some(
                 "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
@@ -119,7 +119,7 @@ impl ProviderConfig {
         Self {
             provider_type: ProviderType::Microsoft,
             client_id: client_id.to_string(),
-            client_secret: SecretString::new(client_secret.to_string()),
+            client_secret: SecretString::from(client_secret.to_string()),
             issuer_url: format!("{}/v2.0", base_url),
             authorization_endpoint: Some(format!("{}/oauth2/v2.0/authorize", base_url)),
             token_endpoint: Some(format!("{}/oauth2/v2.0/token", base_url)),
@@ -154,7 +154,7 @@ impl ProviderConfig {
         Self {
             provider_type: ProviderType::Okta,
             client_id: client_id.to_string(),
-            client_secret: SecretString::new(client_secret.to_string()),
+            client_secret: SecretString::from(client_secret.to_string()),
             issuer_url: base_url.clone(),
             authorization_endpoint: Some(format!("{}/v1/authorize", base_url)),
             token_endpoint: Some(format!("{}/v1/token", base_url)),
@@ -182,7 +182,7 @@ impl ProviderConfig {
         Self {
             provider_type: ProviderType::Generic,
             client_id: client_id.to_string(),
-            client_secret: SecretString::new(client_secret.to_string()),
+            client_secret: SecretString::from(client_secret.to_string()),
             issuer_url: issuer_url.to_string(),
             authorization_endpoint: None,
             token_endpoint: None,

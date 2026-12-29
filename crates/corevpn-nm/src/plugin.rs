@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
+use zbus::OwnedVariant;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::OwnedValue;
 
 use corevpn_cli::client::{ConnectionEvent, VpnClient};
 use corevpn_cli::ovpn::OvpnConfig;
@@ -72,7 +72,7 @@ impl VpnPlugin {
         &self,
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-        connection_settings: HashMap<String, HashMap<String, OwnedValue>>,
+        connection_settings: HashMap<String, HashMap<String, OwnedVariant>>,
     ) -> zbus::fdo::Result<()> {
         info!("Connect called by NetworkManager");
 
@@ -127,8 +127,8 @@ impl VpnPlugin {
         &self,
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-        connection_settings: HashMap<String, HashMap<String, OwnedValue>>,
-        _details: HashMap<String, OwnedValue>,
+        connection_settings: HashMap<String, HashMap<String, OwnedVariant>>,
+        _details: HashMap<String, OwnedVariant>,
     ) -> zbus::fdo::Result<()> {
         self.connect(conn, emitter, connection_settings).await
     }
@@ -136,7 +136,7 @@ impl VpnPlugin {
     /// Check whether additional secrets are needed.
     async fn need_secrets(
         &self,
-        _connection_settings: HashMap<String, HashMap<String, OwnedValue>>,
+        _connection_settings: HashMap<String, HashMap<String, OwnedVariant>>,
     ) -> zbus::fdo::Result<String> {
         Ok(String::new())
     }
@@ -171,7 +171,7 @@ impl VpnPlugin {
     async fn set_config(
         &self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-        config: HashMap<String, OwnedValue>,
+        config: HashMap<String, OwnedVariant>,
     ) -> zbus::fdo::Result<()> {
         Self::config(&emitter, config)
             .await
@@ -182,7 +182,7 @@ impl VpnPlugin {
     async fn set_ip4_config(
         &self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-        config: HashMap<String, OwnedValue>,
+        config: HashMap<String, OwnedVariant>,
     ) -> zbus::fdo::Result<()> {
         Self::ip4_config(&emitter, config)
             .await
@@ -193,7 +193,7 @@ impl VpnPlugin {
     async fn set_ip6_config(
         &self,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
-        config: HashMap<String, OwnedValue>,
+        config: HashMap<String, OwnedVariant>,
     ) -> zbus::fdo::Result<()> {
         Self::ip6_config(&emitter, config)
             .await
@@ -214,7 +214,7 @@ impl VpnPlugin {
     /// Provide new secrets.
     async fn new_secrets(
         &self,
-        _connection_settings: HashMap<String, HashMap<String, OwnedValue>>,
+        _connection_settings: HashMap<String, HashMap<String, OwnedVariant>>,
     ) -> zbus::fdo::Result<()> {
         debug!("NewSecrets — not currently used");
         Ok(())
@@ -238,26 +238,26 @@ impl VpnPlugin {
     #[allow(dead_code)]
     async fn secrets_required(
         emitter: &SignalEmitter<'_>,
-        connection: HashMap<String, HashMap<String, OwnedValue>>,
+        connection: HashMap<String, HashMap<String, OwnedVariant>>,
         setting_name: &str,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
     async fn config(
         emitter: &SignalEmitter<'_>,
-        config: HashMap<String, OwnedValue>,
+        config: HashMap<String, OwnedVariant>,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
     async fn ip4_config(
         emitter: &SignalEmitter<'_>,
-        config: HashMap<String, OwnedValue>,
+        config: HashMap<String, OwnedVariant>,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
     async fn ip6_config(
         emitter: &SignalEmitter<'_>,
-        config: HashMap<String, OwnedValue>,
+        config: HashMap<String, OwnedVariant>,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
@@ -326,12 +326,12 @@ async fn run_vpn_connection(
                 info!("Received push reply, reporting IP config to NetworkManager");
 
                 // Emit Config signal
-                let mut config_dict = HashMap::<String, OwnedValue>::new();
+                let mut config_dict = HashMap::<String, OwnedVariant>::new();
                 if let Some(gw_ip) = extract_ip_from_remote(&server_addr) {
-                    config_dict.insert("gateway".into(), OwnedValue::from(ipv4_to_nm(&gw_ip)));
+                    config_dict.insert("gateway".into(), OwnedVariant::from(ipv4_to_nm(&gw_ip)));
                 }
-                config_dict.insert("has-ip4".into(), OwnedValue::from(ifconfig.is_some()));
-                config_dict.insert("has-ip6".into(), OwnedValue::from(false));
+                config_dict.insert("has-ip4".into(), OwnedVariant::from(ifconfig.is_some()));
+                config_dict.insert("has-ip6".into(), OwnedVariant::from(false));
 
                 iface_ref
                     .config(config_dict)
@@ -340,19 +340,22 @@ async fn run_vpn_connection(
 
                 // Emit Ip4Config signal
                 if let Some((ip, mask)) = ifconfig {
-                    let mut ip4 = HashMap::<String, OwnedValue>::new();
-                    ip4.insert("address".into(), OwnedValue::from(ipv4_to_nm(&ip)));
-                    ip4.insert("prefix".into(), OwnedValue::from(netmask_to_prefix(&mask)));
+                    let mut ip4 = HashMap::<String, OwnedVariant>::new();
+                    ip4.insert("address".into(), OwnedVariant::from(ipv4_to_nm(&ip)));
+                    ip4.insert(
+                        "prefix".into(),
+                        OwnedVariant::from(netmask_to_prefix(&mask)),
+                    );
 
                     if let Some(ref gw) = gateway {
-                        ip4.insert("gateway".into(), OwnedValue::from(ipv4_to_nm(gw)));
+                        ip4.insert("gateway".into(), OwnedVariant::from(ipv4_to_nm(gw)));
                     }
 
                     if !dns.is_empty() {
                         let dns_addrs: Vec<u32> = dns.iter().map(|d| ipv4_to_nm(d)).collect();
                         ip4.insert(
                             "dns".into(),
-                            zbus::zvariant::Value::from(dns_addrs)
+                            zbus::Variant::from(dns_addrs)
                                 .try_into()
                                 .expect("dns array should be ownable"),
                         );
@@ -372,13 +375,16 @@ async fn run_vpn_connection(
                             .collect();
                         ip4.insert(
                             "routes".into(),
-                            zbus::zvariant::Value::from(route_arrays)
+                            zbus::Variant::from(route_arrays)
                                 .try_into()
                                 .expect("routes array should be ownable"),
                         );
                     }
 
-                    ip4.insert("never-default".into(), OwnedValue::from(!redirect_gateway));
+                    ip4.insert(
+                        "never-default".into(),
+                        OwnedVariant::from(!redirect_gateway),
+                    );
 
                     iface_ref
                         .ip4_config(ip4)

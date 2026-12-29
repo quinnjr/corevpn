@@ -92,6 +92,13 @@ impl CoreVpnApp {
         self.backend.disconnect();
     }
 
+    /// Request a repaint when actively connected or in transition.
+    fn schedule_repaint(&self, ctx: &egui::Context) {
+        if self.state.connection.status.is_transitioning() || self.backend.is_active() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
     /// Process events from the VPN backend.
     fn process_backend_events(&mut self) {
         for event in self.backend.poll_events() {
@@ -147,7 +154,7 @@ impl CoreVpnApp {
 }
 
 impl eframe::App for CoreVpnApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Process any pending backend events
         self.process_backend_events();
 
@@ -156,13 +163,17 @@ impl eframe::App for CoreVpnApp {
             self.import_ovpn(path);
         }
 
-        // Configure the visual style
+        // Configure the visual style (before the root `Ui` is created from it)
         configure_style(ctx);
 
+        self.schedule_repaint(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Top panel with header
-        egui::TopBottomPanel::top("header")
+        egui::Panel::top("header")
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 10)))
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading(egui::RichText::new("CoreVPN").strong().size(20.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -180,9 +191,9 @@ impl eframe::App for CoreVpnApp {
             });
 
         // Bottom panel with navigation
-        egui::TopBottomPanel::bottom("navigation")
+        egui::Panel::bottom("navigation")
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 8)))
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let current_view = self.state.current_view;
 
@@ -206,7 +217,7 @@ impl eframe::App for CoreVpnApp {
             });
 
         // Central panel with main content
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| match self.state.current_view {
                 AppView::Connection => {
                     views::connection_view(
@@ -226,19 +237,16 @@ impl eframe::App for CoreVpnApp {
             });
         });
 
-        // Request repaint when actively connected or in transition
-        if self.state.connection.status.is_transitioning() || self.backend.is_active() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
+        self.schedule_repaint(ui.ctx());
     }
 }
 
 /// Configure the egui visual style for a modern VPN client look.
 fn configure_style(ctx: &egui::Context) {
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.global_style()).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
-    ctx.set_style(style);
+    ctx.set_global_style(style);
 }
 
 /// Create a navigation button.

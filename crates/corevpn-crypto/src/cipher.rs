@@ -10,7 +10,10 @@
 //! - Inlined hot paths for better performance
 
 use aes_gcm::{Aes256Gcm, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, aead::AeadCore};
+use chacha20poly1305::{
+    ChaCha20Poly1305,
+    aead::{Generate, Nonce},
+};
 use serde::{Deserialize, Serialize};
 use zeroize::ZeroizeOnDrop;
 
@@ -213,17 +216,15 @@ impl Cipher {
         }
     }
 
-    /// Generate a random nonce using OsRng
+    /// Generate a random nonce from the operating system's RNG
     ///
     /// Note: For high-throughput scenarios, consider using counter-based nonces
     /// via PacketCipher which avoids syscall overhead.
     #[inline]
     pub fn generate_nonce(&self) -> [u8; 12] {
         match &self.inner {
-            CipherInner::ChaCha(_) => {
-                ChaCha20Poly1305::generate_nonce(&mut rand::rngs::OsRng).into()
-            }
-            CipherInner::Aes(_) => Aes256Gcm::generate_nonce(&mut rand::rngs::OsRng).into(),
+            CipherInner::ChaCha(_) => Nonce::<ChaCha20Poly1305>::generate().into(),
+            CipherInner::Aes(_) => Nonce::<Aes256Gcm>::generate().into(),
         }
     }
 
@@ -541,6 +542,140 @@ mod tests {
             let decrypted = cipher.decrypt(&nonce, &ciphertext, aad).unwrap();
 
             assert_eq!(plaintext.as_slice(), decrypted.as_slice());
+        }
+    }
+
+    fn hex(digits: &str) -> Vec<u8> {
+        digits
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    /// A published test vector: what `suite` must encrypt to, byte for byte,
+    /// and decrypt from
+    struct KnownAnswer<'a> {
+        suite: CipherSuite,
+        key: &'a str,
+        nonce: &'a str,
+        aad: &'a str,
+        plaintext: &'a [u8],
+        ciphertext: &'a str,
+        tag: &'a str,
+    }
+
+    impl KnownAnswer<'_> {
+        fn check(&self) {
+            let cipher = Cipher::new(&hex(self.key).try_into().unwrap(), self.suite);
+            let nonce: [u8; 12] = hex(self.nonce).try_into().unwrap();
+            let aad = hex(self.aad);
+            let mut sealed = hex(self.ciphertext);
+            sealed.extend_from_slice(&hex(self.tag));
+
+            let encrypted = cipher.encrypt(&nonce, self.plaintext, &aad).unwrap();
+            assert_eq!(encrypted, sealed);
+            let mut out = vec![0xee];
+            let written = cipher
+                .encrypt_into(&nonce, self.plaintext, &aad, &mut out)
+                .unwrap();
+            assert_eq!(written, sealed.len());
+            assert_eq!(out[1..], sealed);
+            assert_eq!(
+                cipher.decrypt(&nonce, &sealed, &aad).unwrap(),
+                self.plaintext
+            );
+
+            // One bit off anywhere, tag and associated data included, is refused
+            for i in 0..sealed.len() {
+                let mut tampered = sealed.clone();
+                tampered[i] ^= 1;
+                assert!(cipher.decrypt(&nonce, &tampered, &aad).is_err(), "{i}");
+            }
+            let mut other_aad = aad.clone();
+            other_aad[0] ^= 1;
+            assert!(cipher.decrypt(&nonce, &sealed, &other_aad).is_err());
+        }
+    }
+
+    #[test]
+    fn chacha20_poly1305_matches_rfc_8439() {
+        // RFC 8439, section 2.8.2
+        KnownAnswer {
+            suite: CipherSuite::ChaCha20Poly1305,
+            key: "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+            nonce: "070000004041424344454647",
+            aad: "50515253c0c1c2c3c4c5c6c7",
+            plaintext: b"Ladies and Gentlemen of the class of '99: If I could offer you \
+                         only one tip for the future, sunscreen would be it.",
+            ciphertext: "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6\
+                         3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36\
+                         92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc\
+                         3ff4def08e4b7a9de576d26586cec64b6116",
+            tag: "1ae10b594f09e26a7e902ecbd0600691",
+        }
+        .check();
+    }
+
+    #[test]
+    fn aes_256_gcm_matches_the_gcm_specification() {
+        // "The Galois/Counter Mode of Operation (GCM)", McGrew and Viega, as
+        // submitted to NIST: appendix B, test case 16
+        KnownAnswer {
+            suite: CipherSuite::Aes256Gcm,
+            key: "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+            nonce: "cafebabefacedbaddecaf888",
+            aad: "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+            plaintext: &hex(
+                "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72\
+                 1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+            ),
+            ciphertext: "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa\
+                         8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662",
+            tag: "76fc6ece0f4e1768cddf8853bb2d551b",
+        }
+        .check();
+    }
+
+    #[test]
+    fn data_packets_keep_their_wire_format() {
+        // Computed with OpenSSL's AEADs: the nonce is the packet ID XORed into
+        // the implicit IV, the associated data the V2 header and the packet
+        // ID, and a packet `[packet_id(4)] [tag(16)] [ciphertext]`
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let iv: [u8; 12] = std::array::from_fn(|i| 0xa0 + i as u8);
+        let ad = [0x48, 0x00, 0x00, 0x01];
+        let plaintexts: [&[u8]; 2] = [b"CoreVPN data channel", b""];
+        for (suite, packets) in [
+            (
+                CipherSuite::ChaCha20Poly1305,
+                [
+                    "00000001a893aa12c09cb2840d5d6f378b349e4f\
+                     65dc14e0f8d5bb24657229b2ef5de9770548447b",
+                    "000000023d31bc0367b56ace927bf4cd3d7f10bf",
+                ],
+            ),
+            (
+                CipherSuite::Aes256Gcm,
+                [
+                    "0000000112c772fc55cbfae302a8cf9332fc9ac2\
+                     8c18aae7f50670b764a0bf41e736cb5caa55603e",
+                    "00000002b19e01f10c1d5ad0ccc5acf6e21e35ef",
+                ],
+            ),
+        ] {
+            let new = || PacketCipher::new(DataChannelKey::new_with_iv(key, iv, suite));
+            let (mut encryptor, mut into_encryptor, mut decryptor) = (new(), new(), new());
+            for (plaintext, packet) in plaintexts.into_iter().zip(packets) {
+                let packet = hex(packet);
+                assert_eq!(encryptor.encrypt(plaintext, &ad).unwrap(), packet);
+                let mut out = Vec::new();
+                into_encryptor
+                    .encrypt_into(plaintext, &ad, &mut out)
+                    .unwrap();
+                assert_eq!(out, packet);
+                assert_eq!(decryptor.decrypt(&packet, &ad).unwrap(), plaintext);
+            }
         }
     }
 

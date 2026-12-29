@@ -39,7 +39,7 @@ uuid = { workspace = true }
 parking_lot = { workspace = true }
 
 # Security
-secrecy = "0.8"
+secrecy = "0.10"
 
 [dev-dependencies]
 tokio = { workspace = true }

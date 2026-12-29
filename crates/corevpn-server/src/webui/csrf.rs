@@ -4,7 +4,7 @@
 
 use axum::{extract::Request, http::header, middleware::Next, response::Response};
 use hmac::{Hmac, KeyInit, Mac};
-use rand::Rng;
+use rand::RngExt as _;
 use sha2::Sha256;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -249,7 +249,7 @@ fn token_key_from(password: Option<&str>, deployment: &[u8], params: &argon2::Pa
                 .expect("Argon2 takes this password, salt and length");
             key
         }
-        _ => rand::thread_rng().r#gen(),
+        _ => rand::rng().random(),
     }
 }
 
@@ -275,8 +275,8 @@ pub(crate) fn unix_now() -> u64 {
 /// `EXPIRES.NONCE.SIGNATURE`
 fn token_for(key: &[u8], session_id: &str, now: u64) -> String {
     let expires = now + TOKEN_LIFETIME.as_secs();
-    let nonce: String = rand::thread_rng()
-        .sample_iter(&rand::distributions::Alphanumeric)
+    let nonce: String = rand::rng()
+        .sample_iter(&rand::distr::Alphanumeric)
         .take(16)
         .map(char::from)
         .collect();
@@ -493,8 +493,8 @@ fn reached_over_https(headers: &header::HeaderMap) -> bool {
 
 /// A new random session id
 fn new_session_id() -> String {
-    rand::thread_rng()
-        .sample_iter(&rand::distributions::Alphanumeric)
+    rand::rng()
+        .sample_iter(&rand::distr::Alphanumeric)
         .take(32)
         .map(char::from)
         .collect()

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
 /// Parsed VPN connection settings from NetworkManager.
 #[derive(Debug, Clone)]
@@ -41,7 +41,7 @@ pub struct NmVpnSettings {
 /// }
 /// ```
 pub fn parse_nm_settings(
-    connection: &HashMap<String, HashMap<String, OwnedValue>>,
+    connection: &HashMap<String, HashMap<String, OwnedVariant>>,
 ) -> Result<NmVpnSettings> {
     let vpn_group = connection
         .get("vpn")
@@ -80,19 +80,19 @@ pub fn parse_nm_settings(
 /// NM stores vpn.data as a variant that is itself a dict. We try both
 /// direct string values and nested dict representations.
 fn extract_string_dict(
-    group: &HashMap<String, OwnedValue>,
+    group: &HashMap<String, OwnedVariant>,
     key: &str,
 ) -> Option<HashMap<String, String>> {
     let value = group.get(key)?;
     try_as_string_dict(value)
 }
 
-/// Attempt to convert an `OwnedValue` into a `HashMap<String, String>`.
+/// Attempt to convert an `OwnedVariant` into a `HashMap<String, String>`.
 ///
 /// Handles the various ways NM may encode the dict.
-fn try_as_string_dict(value: &OwnedValue) -> Option<HashMap<String, String>> {
+fn try_as_string_dict(value: &OwnedVariant) -> Option<HashMap<String, String>> {
     // Try as a{sv} first (most common NM encoding)
-    if let Ok(dict) = <HashMap<String, OwnedValue>>::try_from(value.clone()) {
+    if let Ok(dict) = <HashMap<String, OwnedVariant>>::try_from(value.clone()) {
         let mut result = HashMap::new();
         for (k, v) in dict {
             if let Some(s) = try_as_string(&v) {
@@ -110,10 +110,10 @@ fn try_as_string_dict(value: &OwnedValue) -> Option<HashMap<String, String>> {
     None
 }
 
-/// Try to extract a string from an OwnedValue.
-fn try_as_string(value: &OwnedValue) -> Option<String> {
+/// Try to extract a string from an OwnedVariant.
+fn try_as_string(value: &OwnedVariant) -> Option<String> {
     // Direct string
-    if let Value::Str(s) = Value::from(value.clone()) {
+    if let Variant::Str(s) = Variant::from(value.clone()) {
         return Some(s.to_string());
     }
     // Try converting
@@ -121,4 +121,39 @@ fn try_as_string(value: &OwnedValue) -> Option<String> {
         return Some(s);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The dictionaries as they come off the bus: encoded, then decoded
+    fn received(value: OwnedVariant) -> OwnedVariant {
+        use zbus::wire::{LE, serialized::Context, to_bytes};
+        let encoded = to_bytes(Context::new(LE, 0), &value).unwrap();
+        encoded.deserialize().unwrap().0
+    }
+
+    #[test]
+    fn vpn_data_is_read_as_strings_or_variants() {
+        let expected = HashMap::from([
+            ("config".to_string(), "/etc/vpn.ovpn".to_string()),
+            ("username".to_string(), "alice".to_string()),
+        ]);
+
+        // a{ss}, as NetworkManager sends vpn.data
+        let strings = received(OwnedVariant::from(expected.clone()));
+        assert_eq!(try_as_string_dict(&strings).unwrap(), expected);
+
+        // a{sv}, with a value that is no string left out
+        let mut variants: HashMap<String, OwnedVariant> = expected
+            .iter()
+            .map(|(k, v)| (k.clone(), OwnedVariant::from(zbus::Str::from(v.clone()))))
+            .collect();
+        variants.insert("port".to_string(), OwnedVariant::from(1194u32));
+        let variants = received(OwnedVariant::from(variants));
+        assert_eq!(try_as_string_dict(&variants).unwrap(), expected);
+
+        assert!(try_as_string_dict(&received(OwnedVariant::from(1u32))).is_none());
+    }
 }
