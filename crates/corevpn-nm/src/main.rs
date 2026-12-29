@@ -28,15 +28,14 @@ async fn main() -> Result<()> {
 
     let plugin = VpnPlugin::new();
 
+    // The builder keeps the first error of any step (finding the system bus,
+    // the name, the object path) and reports it here
     let conn = Builder::system()
-        .context("Failed to connect to system D-Bus")?
         .name(BUS_NAME)
-        .context("Failed to request bus name")?
         .serve_at(OBJECT_PATH, plugin)
-        .context("Failed to serve VPN plugin at object path")?
         .build()
         .await
-        .context("Failed to build D-Bus connection")?;
+        .context("Failed to set up the VPN plugin on the system D-Bus")?;
 
     info!(
         "Registered on system bus as {} at {}",

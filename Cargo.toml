@@ -40,8 +40,9 @@ rustls = { version = "0.23.44", features = ["aws_lc_rs", "prefer-post-quantum"] 
 aws-lc-rs = "1.19"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pem"] }
-chacha20poly1305 = "0.10"
-aes-gcm = "0.10"
+# `zeroize` is what wipes the keys on drop (chacha20poly1305 0.10 always did)
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+aes-gcm = { version = "0.11", features = ["zeroize"] }
 sha2 = "0.11.3"
 sha1 = "0.11.0"
 md-5 = "0.11.0"
@@ -56,10 +57,10 @@ zeroize = { version = "1", features = ["derive"] }
 secrecy = "0.10"
 
 # Certificates
-x509-cert = "0.2"
+x509-cert = "0.3"
 rcgen = { version = "0.14.12", features = ["aws_lc_rs_unstable", "x509-parser"] }
 rustls-webpki = { version = "0.103", features = ["aws-lc-rs"] }
-pem = "3"
+pem = "4"
 
 # Networking
 tokio-rustls = "0.26"
@@ -104,10 +105,11 @@ chrono = { version = "0.4", features = ["serde"] }
 
 # Async utilities
 async-trait = "0.1"
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # D-Bus
-zbus = "5"
+# (`tokio`: connections run on the program's Tokio runtime, not zbus's own)
+zbus = { version = "6.9", features = ["tokio"] }
 
 # UUID for session IDs
 uuid = { version = "1", features = ["v4", "serde"] }
