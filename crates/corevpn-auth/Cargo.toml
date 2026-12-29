@@ -49,7 +49,12 @@ urlencoding = "2"
 url = "2"
 
 # JWT verification
-jsonwebtoken = "9"
+# One crypto backend has to be named: with none (or both) the first signature
+# check panics. aws-lc-rs is the one rustls already uses in this workspace.
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 
 # Email parsing
 addr = "0.15"
+
+[dev-dependencies]
+aws-lc-rs = { workspace = true }

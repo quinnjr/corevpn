@@ -20,7 +20,7 @@ use crate::{CryptoError, Result};
 /// secret key's whole input, as each `generate` takes it
 fn random_secret() -> Zeroizing<[u8; 32]> {
     let mut bytes = Zeroizing::new([0u8; 32]);
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, bytes.as_mut());
+    crate::fill_os_random(bytes.as_mut());
     bytes
 }
 
