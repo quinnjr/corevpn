@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-29
+
+### Changed
+- Updated `aes-gcm` and `chacha20poly1305` to 0.11 (keys are still wiped on drop), `x509-cert` to 0.3, `rand` and `secrecy` to 0.10, `tower-http` to 0.7, `dialoguer` to 0.12, and `egui`, `eframe` and `tun`.
+- The NetworkManager plugin's D-Bus connection runs on its Tokio runtime.
+
+### Security
+- Updated `zbus` to 6.10.0, and the copy the desktop app pulls in to 5.19.2, for RUSTSEC-2026-0724 and RUSTSEC-2026-0740, and `zvariant` to 5.15.2 for RUSTSEC-2026-0741, along with other dependencies that had open advisories.
+
 ## [0.7.0] - 2026-12-11
 
 ### Changed
@@ -177,6 +186,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Geographic load balancing
 - Advanced traffic analysis protection
 
-[Unreleased]: https://github.com/quinnjr/corevpn/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/quinnjr/corevpn/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/quinnjr/corevpn/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/quinnjr/corevpn/compare/v0.6.0...v0.7.0
 [0.1.0]: https://github.com/quinnjr/corevpn/releases/tag/v0.1.0
